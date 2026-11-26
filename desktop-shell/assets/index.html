@@ -1,0 +1,18 @@
+<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'"><style>__CSS__
+html,body,#terminal{height:100%;width:100%;margin:0;background:#111;overflow:hidden}</style></head><body><div id="terminal"></div><script>__XTERM__</script><script>__FIT__</script><script>__IMAGE__</script><script>
+const terminal = new Terminal({cursorBlink:true,scrollback:10000,allowProposedApi:true});
+const fit = new FitAddon.FitAddon(); terminal.loadAddon(fit); terminal.loadAddon(new ImageAddon.ImageAddon());
+terminal.open(document.getElementById('terminal'));
+function post(message){window.ipc.postMessage(JSON.stringify(message));}
+function size(){fit.fit();post({type:'resize',cols:terminal.cols,rows:terminal.rows});}
+const inputQueue = []; let inputPending = false; let inputEnabled = false; let queuedBytes = 0;
+function enqueue(bytes){if(!inputEnabled){terminal.write("\r\n输入不可用，请等待启动或重新打开。\r\n");return;} if(queuedBytes+bytes.length>1048576){terminal.write("\r\n输入过多，请等待后重试。\r\n");return;} queuedBytes+=bytes.length; for(let i=0;i<bytes.length;i+=8192) inputQueue.push(bytes.slice(i,i+8192)); pump();}
+function pump(){if(inputPending || !inputQueue.length)return; inputPending=true; const bytes=inputQueue[0]; let raw=''; for(const b of bytes)raw+=String.fromCharCode(b); post({type:'input',data:btoa(raw)});}
+window.inputWritten = function(){if(inputPending){queuedBytes-=inputQueue[0].length;inputQueue.shift();inputPending=false;pump();}};
+window.inputReady = function(){inputEnabled=true;pump();};
+window.inputStopped = function(){inputEnabled=false;terminal.options.disableStdin=true;terminal.write("\r\n终端已停止，未确认的输入未重试。\r\n");};
+terminal.onData(data=>enqueue(new TextEncoder().encode(data)));
+terminal.onBinary(data=>enqueue(Uint8Array.from(data,c=>c.charCodeAt(0))));
+window.acceptBytes = function(encoded,id){const s=atob(encoded);const bytes=new Uint8Array(s.length);for(let i=0;i<s.length;i++)bytes[i]=s.charCodeAt(i);terminal.write(bytes,()=>post({type:'outputack',id}));};
+window.addEventListener('resize',size); size(); terminal.focus();post({type:'ready'});
+</script></body></html>
