@@ -38,5 +38,3 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !ok || !ok_copy || content != b"isolated sample" { return Err(io::Error::other("probe failed").into()); }
     Ok(())
 }
-
-
