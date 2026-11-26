@@ -153,4 +153,35 @@ class PrototypeTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_simulated_permission_and_network_failures_preserve_panes(self):
+        root = tk.Tk(); root.withdraw()
+        try:
+            app = App(root, self.left, self.right)
+            left_names = [entry.name for entry in app.left.entries]
+            left_rows = app.left.list.get(0, 'end')
+            right_names = [entry.name for entry in app.right.entries]
+            app.left.query.set('Alpha')
+            selected = app.left.selected().name
+            for failure in (PermissionError('模拟权限拒绝'), OSError('模拟网络断开')):
+                with self.subTest(failure=type(failure).__name__):
+                    app.left.path.set(str(self.base / '不可用'))
+                    with patch('app.list_directory', side_effect=failure):
+                        self.assertFalse(app.left.navigate(app.left.path.get()))
+                    self.assertEqual(app.left.current_path, self.left.resolve())
+                    self.assertEqual(Path(app.left.path.get()), self.left.resolve())
+                    self.assertEqual([entry.name for entry in app.left.entries], left_names)
+                    self.assertEqual(app.left.list.get(0, 'end'), left_rows)
+                    self.assertEqual(app.left.selected().name, selected)
+                    self.assertIn(str(failure), app.left.error_text.get())
+                    self.assertIn(str(failure), app.status.get())
+                    self.assertEqual(app.right.current_path, self.right.resolve())
+                    self.assertEqual([entry.name for entry in app.right.entries], right_names)
+                    self.assertEqual(app.right.error_text.get(), '')
+                    self.assertTrue(app.left.navigate(self.left))
+                    self.assertEqual(app.left.error_text.get(), '')
+                    self.assertEqual(app.left.current_path, self.left.resolve())
+                    app.left.query.set('Alpha')
+        finally:
+            root.destroy()
+
 if __name__ == '__main__': unittest.main(verbosity=2)

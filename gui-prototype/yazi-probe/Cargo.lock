@@ -188,6 +188,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d62b7694a562cdf5a74227903507c56ab2cc8bdd1f781ed5cb4cf9c9f810bfc"
 
 [[package]]
+name = "async-priority-channel"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acde96f444d31031f760c5c43dc786b97d3e1cb2ee49dd06898383fe9a999758"
+dependencies = [
+ "event-listener",
+]
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -274,6 +283,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "bitvec"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddcec3d12c579d40898fe0a9a358a803c23e9c52ca3c425707f81c9436211837"
+dependencies = [
+ "funty",
+ "radium",
+ "tap",
+ "wyz",
 ]
 
 [[package]]
@@ -373,6 +394,20 @@ name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
+
+[[package]]
+name = "bytemuck_derive"
+version = "1.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "byteorder"
@@ -575,6 +610,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "concurrent-queue"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -625,6 +669,12 @@ name = "critical-section"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crunchy"
@@ -1005,6 +1055,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
+name = "event-listener"
+version = "4.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67b215c49b2b248c855fb73579eb1f4f26c38ffdc12973e20e07b91d78d5646e"
+dependencies = [
+ "concurrent-queue",
+ "parking",
+ "pin-project-lite",
+]
+
+[[package]]
 name = "exr"
 version = "1.74.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1103,6 +1164,12 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
+
+[[package]]
+name = "funty"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
 
 [[package]]
 name = "futures"
@@ -1582,7 +1649,7 @@ dependencies = [
  "exr",
  "gif",
  "image-webp",
- "moxcms",
+ "moxcms 0.8.1",
  "num-traits",
  "png",
  "qoi",
@@ -1631,6 +1698,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a37b2691796cffeb8a8cd305ac66e65841559f147f4e63231d0eafa4db5384d1"
 dependencies = [
  "rustversion",
+]
+
+[[package]]
+name = "inotify"
+version = "0.11.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cc00ea907cab49550b7da656f80ebb97be1b997d931fbcd28d39734e17ce592"
+dependencies = [
+ "bitflags",
+ "inotify-sys",
+ "libc",
+]
+
+[[package]]
+name = "inotify-sys"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c033f80b2c113cdf91ab7a33faa9cbc014726dcad99880c8609af2a370edf37d"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1906,6 +1993,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kqueue"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d763e5b24120b4ddf50de6c92308156765aabfbbccebf401da7cff2d70a41ea"
+dependencies = [
+ "kqueue-sys",
+ "libc",
+]
+
+[[package]]
+name = "kqueue-sys"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07293a4e297ac234359b510362495713f75ea345d5307140414f20c69ffeb087"
+dependencies = [
+ "bitflags",
+ "libc",
+]
+
+[[package]]
 name = "lebe"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1987,6 +2094,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lru"
+version = "0.19.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83be4da409554841af087163ad187608824ad8ca8713d8e124c8e0f704a2f92f"
+dependencies = [
+ "hashbrown 0.17.2",
+]
+
+[[package]]
 name = "lua-src"
 version = "551.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2010,7 +2126,13 @@ name = "m11-yazi-vfs-probe"
 version = "0.1.0"
 dependencies = [
  "tokio",
+ "yazi-boot",
+ "yazi-config",
+ "yazi-dds",
  "yazi-fs",
+ "yazi-headless",
+ "yazi-plugin",
+ "yazi-scheduler",
  "yazi-shared",
  "yazi-vfs",
 ]
@@ -2079,6 +2201,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a"
 dependencies = [
  "libc",
+ "log",
  "wasi",
  "windows-sys 0.61.2",
 ]
@@ -2167,6 +2290,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moxcms"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "561875e11b3d8618524f974f85e4bbd05a64a112b8f7541ffcc236b5166c0564"
+dependencies = [
+ "num-traits",
+ "pxfm",
+]
+
+[[package]]
 name = "multiversion"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2210,6 +2343,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "notify"
+version = "9.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5482d5bd11b91a337521980e5d52fe115bdccfb4c217099daaf0abd69159dc4e"
+dependencies = [
+ "bitflags",
+ "inotify",
+ "kqueue",
+ "libc",
+ "log",
+ "mio",
+ "notify-types",
+ "objc2-core-foundation",
+ "objc2-core-services",
+ "walkdir",
+ "windows-sys 0.61.2",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "notify-types"
+version = "2.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbd044e85df3d939d8e32a1c35a3b737c7d0a4eeb7acd737bd207644e00f4e5f"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
 name = "num-bigint"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2243,6 +2405,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+ "libm",
 ]
 
 [[package]]
@@ -2270,6 +2433,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "objc2-core-services"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583300ad934cba24ff5292aee751ecc070f7ca6b39a574cc21b7b5e588e06a0b"
+dependencies = [
+ "libc",
+ "objc2-core-foundation",
 ]
 
 [[package]]
@@ -2438,6 +2611,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddeed8580d347d2abf3dcf06a5f0b3dc020258338526b277847cd4248a70fc64"
 dependencies = [
  "approx",
+ "bytemuck",
  "libm",
  "palette_derive",
  "palette_math",
@@ -2463,6 +2637,12 @@ checksum = "6e6eb142958d64335fb0e345c5b9ead2ecd6fc438c307e9d7d3c4fd428dbaf12"
 dependencies = [
  "libm",
 ]
+
+[[package]]
+name = "parking"
+version = "2.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
 
 [[package]]
 name = "parking_lot"
@@ -2771,6 +2951,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "quantette"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba5d37e94c17b8870a5b936001d2845a6782a22ebdb1706c84294eca777f6729"
+dependencies = [
+ "bitvec",
+ "bytemuck",
+ "libm",
+ "num-traits",
+ "ordered-float 5.5.1",
+ "palette",
+ "ref-cast",
+ "wide",
+]
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2799,6 +2995,12 @@ name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+
+[[package]]
+name = "radium"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
 
 [[package]]
 name = "rand"
@@ -2847,7 +3049,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "itertools 0.15.0",
  "kasuari",
- "lru",
+ "lru 0.18.5",
  "palette",
  "serde",
  "strum 0.28.0",
@@ -3236,6 +3438,15 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "safe_arch"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42c6efa15875e6ecb39ca61fb0b0c1a40b84fac5a5ffe71eef7d1000c8eb3f5f"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "salsa20"
@@ -3783,6 +3994,12 @@ dependencies = [
  "thiserror 2.0.21",
  "walkdir",
 ]
+
+[[package]]
+name = "tap"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "target-features"
@@ -4437,6 +4654,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wide"
+version = "1.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d920ac99c3c8edce110cb8d07dbb324d6d026011dce85b1e9355b70f0adacc4f"
+dependencies = [
+ "bytemuck",
+ "safe_arch",
+]
+
+[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4662,6 +4889,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
+name = "wyz"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05f360fc0b24296329c78fda852a1e9ae82de9cf7b27dae4b7f62f118f77b9ed"
+dependencies = [
+ "tap",
+]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
+
+[[package]]
+name = "yazi-adapter"
+version = "26.9.1"
+dependencies = [
+ "ansi-to-tui",
+ "anyhow",
+ "base64",
+ "image",
+ "inventory",
+ "moxcms 0.9.2",
+ "palette",
+ "quantette",
+ "ratatui-core",
+ "strum 0.28.0",
+ "tokio",
+ "yazi-config",
+ "yazi-emulator",
+ "yazi-ffi",
+ "yazi-fs",
+ "yazi-macro",
+ "yazi-shared",
+ "yazi-shim",
+ "yazi-tty",
+ "yazi-widgets",
+]
+
+[[package]]
 name = "yazi-binding"
 version = "26.9.1"
 dependencies = [
@@ -4696,6 +4964,18 @@ dependencies = [
  "windows-sys 0.61.2",
  "yazi-codegen",
  "yazi-ffi",
+ "yazi-macro",
+ "yazi-shared",
+ "yazi-shim",
+]
+
+[[package]]
+name = "yazi-boot"
+version = "26.9.1"
+dependencies = [
+ "clap",
+ "hashbrown 0.17.2",
+ "yazi-fs",
  "yazi-macro",
  "yazi-shared",
  "yazi-shim",
@@ -4738,6 +5018,80 @@ dependencies = [
  "yazi-term",
  "yazi-tty",
  "yazi-widgets",
+]
+
+[[package]]
+name = "yazi-core"
+version = "26.9.1"
+dependencies = [
+ "anyhow",
+ "dyn-clone",
+ "hashbrown 0.17.2",
+ "mlua",
+ "parking_lot 0.13.0",
+ "ratatui-core",
+ "ratatui-widgets",
+ "serde",
+ "serde_with",
+ "strum 0.28.0",
+ "syntect",
+ "tokio",
+ "unicode-width",
+ "yazi-adapter",
+ "yazi-binding",
+ "yazi-config",
+ "yazi-dds",
+ "yazi-fs",
+ "yazi-macro",
+ "yazi-prebuilt",
+ "yazi-runner",
+ "yazi-scheduler",
+ "yazi-shared",
+ "yazi-shim",
+ "yazi-term",
+ "yazi-tty",
+ "yazi-tui",
+ "yazi-watcher",
+ "yazi-widgets",
+]
+
+[[package]]
+name = "yazi-dds"
+version = "26.9.1"
+dependencies = [
+ "anyhow",
+ "foldhash",
+ "hashbrown 0.17.2",
+ "inventory",
+ "mlua",
+ "parking_lot 0.13.0",
+ "paste",
+ "serde",
+ "serde_json",
+ "strum 0.28.0",
+ "tokio",
+ "tokio-stream",
+ "uds_windows",
+ "yazi-boot",
+ "yazi-fs",
+ "yazi-macro",
+ "yazi-shared",
+ "yazi-shim",
+ "yazi-version",
+]
+
+[[package]]
+name = "yazi-emulator"
+version = "26.9.1"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "tokio",
+ "yazi-macro",
+ "yazi-shared",
+ "yazi-shim",
+ "yazi-term",
+ "yazi-tty",
 ]
 
 [[package]]
@@ -4812,10 +5166,93 @@ dependencies = [
 ]
 
 [[package]]
+name = "yazi-headless"
+version = "26.9.1"
+dependencies = [
+ "anyhow",
+ "tokio",
+ "yazi-boot",
+ "yazi-config",
+ "yazi-dds",
+ "yazi-fs",
+ "yazi-macro",
+ "yazi-plugin",
+ "yazi-runner",
+ "yazi-shared",
+ "yazi-shim",
+ "yazi-vfs",
+]
+
+[[package]]
 name = "yazi-macro"
 version = "26.9.1"
 dependencies = [
  "inventory",
+]
+
+[[package]]
+name = "yazi-plugin"
+version = "26.9.1"
+dependencies = [
+ "ansi-to-tui",
+ "anyhow",
+ "base64",
+ "futures",
+ "inventory",
+ "libc",
+ "mlua",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "ratatui-core",
+ "ratatui-widgets",
+ "reqwest",
+ "scopeguard",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "twox-hash",
+ "unicode-width",
+ "yazi-adapter",
+ "yazi-binding",
+ "yazi-boot",
+ "yazi-codegen",
+ "yazi-config",
+ "yazi-core",
+ "yazi-dds",
+ "yazi-emulator",
+ "yazi-fs",
+ "yazi-macro",
+ "yazi-proxy",
+ "yazi-runner",
+ "yazi-scheduler",
+ "yazi-shared",
+ "yazi-shim",
+ "yazi-term",
+ "yazi-tty",
+ "yazi-vfs",
+ "yazi-widgets",
+]
+
+[[package]]
+name = "yazi-prebuilt"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33232d9116df6415ddfcdf72701b1b7439ce87f240a14723e8dd5d17e7ed5f98"
+
+[[package]]
+name = "yazi-proxy"
+version = "26.9.1"
+dependencies = [
+ "anyhow",
+ "tokio",
+ "yazi-config",
+ "yazi-core",
+ "yazi-dds",
+ "yazi-macro",
+ "yazi-scheduler",
+ "yazi-shared",
+ "yazi-shim",
+ "yazi-widgets",
 ]
 
 [[package]]
@@ -4841,6 +5278,34 @@ dependencies = [
  "yazi-shared",
  "yazi-shim",
  "yazi-version",
+]
+
+[[package]]
+name = "yazi-scheduler"
+version = "26.9.1"
+dependencies = [
+ "anyhow",
+ "async-priority-channel",
+ "foldhash",
+ "hashbrown 0.17.2",
+ "lru 0.19.1",
+ "mlua",
+ "ordered-float 5.5.1",
+ "parking_lot 0.13.0",
+ "rustix",
+ "serde",
+ "strum 0.28.0",
+ "tokio",
+ "yazi-binding",
+ "yazi-config",
+ "yazi-dds",
+ "yazi-fs",
+ "yazi-macro",
+ "yazi-runner",
+ "yazi-shared",
+ "yazi-shim",
+ "yazi-term",
+ "yazi-vfs",
 ]
 
 [[package]]
@@ -4965,6 +5430,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "yazi-tui"
+version = "26.9.1"
+dependencies = [
+ "anyhow",
+ "ratatui-core",
+ "tokio",
+ "yazi-config",
+ "yazi-emulator",
+ "yazi-macro",
+ "yazi-shared",
+ "yazi-shim",
+ "yazi-term",
+ "yazi-tty",
+]
+
+[[package]]
 name = "yazi-version"
 version = "26.9.1"
 dependencies = [
@@ -4999,6 +5480,27 @@ dependencies = [
  "yazi-shared",
  "yazi-shim",
  "yazi-widgets",
+]
+
+[[package]]
+name = "yazi-watcher"
+version = "26.9.1"
+dependencies = [
+ "foldhash",
+ "futures",
+ "hashbrown 0.17.2",
+ "notify",
+ "parking_lot 0.13.0",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "yazi-binding",
+ "yazi-dds",
+ "yazi-fs",
+ "yazi-macro",
+ "yazi-shared",
+ "yazi-shim",
+ "yazi-vfs",
 ]
 
 [[package]]

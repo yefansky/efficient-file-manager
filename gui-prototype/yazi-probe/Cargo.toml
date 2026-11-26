@@ -10,7 +10,13 @@ publish = false
 yazi-vfs = { path = "../../yazi-vfs" }
 yazi-fs = { path = "../../yazi-fs" }
 yazi-shared = { path = "../../yazi-shared" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+yazi-headless = { path = "../../yazi-headless" }
+yazi-boot = { path = "../../yazi-boot" }
+yazi-config = { path = "../../yazi-config" }
+yazi-dds = { path = "../../yazi-dds" }
+yazi-plugin = { path = "../../yazi-plugin" }
+yazi-scheduler = { path = "../../yazi-scheduler" }
 
 [patch.crates-io]
 ratatui-core = { git = "https://github.com/yazi-rs/ratatui.git", branch = "fix_buffer_diff_wide_cells" }
