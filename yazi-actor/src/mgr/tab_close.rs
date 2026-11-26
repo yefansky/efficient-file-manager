@@ -2,6 +2,7 @@ use anyhow::Result;
 use yazi_core::Ctx;
 use yazi_macro::{render, succ};
 use yazi_parser::mgr::TabCloseForm;
+use yazi_scheduler::NotifyProxy;
 use yazi_shared::data::Data;
 
 use crate::{Actor, act};
@@ -17,6 +18,9 @@ impl Actor for TabClose {
 		let len = cx.tabs().len();
 		if len < 2 || form.idx >= len {
 			succ!();
+		}
+		if cx.tabs()[form.idx].pinned {
+			succ!(NotifyProxy::push_warn("Pinned tab", "Unpin the tab before closing it (t p)."));
 		}
 
 		let tabs = cx.tabs_mut();

@@ -80,6 +80,7 @@ pub enum Spark<'a> {
 	Suspend(crate::VoidForm),
 	TabClose(crate::mgr::TabCloseForm),
 	TabCreate(crate::mgr::TabCreateForm),
+	TabPin(crate::VoidForm),
 	TabRename(crate::mgr::TabRenameForm),
 	TabSwap(crate::ArrowForm),
 	TabSwitch(crate::mgr::TabSwitchForm),
@@ -281,6 +282,7 @@ impl<'a> IntoLua for Spark<'a> {
 			Self::Suspend(b) => b.into_lua(lua),
 			Self::TabClose(b) => b.into_lua(lua),
 			Self::TabCreate(b) => b.into_lua(lua),
+			Self::TabPin(b) => b.into_lua(lua),
 			Self::TabRename(b) => b.into_lua(lua),
 			Self::TabSwap(b) => b.into_lua(lua),
 			Self::TabSwitch(b) => b.into_lua(lua),
@@ -383,6 +385,7 @@ try_from_spark!(
 	mgr:leave,
 	mgr:refresh,
 	mgr:suspend,
+	mgr:tab_pin,
 	mgr:unyank,
 	input:remember,
 	which:dismiss

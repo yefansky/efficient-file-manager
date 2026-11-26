@@ -38,6 +38,9 @@ function Header:flags()
 	local finder = self._tab.finder
 
 	local t = {}
+	if self._tab.pinned then
+		t[#t + 1] = "pinned"
+	end
 	if type(data) == "table" then
 		t[#t + 1] = string.format("search: %s", data[1])
 	end

@@ -15,6 +15,7 @@ pub struct Tab {
 	pub scope:   Scope,
 	pub mode:    Mode,
 	pub pref:    Preference,
+	pub pinned:  bool,
 	pub current: Folder,
 	pub parent:  Option<Folder>,
 
@@ -38,6 +39,7 @@ impl Default for Tab {
 			id,
 			mode: Default::default(),
 			pref: Default::default(),
+			pinned: false,
 			current: Default::default(),
 			parent: Default::default(),
 

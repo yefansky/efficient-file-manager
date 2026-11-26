@@ -27,6 +27,7 @@ impl Tab {
 impl UserData for Tab {
 	fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
 		fields.add_field_method_get("id", |_, me| Ok(me.id));
+		fields.add_field_method_get("pinned", |_, me| Ok(me.pinned));
 		fields.add_cached_field("name", |lua, me| match me.name() {
 			Cow::Borrowed(s) => lua.create_string(s),
 			Cow::Owned(s) => lua.create_external_string(s),
