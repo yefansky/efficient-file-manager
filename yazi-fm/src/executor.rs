@@ -13,7 +13,9 @@ pub(super) struct Executor<'a> {
 
 impl<'a> Executor<'a> {
 	#[inline]
-	pub(super) fn new(app: &'a mut App) -> Self { Self { app } }
+	pub(super) fn new(app: &'a mut App) -> Self {
+		Self { app }
+	}
 
 	pub(super) fn execute(&mut self, action: ActionCow) -> Result<Data> {
 		match action.layer {
@@ -32,7 +34,9 @@ impl<'a> Executor<'a> {
 		}
 	}
 
-	fn null(&mut self, _action: ActionCow) -> Result<Data> { succ!() }
+	fn null(&mut self, _action: ActionCow) -> Result<Data> {
+		succ!()
+	}
 
 	fn app(&mut self, action: ActionCow) -> Result<Data> {
 		let cx = &mut Ctx::new(&action, &mut self.app.core)?;
@@ -75,6 +79,21 @@ impl<'a> Executor<'a> {
 		}
 
 		on!(cd);
+		#[cfg(windows)]
+		if action.name == "shell_context" {
+			use yazi_actor::Actor;
+			return yazi_actor::mgr::ShellContext::act(cx, yazi_actor::yazi_parser::VoidForm::default());
+		}
+		#[cfg(windows)]
+		if action.name == "shell_commit" {
+			use yazi_actor::Actor;
+			use yazi_shared::event::FromAction;
+			let form = yazi_actor::yazi_parser::mgr::ShellCommitForm::from_action(action, &*cx)?;
+			cx.level += 1;
+			let result = yazi_actor::mgr::ShellCommit::act(cx, form);
+			cx.level -= 1;
+			return result;
+		}
 		on!(update_yanked);
 
 		on!(update_files);

@@ -2,19 +2,25 @@ use mlua::{ExternalError, FromLua, IntoLua, Lua, Value};
 use serde::Deserialize;
 use yazi_core::mgr::CdSource;
 use yazi_fs::path::{clean_url, expand_url};
-use yazi_shared::{event::{ActionCow, FromAction}, url::{Url, UrlBuf}};
+use yazi_shared::{
+	event::{ActionCow, FromAction},
+	url::{Url, UrlBuf},
+};
 use yazi_vfs::engine;
 
 #[derive(Debug, Deserialize)]
 pub struct CdForm {
 	#[serde(alias = "0", default)]
-	pub target:        UrlBuf,
+	pub target: UrlBuf,
 	#[serde(default)]
-	pub interactive:   bool,
+	pub interactive: bool,
 	#[serde(default)]
-	raw:               bool,
+	raw: bool,
 	#[serde(default)]
 	pub(crate) source: CdSource,
+	#[cfg(windows)]
+	#[serde(skip)]
+	pub shell_guard: Option<ShellCdGuard>,
 }
 
 impl<C> FromAction<C> for CdForm {
@@ -38,18 +44,40 @@ impl<C> FromAction<C> for CdForm {
 
 impl From<(UrlBuf, CdSource)> for CdForm {
 	fn from((target, source): (UrlBuf, CdSource)) -> Self {
-		Self { target, interactive: false, raw: false, source }
+		Self {
+			target,
+			interactive: false,
+			raw: false,
+			source,
+			#[cfg(windows)]
+			shell_guard: None,
+		}
 	}
 }
 
 impl From<(Url<'_>, CdSource)> for CdForm {
-	fn from((target, source): (Url, CdSource)) -> Self { Self::from((target.to_owned(), source)) }
+	fn from((target, source): (Url, CdSource)) -> Self {
+		Self::from((target.to_owned(), source))
+	}
 }
 
 impl FromLua for CdForm {
-	fn from_lua(_: Value, _: &Lua) -> mlua::Result<Self> { Err("unsupported".into_lua_err()) }
+	fn from_lua(_: Value, _: &Lua) -> mlua::Result<Self> {
+		Err("unsupported".into_lua_err())
+	}
 }
 
 impl IntoLua for CdForm {
-	fn into_lua(self, _: &Lua) -> mlua::Result<Value> { Err("unsupported".into_lua_err()) }
+	fn into_lua(self, _: &Lua) -> mlua::Result<Value> {
+		Err("unsupported".into_lua_err())
+	}
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+pub struct ShellCdGuard {
+	pub tab: yazi_shared::id::Id,
+	pub epoch: u64,
+	pub deadline: u64,
+	pub committed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }

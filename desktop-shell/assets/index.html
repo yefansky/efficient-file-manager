@@ -1,5 +1,6 @@
-<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'"><style>__CSS__
-html,body,#terminal{height:100%;width:100%;margin:0;background:#111;overflow:hidden}</style></head><body><div id="terminal"></div><script>__XTERM__</script><script>__FIT__</script><script>__IMAGE__</script><script>
+<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'"><style>__CSS__
+html,body,#terminal{height:100%;width:100%;margin:0;background:#111;overflow:hidden}
+#recovery{position:absolute;z-index:2;inset:10% 10%;padding:16px;background:#242424;color:white;border:1px solid #aaa} #recovery[hidden]{display:none} #recovery textarea{box-sizing:border-box;width:100%;height:65%;font:14px monospace} </style></head><body><div id="terminal"></div><button id="recovery-open" hidden style="position:absolute;z-index:1;right:4px;top:4px">查看待核对输入</button><section id="recovery" hidden><p id="recovery-label"></p><textarea id="recovery-text" readonly aria-label="尚未写入的输入"></textarea><p>请复制保留内容，并核对已执行操作；不要直接重复整段输入。</p><button id="recovery-close">收起</button></section><script>__XTERM__</script><script>__FIT__</script><script>__IMAGE__</script><script>
 const terminal = new Terminal({cursorBlink:true,scrollback:10000,allowProposedApi:true});
 const fit = new FitAddon.FitAddon(); terminal.loadAddon(fit); terminal.loadAddon(new ImageAddon.ImageAddon());
 terminal.open(document.getElementById('terminal'));
@@ -10,9 +11,38 @@ function enqueue(bytes){if(!inputEnabled){terminal.write("\r\n输入不可用，
 function pump(){if(inputPending || !inputQueue.length)return; inputPending=true; const bytes=inputQueue[0]; let raw=''; for(const b of bytes)raw+=String.fromCharCode(b); post({type:'input',data:btoa(raw)});}
 window.inputWritten = function(){if(inputPending){queuedBytes-=inputQueue[0].length;inputQueue.shift();inputPending=false;pump();}};
 window.inputReady = function(){inputEnabled=true;pump();};
-window.inputStopped = function(){inputEnabled=false;terminal.options.disableStdin=true;terminal.write("\r\n终端已停止，未确认的输入未重试。\r\n");};
+function showRecovery(uncertain){
+  if(!queuedBytes)return;
+  const remainder=new Uint8Array(queuedBytes);let offset=0;for(const chunk of inputQueue){remainder.set(chunk,offset);offset+=chunk.length;}
+  const label=document.getElementById('recovery-label'), text=document.getElementById('recovery-text');
+  const description=uncertain?'以下输入尚未得到确认，可能已部分写入：':'以下是尚未写入终端的输入：';
+  try { text.value=new TextDecoder('utf-8',{fatal:true}).decode(remainder); label.textContent=description; }
+  catch { let raw='';for(let i=0;i<remainder.length;i+=8192)raw+=String.fromCharCode(...remainder.subarray(i,i+8192));text.value=btoa(raw);label.textContent=description+'（非完整 UTF-8 文本，显示 Base64 编码）'; }
+  document.getElementById('recovery').hidden=false;document.getElementById('recovery-open').hidden=false;text.focus();text.select();
+}
+window.inputFailed = function(written){
+  if(inputPending && inputQueue.length){const first=inputQueue[0];const n=Math.min(written,first.length);queuedBytes-=n;inputQueue[0]=first.slice(n);if(!inputQueue[0].length)inputQueue.shift();inputPending=false;}
+  inputEnabled=false;terminal.options.disableStdin=true;
+  terminal.write("\r\n输入写入失败；已写入的字节不会重发，请检查操作结果。\r\n");showRecovery(false);
+};
+window.inputStopped = function(){inputEnabled=false;terminal.options.disableStdin=true;terminal.write("\r\n终端已停止，未确认的输入未重试。\r\n");showRecovery(true);};
 terminal.onData(data=>enqueue(new TextEncoder().encode(data)));
 terminal.onBinary(data=>enqueue(Uint8Array.from(data,c=>c.charCodeAt(0))));
 window.acceptBytes = function(encoded,id){const s=atob(encoded);const bytes=new Uint8Array(s.length);for(let i=0;i<s.length;i++)bytes[i]=s.charCodeAt(i);terminal.write(bytes,()=>post({type:'outputack',id}));};
-window.addEventListener('resize',size); size(); terminal.focus();post({type:'ready'});
+document.getElementById('recovery-open').addEventListener('click',()=>{document.getElementById('recovery').hidden=false;document.getElementById('recovery-text').focus();document.getElementById('recovery-text').select();});
+document.getElementById('recovery-close').addEventListener('click',()=>{document.getElementById('recovery').hidden=true;terminal.focus();});
+window.addEventListener('resize',size); size(); terminal.focus();
+function checkIip(){
+  const host=document.createElement('div');host.style.cssText='position:absolute;left:-10000px;top:0;width:200px;height:100px;visibility:hidden';document.body.appendChild(host);
+  let probe,done=false;
+  function finish(iip){if(done)return;done=true;if(probe)probe.dispose();host.remove();post({type:'ready',iip});}
+  try{
+    new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]));
+    probe=new Terminal({allowProposedApi:true});const addon=new ImageAddon.ImageAddon();probe.open(host);probe.loadAddon(addon);
+    const bytes="\x1b]1337;File=inline=1;size=102;width=32px;height=32px:iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAALUlEQVR4nO3OIQEAAAwCMPpnfJcTAzMxv+TyUwICAgICAgICAgICAgICAutAAQ+qbGpIaeGuAAAAAElFTkSuQmCC\x07";
+    setTimeout(()=>finish(false),5000);
+    probe.write(bytes,()=>{try{const image=addon.getImageAtBufferCell(0,0);const color=image?.getContext('2d').getImageData(0,0,1,1).data;finish(!!color&&color[0]===0&&color[1]===220&&color[2]===0&&color[3]===255);}catch(e){finish(false);}});
+  }catch(e){finish(false);}
+}
+checkIip();
 </script></body></html>

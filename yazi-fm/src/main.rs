@@ -20,6 +20,11 @@ async fn main() -> anyhow::Result<()> {
 
 	yazi_boot::init();
 
+	#[cfg(windows)]
+	if yazi_boot::BOOT.shell_image_protocol.as_deref() == Some("iip") {
+		yazi_adapter::ADAPTOR.enable_shell_iip();
+	}
+
 	let _logs = yazi_fm::init()?;
 
 	yazi_ffi::run(yazi_fm::serve(events)).await

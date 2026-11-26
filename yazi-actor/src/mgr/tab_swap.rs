@@ -22,6 +22,7 @@ impl Actor for TabSwap {
 			succ!();
 		}
 
+		tabs.bump_navigation_epoch();
 		tabs.items.swap(tabs.cursor, new);
 		tabs.cursor = new;
 
