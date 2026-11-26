@@ -48,6 +48,9 @@ impl Xdg {
 	fn load_asset_dir() -> PathBuf {
 		#[cfg(windows)]
 		{
+			if let Some(p) = Self::windows_override("YAZI_ASSET_HOME") {
+				return p;
+			}
 			dirs::cache_dir().map(|p| p.join("yazi")).expect("Failed to get asset directory")
 		}
 		#[cfg(unix)]
@@ -69,6 +72,9 @@ impl Xdg {
 	fn load_state_dir() -> PathBuf {
 		#[cfg(windows)]
 		{
+			if let Some(p) = Self::windows_override("YAZI_STATE_HOME") {
+				return p;
+			}
 			dirs::data_dir().map(|p| p.join("yazi\\state")).expect("Failed to get state directory")
 		}
 		#[cfg(unix)]
@@ -80,6 +86,15 @@ impl Xdg {
 				.or_else(|| dirs::home_dir().map(|h| h.join(".local/state/yazi")))
 				.expect("Failed to get state directory")
 		}
+	}
+
+	#[cfg(windows)]
+	fn windows_override(name: &str) -> Option<PathBuf> {
+		env::var_os(name).map(|value| {
+			let path = PathBuf::from(value);
+			assert!(path.is_absolute(), "{name} must be an absolute path");
+			path
+		})
 	}
 
 	pub fn runtime_dir() -> &'static PathBuf {
