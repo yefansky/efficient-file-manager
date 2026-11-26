@@ -18,12 +18,16 @@ class Pane(tk.Frame):
         self.app, self.side = app, side
         self.entries, self.matches, self.match_index = [], [], 0
         self.current_path = None
+        self.path_error = None
         header = tk.Frame(self, bg=PANEL); header.pack(fill='x', padx=12, pady=(10, 4))
         self.title = tk.Label(header, text=side + '  文件面板', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 10, 'bold')); self.title.pack(side='left')
         tk.Button(header, text='↑ 上一级', command=self.up, relief='flat', bg='#263b50', fg=FG).pack(side='right')
         self.path = tk.StringVar(value=str(start))
         self.path_entry = tk.Entry(self, textvariable=self.path, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat', font=('Microsoft YaHei UI', 10))
         self.path_entry.pack(fill='x', padx=12, ipady=6); self.path_entry.bind('<Return>', lambda e: self.navigate(self.path.get()))
+        self.path_entry.bind('<FocusIn>', self.activate)
+        self.error_text = tk.StringVar(value='')
+        tk.Label(self, textvariable=self.error_text, bg=PANEL, fg='#ffb4a9', anchor='w', wraplength=400).pack(fill='x', padx=12)
         tk.Label(self, text='名称                                    类型', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=14, pady=(10,3))
         area = tk.Frame(self, bg=PANEL); area.pack(fill='both', expand=True, padx=12)
         self.list = tk.Listbox(area, bg='#111e2d', fg=FG, selectbackground='#24596a', selectforeground='white', activestyle='none', relief='flat', font=('Microsoft YaHei UI', 10), exportselection=False)
@@ -36,6 +40,7 @@ class Pane(tk.Frame):
         self.query = tk.StringVar(); self.query.trace_add('write', self.on_query)
         self.search = tk.Entry(bottom, textvariable=self.query, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat')
         self.search.pack(side='left', fill='x', expand=True, padx=7, ipady=4)
+        self.search.bind('<FocusIn>', self.activate)
         self.search.bind('<Escape>', self.clear_search); self.search.bind('<Return>', self.open_selected)
         self.search.bind('<Down>', lambda e: self.move_match(1)); self.search.bind('<Up>', lambda e: self.move_match(-1))
         self.count = tk.Label(bottom, text='', fg=MUTED, bg=PANEL, width=12); self.count.pack(side='right')
@@ -48,9 +53,13 @@ class Pane(tk.Frame):
         try:
             resolved, entries = list_directory(path)
         except (OSError, ValueError) as exc:
-            self.app.status.set(f'无法打开目录：{exc}')
+            self.path_error = f'{self.side}侧无法打开目录：{exc}'
+            self.error_text.set(self.path_error)
+            self.app.status.set(self.path_error)
             if self.current_path is not None: self.path.set(str(self.current_path))
             return False
+        self.path_error = None
+        self.error_text.set('')
         self.current_path = resolved; self.path.set(str(resolved)); self.entries = entries; self.list.delete(0, 'end')
         for item in entries:
             self.list.insert('end', ('▸  ' if item.is_dir else '    ') + item.name)
@@ -90,9 +99,10 @@ class Pane(tk.Frame):
         if not query:
             self.count.config(text=''); return
         self.count.config(text=(f'{self.match_index + 1}/{len(self.matches)}' if self.matches else '无匹配'))
+        self.list.selection_clear(0, 'end')
         if self.matches:
             index = self.matches[self.match_index]
-            self.list.selection_clear(0, 'end'); self.list.selection_set(index); self.list.activate(index); self.list.see(index)
+            self.list.selection_set(index); self.list.activate(index); self.list.see(index)
 
     def move_match(self, delta):
         if self.matches:
@@ -113,6 +123,9 @@ class App:
         self.body = tk.Frame(root, bg=BG); self.body.pack(fill='both', expand=True, padx=18, pady=8)
         self.panels = tk.Frame(self.body, bg=BG); self.panels.pack(fill='both', expand=True)
         self.left = Pane(self, self.panels, '左', left); self.right = Pane(self, self.panels, '右', right)
+        startup_errors = [pane.path_error for pane in (self.left, self.right) if pane.path_error]
+        if startup_errors:
+            self.status.set('；'.join(startup_errors))
         self.left.pack(side='left', fill='both', expand=True, padx=(0,5)); self.right.pack(side='left', fill='both', expand=True, padx=(5,0))
         self.reading = tk.Frame(self.body, bg=PANEL)
         tk.Label(self.reading, text='阅读工作区  ·  只读，不保存', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 12, 'bold')).pack(anchor='w', padx=14, pady=12)

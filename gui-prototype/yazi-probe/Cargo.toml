@@ -1,0 +1,16 @@
+[package]
+name = "m11-yazi-vfs-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+yazi-vfs = { path = "../../yazi-vfs" }
+yazi-fs = { path = "../../yazi-fs" }
+yazi-shared = { path = "../../yazi-shared" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[patch.crates-io]
+ratatui-core = { git = "https://github.com/yazi-rs/ratatui.git", branch = "fix_buffer_diff_wide_cells" }

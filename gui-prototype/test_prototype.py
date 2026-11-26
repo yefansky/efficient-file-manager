@@ -3,6 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 import tkinter as tk
+from types import SimpleNamespace
+from unittest.mock import patch
 from core import list_directory, locate, read_preview, MAX_PREVIEW_BYTES
 from app import App
 
@@ -61,6 +63,93 @@ class PrototypeTests(unittest.TestCase):
             self.assertEqual(len(app.notebook.tabs()), 2)
             app.open_file(self.left / 'Alpha.txt'); self.assertEqual(len(app.notebook.tabs()), 2)
             app.show_panels()
+        finally:
+            root.destroy()
+
+    def test_location_and_focus_safety(self):
+        (self.left / 'alphabet.txt').write_text('third', encoding='utf-8')
+        root = tk.Tk(); root.withdraw()
+        try:
+            app = App(root, self.left, self.right)
+            pane = app.left
+            # Key handler accepts printable characters, but never turns Ctrl shortcuts into text.
+            self.assertEqual(pane.on_list_key(SimpleNamespace(keysym='a', char='a', state=0)), 'break')
+            self.assertEqual(pane.query.get(), 'a')
+            pane.on_list_key(SimpleNamespace(keysym='c', char='c', state=4))
+            self.assertEqual(pane.query.get(), 'a')
+            pane.query.set('alpha')
+            self.assertEqual(len(pane.matches), 2)
+            first = pane.selected().name
+            pane.move_match(1)
+            self.assertNotEqual(first, pane.selected().name)
+            pane.move_match(1)
+            self.assertEqual(first, pane.selected().name)
+            pane.query.set('没有匹配')
+            self.assertIsNone(pane.selected())
+            pane.open_selected()
+            self.assertEqual(len(app.notebook.tabs()), 0)
+            pane.clear_search()
+            self.assertEqual(pane.query.get(), '')
+
+            # The per-pane input widgets must participate in active-pane tracking.
+            app.set_active(app.left)
+            self.assertTrue(app.right.search.bind('<FocusIn>'))
+            self.assertTrue(app.right.path_entry.bind('<FocusIn>'))
+            app.right.activate()
+            self.assertIs(app.active, app.right)
+            with patch.object(app.panels, 'winfo_ismapped', return_value=True):
+                self.assertEqual(app.switch_pane(SimpleNamespace(widget=app.right.list)), 'break')
+            self.assertIs(app.active, app.left)
+        finally:
+            root.destroy()
+
+    def test_navigation_open_and_error_keep_other_state(self):
+        root = tk.Tk(); root.withdraw()
+        try:
+            app = App(root, self.left, self.right)
+            pane = app.left
+            dir_index = next(i for i, entry in enumerate(pane.entries) if entry.name == '目录')
+            pane.list.selection_set(dir_index)
+            pane.open_selected()
+            self.assertEqual(pane.current_path, (self.left / '目录').resolve())
+            self.assertEqual(app.right.current_path, self.right.resolve())
+            pane.up()
+            missing = self.left / 'missing.txt'
+            app.open_file(missing)
+            self.assertIn('无法阅读', app.status.get())
+            self.assertEqual(len(app.notebook.tabs()), 0)
+            app.open_file(self.left / 'Alpha.txt')
+            app.open_file(self.left / '阿尔法.txt')
+            self.assertEqual(len(app.notebook.tabs()), 2)
+            self.assertEqual(pane.current_path, self.left.resolve())
+            self.assertEqual(app.right.current_path, self.right.resolve())
+        finally:
+            root.destroy()
+
+    def test_startup_errors_are_visible_per_pane_and_recoverable(self):
+        missing_left, missing_right = self.base / 'missing-left', self.base / 'missing-right'
+        root = tk.Tk(); root.withdraw()
+        try:
+            app = App(root, missing_left, self.right)
+            self.assertIn('左侧无法打开目录', app.left.error_text.get())
+            self.assertIn('左侧无法打开目录', app.status.get())
+            self.assertEqual(app.right.error_text.get(), '')
+            self.assertIsNone(app.left.current_path)
+            self.assertTrue(app.left.navigate(self.left))
+            self.assertEqual(app.left.error_text.get(), '')
+            self.assertEqual(app.left.current_path, self.left.resolve())
+        finally:
+            root.destroy()
+        root = tk.Tk(); root.withdraw()
+        try:
+            app = App(root, missing_left, missing_right)
+            self.assertIn('左侧无法打开目录', app.left.error_text.get())
+            self.assertIn('右侧无法打开目录', app.right.error_text.get())
+            self.assertIn('左侧无法打开目录', app.status.get())
+            self.assertIn('右侧无法打开目录', app.status.get())
+            self.assertTrue(app.right.navigate(self.right))
+            self.assertEqual(app.right.error_text.get(), '')
+            self.assertIn('左侧无法打开目录', app.left.error_text.get())
         finally:
             root.destroy()
 
