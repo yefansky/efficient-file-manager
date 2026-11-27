@@ -94,18 +94,44 @@ class TabsModesTests(unittest.TestCase):
         pump(self.root, lambda: self.app.right.current_path == self.other)
         self.assertEqual(len(self.app.right.tab_states), 2)
 
-    def test_new_dialog_cancel_and_close_keep_one_tab(self):
+    def test_new_tab_saves_current_directory_and_creates_working_tab_on_navigation(self):
         pane = self.app.left
-        with patch('app.filedialog.askdirectory', return_value='') as choose:
-            pane.new_tab()
-        self.assertTrue(choose.called)
+        pane.new_tab()
+        pane.new_tab()  # Saving the same location twice is idempotent.
         self.assertEqual(len(pane.tab_states), 1)
-        pane.new_tab(self.other)
+        self.assertTrue(pane.tab_states[0]['pinned'])
+        self.assertIn('★', pane.tab_bar.tab(0, 'text'))
+        self.assertEqual(pane.current_path, self.left)
+        pane.navigate(self.other)
         pump(self.root, lambda: pane.tab_index == 1 and pane.current_path == self.other)
+        self.assertEqual([x['path'] for x in pane.tab_states], [self.left, self.other])
+        self.assertTrue(pane.tab_states[0]['pinned'])
+        pane.navigate(self.left)  # Existing path switches rather than duplicates.
+        pump(self.root, lambda: pane.tab_index == 0 and pane.current_path == self.left)
+        pane.navigate(self.other)
+        pump(self.root, lambda: pane.tab_index == 1 and pane.current_path == self.other)
+        self.assertEqual(len(pane.tab_states), 2)
         pane.close_tab()
         pump(self.root, lambda: pane.tab_index == 0 and pane.current_path == self.left)
         pane.close_tab()
         self.assertEqual(len(pane.tab_states), 1)
+
+    def test_fixed_tab_up_and_drive_preserve_directory(self):
+        pane = self.app.left
+        child = self.left / '子目录'; child.mkdir()
+        pane.new_tab()
+        pane.navigate(child)
+        pump(self.root, lambda: pane.tab_index == 1 and pane.current_path == child)
+        self.assertEqual(pane.tab_states[0]['path'], self.left)
+        self.select_tab(pane, 0, self.left)
+        pane.up()
+        pump(self.root, lambda: pane.tab_index == 2 and pane.current_path == self.base)
+        self.assertEqual(pane.tab_states[0]['path'], self.left)
+        self.select_tab(pane, 0, self.left)
+        pane.drive.configure(values=('Z:\\',))
+        pane.drive.set('Z:\\'); pane.choose_drive()
+        pump(self.root, lambda: pane.tab_index == 3 and str(pane.current_path).upper() == 'Z:\\')
+        self.assertEqual(pane.tab_states[0]['path'], self.left)
 
     def test_service_canonical_alias_switches_existing_tab(self):
         pane = self.app.left

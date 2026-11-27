@@ -69,6 +69,13 @@ class GuiSessionTests(unittest.TestCase):
         self.assertEqual([p['path'] for p in app.left.tab_states], [self.left, new])
         self.assertEqual(app.left.tab_states[0]['name'], '固定标签')
         self.assertTrue(app.left.tab_states[0]['pinned'])
+        self.assertIn('★', app.left.tab_bar.tab(0, 'text'))
+        app.left.tab_bar.select(0)
+        pump(self.root, lambda: app.left.current_path == self.left and app.left.tab_index == 0)
+        third = self.left / '第三标签'; third.mkdir()
+        app.left.navigate(third)
+        pump(self.root, lambda: app.left.current_path == third and app.left.tab_index == 2)
+        self.assertEqual(app.left.tab_states[0]['path'], self.left)
 
     def test_unavailable_restored_tab_not_overwritten(self):
         offline = self.base / '不在线'

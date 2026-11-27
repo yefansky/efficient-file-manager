@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from markdown_it import MarkdownIt
 from PIL import Image, ImageTk, ImageOps, UnidentifiedImageError
-from markdown_math_table import extract_table, insert_table, RichMarkdownError
+from markdown_math_table import extract_table, insert_table, RichMarkdownError, _open_link
 from code_highlight import prepare_highlight, apply_highlight, MAX_HIGHLIGHT_SPANS, MAX_HIGHLIGHT_CHARS
 
 FENCE_EXTENSIONS = {'python':'.py', 'py':'.py', 'cpp':'.cpp', 'c++':'.cpp', 'c':'.c',
@@ -33,6 +33,7 @@ def markdown_segments(source, document_path=None):
     parser = MarkdownIt('commonmark', {'html': False}).enable(['table', 'strikethrough'])
     tokens = parser.parse(source)
     output, stack, lists = [], [], []
+    link_sequence = [0]
     def add(text, extra=()):
         if text:
             # Rich blocks carry positional metadata consumed by prepare_markdown;
@@ -51,12 +52,19 @@ def markdown_segments(source, document_path=None):
         for token in children or []:
             if token.type in ('strong_open', 'em_open', 'link_open', 's_open'):
                 marks.append({'strong_open':'strong','em_open':'em','link_open':'link','s_open':'strike'}[token.type])
+                if token.type == 'link_open':
+                    link_sequence[0] += 1
+                    marks.extend(('href@' + (token.attrGet('href') or ''), 'linkid@' + str(link_sequence[0])))
+                    if document_path is not None: marks.append('linkdoc@' + str(document_path))
             elif token.type in ('strong_close', 'em_close', 'link_close', 's_close'):
+                if token.type == 'link_close':
+                    while marks and marks[-1] != 'link': marks.pop()
                 if marks: marks.pop()
             elif token.type == 'code_inline': add(token.content, tuple(marks) + ('code',))
             elif token.type == 'image':
                 alt = token.content or '未命名'
-                add('[图片：' + alt + '，预览暂不显示]', ('__image__', token.attrGet('src') or '', alt))
+                link_tags = tuple(mark for mark in marks if mark.startswith(('href@', 'linkid@', 'linkdoc@')))
+                add('[图片：' + alt + '，预览暂不显示]', ('__image__', token.attrGet('src') or '', alt) + link_tags)
             elif token.type in ('softbreak', 'hardbreak'): add('\n', tuple(marks))
             elif token.type in ('text', 'html_inline'): add_text(token.content, tuple(marks))
     i = 0
@@ -237,7 +245,8 @@ def prepare_markdown(source, document_path=None, cancelled=None):
                 with Image.open(io.BytesIO(png)) as obj:
                     obj.thumbnail((1100, 800)); image = obj.convert('RGBA').copy()
             prepared.append({'kind':'image', 'image':image, 'block':kind in ('__mermaid__','__formula_block__'),
-                             'role':'formula' if kind in ('__formula_inline__','__formula_block__') else 'graphic'})
+                             'role':'formula' if kind in ('__formula_inline__','__formula_block__') else 'graphic',
+                             'link_tags': tags[3:] if kind == '__image__' else ()})
         except Exception as exc:
             label = {'__image__':'图片', '__mermaid__':'Mermaid', '__formula_inline__':'公式', '__formula_block__':'公式'}[kind]
             original = f'{tags[2]}（{tags[1]}）' if kind == '__image__' else text
@@ -261,6 +270,19 @@ def text_while_loading(source):
 
 def render_markdown(widget, segments, palette=None, *, incremental=False, cancelled=None):
     """Apply prepared blocks to Tk on its owning thread."""
+    old_job = getattr(widget, '_body_render_job', None)
+    if old_job:
+        try: widget.after_cancel(old_job)
+        except Exception: pass
+        widget._body_render_job = None
+    if not getattr(widget, '_body_render_destroy_bound', False):
+        def cancel_on_destroy(event):
+            if event.widget is widget and getattr(widget, '_body_render_job', None):
+                try: widget.after_cancel(widget._body_render_job)
+                except Exception: pass
+                widget._body_render_job = None
+        widget.bind('<Destroy>', cancel_on_destroy, add='+')
+        widget._body_render_destroy_bound = True
     for window in getattr(widget, '_rich_windows', []):
         if window.winfo_exists(): window.destroy()
     widget._rich_windows = []
@@ -277,9 +299,26 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
     widget.tag_configure('codeblock', font=('Consolas', 10), background=p['codeblock'], lmargin1=12, lmargin2=12)
     widget.tag_configure('quote', foreground=p['muted'], lmargin1=16, lmargin2=16)
     widget.tag_configure('link', foreground=p['link'], underline=True)
+    # Discard tags and handlers from the previous document, including URLs.
+    for tag in getattr(widget, '_body_link_tags', ()): widget.tag_delete(tag)
+    widget._body_link_tags = []
+    link_targets = []
+    link_by_id = {}
+    def link_tag(tags):
+        href = next((tag[5:] for tag in tags if tag.startswith('href@')), None)
+        identity = next((tag[7:] for tag in tags if tag.startswith('linkid@')), None)
+        document = next((tag[8:] for tag in tags if tag.startswith('linkdoc@')), None)
+        if not href or not identity: return None
+        if identity not in link_by_id:
+            tag = 'body_link_' + str(len(link_targets))
+            link_by_id[identity] = tag
+            link_targets.append((tag, href, document))
+            widget._body_link_tags.append(tag)
+            widget.tag_bind(tag, '<Button-1>', lambda event, url=href, path=document: _open_link(url, path, widget, widget))
+        return link_by_id[identity]
     width = widget.winfo_width()
     content_width = max(240, min(1100, width - 32)) if width > 1 else 640
-    for block in segments:
+    def insert_block(block):
         if isinstance(block, dict) and block['kind'] == 'code':
             start = widget.index('end-1c')
             widget.insert('end', block['text'], ('codeblock',))
@@ -295,7 +334,10 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
                 image.thumbnail((content_width, 1600))
             photo = ImageTk.PhotoImage(image, master=widget)
             widget._rich_images.append(photo)
+            start = widget.index('end-1c')
             widget.image_create('end', image=photo, padx=3, pady=3)
+            tag = link_tag(block.get('link_tags', ()))
+            if tag: widget.tag_add(tag, start, 'end-1c')
             if block.get('block'): widget.insert('end', '\n')
         elif isinstance(block, dict) and block['kind'] == 'table':
             try: widget._rich_windows.append(insert_table(widget, block['rows'], max_width=content_width, palette=p,
@@ -307,4 +349,53 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
                 for row in block['rows']: widget.insert('end', ' | '.join(row) + '\n')
         else:
             text, tags = block
-            widget.insert('end', text, tags)
+            tag = link_tag(tags)
+            visible_tags = tuple(item for item in tags if not item.startswith(('href@', 'linkid@', 'linkdoc@')))
+            widget.insert('end', text, visible_tags + ((tag,) if tag else ()))
+    widget._body_link_targets = link_targets
+    selected = [-1]
+    def select_link(event=None, delta=1):
+        if not link_targets: return
+        next_index = selected[0] + delta
+        if next_index >= len(link_targets) or next_index < 0:
+            if selected[0] >= 0: widget.tag_configure(link_targets[selected[0]][0], background='')
+            selected[0] = -1
+            focus = widget.tk_focusNext() if delta > 0 else widget.tk_focusPrev()
+            if focus is not None: focus.focus_set()
+            return 'break'
+        if selected[0] >= 0: widget.tag_configure(link_targets[selected[0]][0], background='')
+        selected[0] = next_index
+        tag = link_targets[next_index][0]
+        widget.tag_configure(tag, background=p['selected'])
+        ranges = widget.tag_ranges(tag)
+        if ranges: widget.see(ranges[0])
+        return 'break'
+    def open_selected(event=None):
+        if selected[0] < 0: return
+        _, href, document = link_targets[selected[0]]
+        _open_link(href, document, widget, widget)
+        return 'break'
+    def focus_out(event=None):
+        if selected[0] >= 0: widget.tag_configure(link_targets[selected[0]][0], background='')
+        selected[0] = -1
+    widget.bind('<Tab>', lambda event: select_link(event, 1))
+    widget.bind('<Shift-Tab>', lambda event: select_link(event, -1 if selected[0] >= 0 else len(link_targets)))
+    widget.bind('<Return>', open_selected)
+    widget.bind('<FocusOut>', focus_out)
+
+    # Yield between batches so dense documents never monopolize the event loop.
+    widget._body_render_epoch = getattr(widget, '_body_render_epoch', 0) + 1
+    render_epoch = widget._body_render_epoch
+    def render_batch(start):
+        widget._body_render_job = None
+        if not widget.winfo_exists() or widget._body_render_epoch != render_epoch or (cancelled and cancelled()):
+            return
+        old_state = str(widget.cget('state'))
+        if old_state == 'disabled': widget.configure(state='normal')
+        try:
+            end = min(start + (40 if incremental else len(segments)), len(segments))
+            for block in segments[start:end]: insert_block(block)
+        finally:
+            if old_state == 'disabled' and widget.winfo_exists(): widget.configure(state='disabled')
+        if end < len(segments): widget._body_render_job = widget.after(1, lambda: render_batch(end))
+    if segments: render_batch(0)

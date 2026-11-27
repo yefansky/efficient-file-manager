@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog, filedialog
+from tkinter import ttk, messagebox, simpledialog
 from pathlib import Path
 from core import locate, read_preview
 from yazi_service import YaziDirectoryService
@@ -26,6 +26,11 @@ PANEL = '#18273a'
 FG = '#e6edf7'
 MUTED = '#9bacbf'
 ACCENT = '#50c9bb'
+
+# Rich text is displayed in small, cancellable Tk batches. This limit permits
+# ordinary documents with many inline spans while keeping pathological markup
+# bounded; longer or denser input remains readable as plain text.
+MAX_MARKDOWN_SEGMENTS = 1500
 
 def configure_workspace_style(root, palette=None):
     """One compact visual language for directory and reading tabs."""
@@ -101,7 +106,7 @@ class Pane(tk.Frame):
         header = tk.Frame(self, bg=PANEL); header.pack(fill='x', padx=12, pady=(10, 4))
         self.title = tk.Label(header, text=side + '  文件面板', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 10, 'bold')); self.title.pack(side='left')
         tk.Button(header, text='↑ 上一级 (Alt+↑)', command=self.up, relief='flat', bg='#263b50', fg=FG).pack(side='right')
-        tk.Button(header, text='新标签 (Ctrl+T)', command=self.new_tab, relief='flat', bg='#263b50', fg=FG).pack(side='right', padx=3)
+        tk.Button(header, text='固定当前 (Ctrl+T)', command=self.new_tab, relief='flat', bg='#263b50', fg=FG).pack(side='right', padx=3)
         tk.Button(header, text='关闭标签 (Ctrl+W)', command=self.close_tab, relief='flat', bg='#263b50', fg=FG).pack(side='right')
         drive_row = tk.Frame(self, bg=PANEL); drive_row.pack(fill='x', padx=12, pady=(0, 4))
         tk.Label(drive_row, text='盘符 (Alt+D)', bg=PANEL, fg=MUTED).pack(side='left')
@@ -152,6 +157,14 @@ class Pane(tk.Frame):
             self.tab_bar.select(index)
             self.app.status.set(f'已切换到已有标签：{path}')
             return True
+        # A fixed tab keeps its directory. Navigate in a new working tab only
+        # after a different destination is requested, so no duplicate path is
+        # created while the user is still viewing the fixed directory.
+        state = self.tab_states[self.tab_index]
+        if (state.get('pinned') and self.current_path is not None
+                and self.path_key(path) != self.path_key(state['path'])):
+            self.new_tab(path)
+            return True
         self.nav_generation += 1
         self.nav_pending = True
         generation = self.nav_generation
@@ -200,7 +213,7 @@ class Pane(tk.Frame):
         self.current_path = resolved; self.path.set(str(resolved)); self.entries = entries
         self.vcs_status = {}
         self.tab_states[self.tab_index]['path'] = resolved
-        self.tab_bar.tab(self.tab_index, text=self.tab_states[self.tab_index].get('name') or self.tab_label(resolved))
+        self.tab_bar.tab(self.tab_index, text=self.state_label(self.tab_states[self.tab_index]))
         self.filter_active = False
         self.filter_button.config(text='过滤 (Ctrl+S)')
         self.visible_indices = list(range(len(entries)))
@@ -227,6 +240,10 @@ class Pane(tk.Frame):
     def tab_label(path):
         return path.name or str(path)
 
+    @classmethod
+    def state_label(cls, state):
+        return ('★ ' if state.get('pinned') else '') + (state.get('name') or cls.tab_label(state['path']))
+
     @staticmethod
     def path_key(path):
         # Lexical comparison avoids blocking on offline or network paths.
@@ -247,9 +264,16 @@ class Pane(tk.Frame):
     def new_tab(self, path=None):
         self.activate()
         if path is None:
-            path = filedialog.askdirectory(parent=self.app.root, title='选择新标签目录',
-                                           initialdir=str(self.current_path or self.path.get()))
-            if not path: return 'break'
+            if self.current_path is None or self.nav_pending:
+                self.app.status.set('请等待当前目录加载后再固定标签')
+                return 'break'
+            self.save_tab()
+            state = self.tab_states[self.tab_index]
+            state['pinned'] = True
+            self.tab_bar.tab(self.tab_index, text=self.state_label(state))
+            self.app.schedule_session_save()
+            self.app.status.set(f'已固定当前目录：{self.current_path}；进入其他目录时自动新建标签')
+            return 'break'
         path = Path(path)
         index = self.find_tab(path)
         if index is not None:
@@ -518,6 +542,7 @@ class App:
         self.preview_results = queue.Queue()
         self.reading_results = queue.Queue()
         self.preview_generation = 0
+        self._preview_is_directory = False
         self.preview_job = None
         self.focus_mode = False
         self.closed = False
@@ -647,7 +672,7 @@ class App:
             except queue.Empty:
                 break
             if generation == self.preview_generation and self.focus_mode:
-                self.set_preview(value, segments, spans)
+                self.set_preview(value, segments, spans, directory=self._preview_is_directory)
         while True:
             try:
                 key, frame, widget, value, segments, spans = self.reading_results.get_nowait()
@@ -764,7 +789,7 @@ class App:
                         state['name'] = item['name']
                     elif not state['name']:
                         state['name'] = item['name']
-                    pane.tab_bar.tab(index, text=state['name'] or pane.tab_label(state['path']))
+                    pane.tab_bar.tab(index, text=pane.state_label(state))
                     if old_index == active: active_index = index
                     continue
                 state = {'id': uuid.uuid4().hex, 'path': Path(item['path']), 'selected': None,
@@ -772,7 +797,7 @@ class App:
                 indices[key] = len(pane.tab_states)
                 if old_index == active: active_index = len(pane.tab_states)
                 pane.tab_states.append(state)
-                pane.tab_bar.add(tk.Frame(pane.tab_bar), text=item['name'] or pane.tab_label(state['path']))
+                pane.tab_bar.add(tk.Frame(pane.tab_bar), text=pane.state_label(state))
             pane.tab_index = active_index
             pane.tab_bar.select(pane.tab_index)
             pane.tab_switching = False
@@ -869,10 +894,13 @@ class App:
         self.active.drive.focus_set()
         return 'break'
 
-    def set_preview(self, value, segments=None, spans=None):
+    def set_preview(self, value, segments=None, spans=None, *, directory=False):
         self.invalidate_markdown_render(self.preview)
         self.preview.config(state='normal'); self.preview.delete('1.0', 'end')
-        self.preview.configure(wrap='word' if segments is not None else 'none')
+        # Folder icons need breathing room; reset when switching to text or code.
+        self.preview.configure(wrap='word' if segments is not None else 'none',
+                               spacing1=3 if directory else 0,
+                               spacing3=3 if directory else 0)
         self.preview.insert('1.0', value)
         self.preview._markdown_blocks = segments
         self.preview._markdown_prefix = value
@@ -906,10 +934,11 @@ class App:
             self.root.after_cancel(self.preview_job)
             self.preview_job = None
         item = pane.selected()
+        self._preview_is_directory = bool(item and item.is_dir)
         if item is None:
             self.set_preview('选择文件查看预览；目录按 Enter 进入。')
             return
-        self.set_preview('正在读取目录…' if item.is_dir else '正在读取预览…')
+        self.set_preview('正在读取目录…' if item.is_dir else '正在读取预览…', directory=item.is_dir)
         # Merge rapid cursor movement into one preview job. Like Yazi's preview
         # scope, every older job is invalidated immediately when selection changes.
         self.preview_job = self.root.after(100, lambda: self.start_preview(item, generation))
@@ -946,8 +975,8 @@ class App:
                         self.preview_results.put((generation, value, None, None))
                         return
                     loading = text_while_loading(text)
-                    if len(loading) > 500:
-                        self.preview_results.put((generation, value + '[文档格式较复杂，预览显示原文；打开文件可阅读完整渲染]\n\n' + text, None, None))
+                    if len(loading) > MAX_MARKDOWN_SEGMENTS:
+                        self.preview_results.put((generation, value + '[文档格式较复杂，预览显示原文；阅读区同样可能显示原文]\n\n' + text, None, None))
                         return
                     self.preview_results.put((generation, value, loading, None))
                     if cancelled(): return
@@ -955,8 +984,8 @@ class App:
                                                 cancelled=cancelled)
                     table_cells = sum(sum(len(row) for row in block.get('rows', ()))
                                       for block in segments if isinstance(block, dict) and block.get('kind') == 'table')
-                    if len(segments) > 500 or table_cells > 400:
-                        self.preview_results.put((generation, value + '[文档格式较复杂，预览显示原文；打开文件可阅读完整渲染]\n\n' + text, None, None))
+                    if len(segments) > MAX_MARKDOWN_SEGMENTS or table_cells > 400:
+                        self.preview_results.put((generation, value + '[文档格式较复杂，预览显示原文；阅读区同样可能显示原文]\n\n' + text, None, None))
                         return
                     spans = None
                 else:
@@ -1279,7 +1308,7 @@ class App:
                     self.reading_results.put((key, frame, widget, fallback, None, None)); return
                 loading = text_while_loading(source)
                 if cancelled(): return
-                if len(loading) > 500:
+                if len(loading) > MAX_MARKDOWN_SEGMENTS:
                     self.reading_results.put((key, frame, widget, fallback, None, None)); return
                 self.reading_results.put((key, frame, widget, '', loading, None))
                 blocks = prepare_markdown(source, document_path=path,
@@ -1287,7 +1316,7 @@ class App:
                 if cancelled(): return
                 cells = sum(sum(len(row) for row in block.get('rows', ()))
                             for block in blocks if isinstance(block, dict) and block.get('kind') == 'table')
-                if len(blocks) > 500 or cells > 400:
+                if len(blocks) > MAX_MARKDOWN_SEGMENTS or cells > 400:
                     self.reading_results.put((key, frame, widget, fallback, None, None)); return
                 self.reading_results.put((key, frame, widget, '', blocks, None))
             except Exception as exc:
