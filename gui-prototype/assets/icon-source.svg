@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>索引通道</title>
+  <desc>三条档案索引被斜向留白分为两侧，铜色短块标识当前索引。</desc>
+  <g fill="#eee8dc" stroke="#252d2d" stroke-width="8" stroke-linejoin="round">
+    <path d="M24 44H122L111 84H24Z"/>
+    <path d="M140 44H232V84H129Z"/>
+    <path d="M24 108H104L93 148H24Z"/>
+    <path d="M122 108H232V148H111Z"/>
+    <path d="M24 172H86L75 212H24Z"/>
+    <path d="M104 172H232V212H93Z"/>
+  </g>
+  <path d="M188 117H221V139H182Z" fill="#b8784e"/>
+</svg>

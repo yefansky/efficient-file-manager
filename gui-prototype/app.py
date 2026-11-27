@@ -582,6 +582,15 @@ class App:
         self.focus_mode = False
         self.closed = False
         self.root = root; root.title('高效文件管理器'); root.geometry('1200x760'); root.minsize(760, 500); root.configure(bg=BG)
+        # Resolve from the source tree, independent of the launcher's cwd.
+        icon_path = Path(__file__).resolve().parent / 'assets' / 'app.ico'
+        if icon_path.is_file():
+            try:
+                root.iconbitmap(default=str(icon_path))
+                root.iconbitmap(str(icon_path))
+            except tk.TclError:
+                # A missing icon must not stop access to the file manager.
+                pass
         configure_workspace_style(root, self.palette)
         self.status = tk.StringVar(value='只读原型')
         root.protocol('WM_DELETE_WINDOW', self.close)
