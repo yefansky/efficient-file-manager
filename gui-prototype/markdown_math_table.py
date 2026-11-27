@@ -207,7 +207,7 @@ def _inline_text(token):
     return ''.join(parts)
 
 
-def extract_table(tokens, start: int):
+def extract_table(tokens, start: int, *, rich=False):
     """Return (rows, next_index) for one markdown-it table token range.
 
     rows[0] is the header. Unsupported huge tables raise rather than silently
@@ -216,27 +216,44 @@ def extract_table(tokens, start: int):
     if not (0 <= start < len(tokens)) or tokens[start].type != 'table_open':
         raise RichMarkdownError('不是表格起点')
     rows, row, cell = [], None, None
+    formatting, format_row, cell_format, alignments = [], None, None, []
     for index in range(start + 1, len(tokens)):
         token = tokens[index]
-        if token.type == 'tr_open': row = []
-        elif token.type in ('th_open', 'td_open'): cell = []
-        elif token.type == 'inline' and cell is not None: cell.append(_inline_text(token))
+        if token.type == 'tr_open': row, format_row = [], []
+        elif token.type in ('th_open', 'td_open'):
+            cell, cell_format = [], []
+            if not rows:
+                style = token.attrGet('style') or ''
+                alignments.append(next((a for a in ('left','center','right') if f'text-align:{a}' in style), 'left'))
+        elif token.type == 'inline' and cell is not None:
+            cell.append(_inline_text(token))
+            marks = []
+            for child in token.children or []:
+                if child.type in ('strong_open', 'em_open', 'link_open', 's_open'):
+                    marks.append({'strong_open':'strong','em_open':'em','link_open':'link','s_open':'strike'}[child.type])
+                elif child.type in ('strong_close', 'em_close', 'link_close', 's_close'):
+                    if marks: marks.pop()
+                elif child.type in ('text', 'code_inline', 'html_inline'):
+                    cell_format.append((child.content, tuple(marks) + (('code',) if child.type == 'code_inline' else ())))
+                elif child.type in ('softbreak', 'hardbreak'): cell_format.append(('\n', tuple(marks)))
+                elif child.type == 'image': cell_format.append(('[图片：' + (child.content or '未命名') + ']', tuple(marks)))
         elif token.type in ('th_close', 'td_close'):
             value = ''.join(cell or [])
             if len(value) > MAX_CELL_CHARS: raise RichMarkdownError('表格单元格过长')
-            row.append(value); cell = None
+            row.append(value); format_row.append(cell_format); cell = None
             if len(row) > MAX_TABLE_COLUMNS: raise RichMarkdownError('表格列数超过限制')
         elif token.type == 'tr_close':
-            rows.append(row or []); row = None
+            rows.append(row or []); formatting.append(format_row or []); row = None
             if len(rows) > MAX_TABLE_ROWS: raise RichMarkdownError('表格行数超过限制')
             if sum(len(r) for r in rows) > 400: raise RichMarkdownError('表格单元格超过 400，暂不渲染')
         elif token.type == 'table_close':
             if not rows: raise RichMarkdownError('表格为空')
+            if rich: return rows, index + 1, {'cells':formatting, 'alignments':alignments}
             return rows, index + 1
     raise RichMarkdownError('表格未结束')
 
 
-def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None):
+def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None, formatting=None, alignments=None):
     """Embed readable cells in Text; a horizontal scrollbar handles wide tables.
 
     The returned outer frame is parented to text_widget and must not be destroyed
@@ -268,9 +285,29 @@ def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None)
     for r, row in enumerate(rows):
         for c in range(columns):
             value = row[c] if c < len(row) else ''
-            label = tk.Label(grid, text=value, font=('Microsoft YaHei UI', 10, 'bold' if r == 0 else 'normal'),
-                             bg=p['control'] if r == 0 else p['surface'], fg=p['text'],
-                             anchor='nw', justify='left', padx=8, pady=5, wraplength=widths[c]-16)
+            align = (alignments[c] if alignments and c < len(alignments) else 'left')
+            align = align if align in ('left', 'center', 'right') else 'left'
+            anchor = {'left':'nw','center':'n','right':'ne'}[align]
+            fragments = formatting[r][c] if formatting and r < len(formatting) and c < len(formatting[r]) else []
+            if fragments and any(tags for _, tags in fragments):
+                import math
+                lines = sum(max(1, math.ceil(font.measure(line) / max(1, widths[c]-16))) for line in value.split('\n'))
+                label = tk.Text(grid, font=('Microsoft YaHei UI', 10, 'bold' if r == 0 else 'normal'),
+                                bg=p['control'] if r == 0 else p['surface'], fg=p['text'],
+                                width=1, height=max(1, lines), padx=8, pady=5,
+                                borderwidth=0, highlightthickness=0, wrap='word', cursor='arrow')
+                label.tag_configure('strong', font=('Microsoft YaHei UI', 10, 'bold'))
+                label.tag_configure('em', font=('Microsoft YaHei UI', 10, 'italic'))
+                label.tag_configure('strike', overstrike=True)
+                label.tag_configure('code', font=('Consolas', 10), foreground=p['code'])
+                label.tag_configure('link', foreground=p['link'], underline=True)
+                label.tag_configure('alignment', justify=align)
+                for fragment, tags in fragments: label.insert('end', fragment, tuple(tags) + ('alignment',))
+                label.configure(state='disabled')
+            else:
+                label = tk.Label(grid, text=value, font=('Microsoft YaHei UI', 10, 'bold' if r == 0 else 'normal'),
+                                 bg=p['control'] if r == 0 else p['surface'], fg=p['text'],
+                                 anchor=anchor, justify=align, padx=8, pady=5, wraplength=widths[c]-16)
             label.grid(row=r, column=c, sticky='nsew', padx=1, pady=1)
             grid.columnconfigure(c, minsize=widths[c])
     grid.update_idletasks()

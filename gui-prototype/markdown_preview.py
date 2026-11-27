@@ -30,11 +30,15 @@ INLINE_MATH = re.compile(r'(?<!\\)\$(?!\$)([^\n$]{1,512}?)(?<!\\)\$')
 
 
 def markdown_segments(source, document_path=None):
-    parser = MarkdownIt('commonmark', {'html': False}).enable('table')
+    parser = MarkdownIt('commonmark', {'html': False}).enable(['table', 'strikethrough'])
     tokens = parser.parse(source)
     output, stack, lists = [], [], []
     def add(text, extra=()):
-        if text: output.append((text, tuple(stack) + tuple(extra)))
+        if text:
+            # Rich blocks carry positional metadata consumed by prepare_markdown;
+            # wrapping them in a quote or heading must not hide their type.
+            tags = tuple(extra) if extra and extra[0].startswith('__') else tuple(stack) + tuple(extra)
+            output.append((text, tags))
     def add_text(text, marks):
         start = 0
         for match in INLINE_MATH.finditer(text):
@@ -45,9 +49,9 @@ def markdown_segments(source, document_path=None):
     def inline(children):
         marks = []
         for token in children or []:
-            if token.type in ('strong_open', 'em_open', 'link_open'):
-                marks.append({'strong_open':'strong','em_open':'em','link_open':'link'}[token.type])
-            elif token.type in ('strong_close', 'em_close', 'link_close'):
+            if token.type in ('strong_open', 'em_open', 'link_open', 's_open'):
+                marks.append({'strong_open':'strong','em_open':'em','link_open':'link','s_open':'strike'}[token.type])
+            elif token.type in ('strong_close', 'em_close', 'link_close', 's_close'):
                 if marks: marks.pop()
             elif token.type == 'code_inline': add(token.content, tuple(marks) + ('code',))
             elif token.type == 'image':
@@ -60,11 +64,19 @@ def markdown_segments(source, document_path=None):
         token = tokens[i]; typ = token.type
         if typ == 'table_open':
             try:
-                rows, i = extract_table(tokens, i)
-                add(json.dumps(rows, ensure_ascii=False), ('__table__',))
+                rows, i, formatting = extract_table(tokens, i, rich=True)
+                add(json.dumps(rows, ensure_ascii=False), ('__table__', json.dumps(formatting, ensure_ascii=False)))
                 continue
             except RichMarkdownError as exc:
                 add(f'[表格无法渲染：{exc}]\n')
+                # Preserve the original table rather than flattening each cell
+                # into unrelated paragraphs when limits are exceeded.
+                if token.map:
+                    lines = source.splitlines(keepends=True)
+                    add(''.join(lines[token.map[0]:token.map[1]]), ('codeblock',))
+                while i < len(tokens) and tokens[i].type != 'table_close': i += 1
+                i += 1
+                continue
         elif typ == 'heading_open': stack.append(token.tag)
         elif typ == 'heading_close': stack.pop(); add('\n\n')
         elif typ == 'paragraph_close': add('\n\n')
@@ -168,7 +180,8 @@ def prepare_markdown(source, document_path=None, cancelled=None):
         if not kind:
             prepared.append((text, tags)); continue
         if kind == '__table__':
-            prepared.append({'kind':'table', 'rows':json.loads(text)}); continue
+            metadata = json.loads(tags[1]) if len(tags) > 1 else {}
+            prepared.append({'kind':'table', 'rows':json.loads(text), **metadata}); continue
         rich_count += 1
         if rich_count > MAX_RICH_ITEMS:
             original = tags[2] + '：' + tags[1] if kind == '__image__' else text
@@ -223,6 +236,7 @@ def render_markdown(widget, segments, palette=None):
         widget.tag_configure(f'h{level}', font=('Microsoft YaHei UI', size, 'bold'), foreground=p['text'], spacing1=8)
     widget.tag_configure('strong', font=('Microsoft YaHei UI', 10, 'bold'))
     widget.tag_configure('em', font=('Microsoft YaHei UI', 10, 'italic'))
+    widget.tag_configure('strike', overstrike=True)
     widget.tag_configure('code', font=('Consolas', 10), foreground=p['code'])
     widget.tag_configure('codeblock', font=('Consolas', 10), background=p['codeblock'], lmargin1=12, lmargin2=12)
     widget.tag_configure('quote', foreground=p['muted'], lmargin1=16, lmargin2=16)
@@ -248,7 +262,8 @@ def render_markdown(widget, segments, palette=None):
             widget.image_create('end', image=photo, padx=3, pady=3)
             if block.get('block'): widget.insert('end', '\n')
         elif isinstance(block, dict) and block['kind'] == 'table':
-            try: widget._rich_windows.append(insert_table(widget, block['rows'], max_width=content_width, palette=p))
+            try: widget._rich_windows.append(insert_table(widget, block['rows'], max_width=content_width, palette=p,
+                                                          formatting=block.get('cells'), alignments=block.get('alignments')))
             except (ValueError, RichMarkdownError) as exc:
                 widget.insert('end', f'[表格无法渲染：{exc}]\n', ('code',))
                 for row in block['rows']: widget.insert('end', ' | '.join(row) + '\n')
