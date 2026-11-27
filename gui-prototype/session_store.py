@@ -9,6 +9,7 @@ import ntpath
 import os
 from pathlib import Path
 import tempfile
+import errno
 
 
 class SessionError(Exception):
@@ -69,6 +70,11 @@ class SessionStore:
             if handle.tell() == 0:
                 handle.write(b'0'); handle.flush()
             handle.seek(0)
+        except OSError as exc:
+            if handle is not None:
+                handle.close()
+            raise SessionError(f'无法访问标签记录锁文件：{exc}') from exc
+        try:
             if os.name == 'nt':
                 import msvcrt
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
@@ -79,7 +85,9 @@ class SessionStore:
         except OSError as exc:
             if handle is not None:
                 handle.close()
-            raise SessionLocked(f'无法取得标签记录写入锁：{exc}') from exc
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise SessionLocked(f'标签记录正被其他进程使用：{exc}') from exc
+            raise SessionError(f'无法取得标签记录写入锁：{exc}') from exc
 
     def _read(self):
         try:

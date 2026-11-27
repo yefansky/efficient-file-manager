@@ -15,7 +15,7 @@ from file_operations import plan_operation, execute_operation, OperationError
 from context_menu import ContextMenu, ComparisonSelection, ExternalToolError
 from plugin_context.contract import PluginContext
 from plugin_context.runner import PluginRunner, PluginError
-from session_store import SessionStore, SessionError
+from session_store import SessionStore, SessionError, SessionLocked
 from markdown_preview import markdown_segments, prepare_markdown, text_while_loading, render_markdown
 from code_highlight import prepare_highlight, apply_highlight
 from html_preview import render_html_preview
@@ -601,7 +601,7 @@ class Pane(tk.Frame):
         return 'break'
 
 class App:
-    def __init__(self, root, left, right, service=None):
+    def __init__(self, root, left, right, service=None, session_store=None):
         executable = os.environ.get('YAZI_GUI_BRIDGE', '')
         self.service = service or YaziDirectoryService(executable)
         self.results = queue.Queue()
@@ -629,7 +629,7 @@ class App:
         session_path = os.environ.get('YAZI_GUI_SESSION')
         if session_path:
             try:
-                store = SessionStore(session_path)
+                store = session_store or SessionStore(session_path)
                 store.acquire()
                 session_data = store.load()
                 self.session_store = store
@@ -759,7 +759,7 @@ class App:
         root.bind('<Shift-Tab>', self.switch_pane)
         root.bind('<Control-Prior>', lambda event: self.page_table(event, -1))
         root.bind('<Control-Next>', lambda event: self.page_table(event, 1))
-        root.bind('<BackSpace>', self.reading_back)
+        root.bind('<BackSpace>', self.workspace_backspace)
         root.bind('<Escape>', self.reading_back)
         root.bind('<Alt-Up>', lambda e: (self.active.up(), 'break')[1])
         root.bind('<F1>', lambda event: self.open_settings())
@@ -1206,6 +1206,20 @@ class App:
             if isinstance(widget, tk.Text) and str(widget.cget('state')) != 'disabled':
                 return None
         self.show_panels()
+        return 'break'
+
+    def workspace_backspace(self, event):
+        """Navigate from non-editing controls as well as the file list."""
+        if self.reading.winfo_manager() == 'pack':
+            return self.reading_back(event)
+        if event.state & (0x1 | 0x4 | 0x8):
+            return None
+        widget = event.widget
+        if isinstance(widget, (tk.Entry, ttk.Entry, tk.Spinbox)):
+            return None
+        if isinstance(widget, tk.Text) and str(widget.cget('state')) != 'disabled':
+            return None
+        self.active.up()
         return 'break'
 
     def bind_reading_back(self, widget):
@@ -2155,8 +2169,22 @@ class App:
                         self.show_html(widget)
 
 if __name__ == '__main__':
+    session_path = os.environ.get('YAZI_GUI_SESSION')
+    probe = None
+    if session_path:
+        probe = SessionStore(session_path)
+        try:
+            probe.acquire()
+        except SessionLocked:
+            probe = None
+            from instance_router import route_existing
+            if route_existing(session_path):
+                sys.exit(0)
+        except SessionError:
+            # App will explain the actual storage error without overwriting data.
+            probe = None
     start = Path.cwd()
     left = Path(sys.argv[1]) if len(sys.argv) > 1 else start
     right = Path(sys.argv[2]) if len(sys.argv) > 2 else start
     set_windows_app_identity()
-    root = tk.Tk(); App(root, left, right); root.mainloop()
+    root = tk.Tk(); App(root, left, right, session_store=probe); root.mainloop()

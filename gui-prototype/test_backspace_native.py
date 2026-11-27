@@ -104,6 +104,28 @@ class NativeBackspaceTests(unittest.TestCase):
                         pane.list.event_generate('<KeyPress-BackSpace>', when='now'); root.update()
                         pump(root, lambda: pane.current_path == base and not pane.nav_pending)
                         assert len(pane.tab_states) == existing_count
+                        # A toolbar control can hold focus after a mouse click;
+                        # Backspace still applies to the active pane.
+                        pane.navigate(left); pump(root, lambda: pane.current_path == left and not pane.nav_pending)
+                        button = tk.Button(root, text='test'); button.pack()
+                        button.focus_force(); root.update()
+                        assert root.focus_get() is button
+                        button.event_generate('<KeyPress-BackSpace>', when='now'); root.update()
+                        pump(root, lambda: pane.current_path == base and not pane.nav_pending)
+                        button.destroy()
+
+                        # Reproduce the reported path exactly with a fake directory
+                        # service: no user directory or files are accessed.
+                        reported = Path(r'G:\private_brain\实验室\yazi-work\yazi')
+                        expected = Path(r'G:\private_brain\实验室\yazi-work')
+                        with patch.object(app.service, 'list_directory', side_effect=lambda path: (Path(path), [])), \
+                             patch.object(app, 'submit_vcs_status'):
+                            pane.navigate(reported)
+                            pump(root, lambda: pane.current_path == reported and not pane.nav_pending)
+                            pane.list.focus_force(); root.update()
+                            pane.list.event_generate('<KeyPress-BackSpace>', when='now'); root.update()
+                            pump(root, lambda: pane.current_path == expected and not pane.nav_pending)
+                            assert str(pane.current_path) == str(expected)
                         result.put(None)
                     finally:
                         app.close(); root = None
