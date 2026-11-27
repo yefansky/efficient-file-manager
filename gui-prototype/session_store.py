@@ -143,6 +143,28 @@ class SessionStore:
                 except OSError:
                     pass  # original save failure remains visible; temp may remain
 
+    def backup_original(self):
+        """Preserve loaded bytes before a one-time session migration."""
+        if self._lock_file is None or not self._loaded:
+            raise SessionError('必须先取得锁并成功读取旧记录')
+        raw = self._read()
+        if raw is None or _digest(raw) != self._expected:
+            self._loaded = False
+            raise SessionChanged('标签记录已被外部更改，不会覆盖')
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(prefix='tabs-before-dedup-', suffix='.json', dir=self.path.parent)
+            with os.fdopen(fd, 'wb') as out:
+                out.write(raw); out.flush(); os.fsync(out.fileno())
+            if _digest(self._read()) != self._expected:
+                self._loaded = False
+                raise SessionChanged('标签记录已被外部更改，不会覆盖')
+            return Path(tmp)
+        except SessionError:
+            raise
+        except OSError as exc:
+            raise SessionError(f'标签备份失败，原记录不会覆盖：{exc}') from exc
+
     def close(self):
         if self._lock_file is None:
             return

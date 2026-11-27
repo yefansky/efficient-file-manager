@@ -6,7 +6,7 @@ import queue
 import threading
 import uuid
 import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import ttk, messagebox, simpledialog, filedialog
 from pathlib import Path
 from core import locate, read_preview
 from yazi_service import YaziDirectoryService
@@ -16,6 +16,7 @@ from plugin_context.contract import PluginContext
 from plugin_context.runner import PluginRunner, PluginError
 from session_store import SessionStore, SessionError
 from markdown_preview import markdown_segments, prepare_markdown, text_while_loading, render_markdown
+from code_highlight import prepare_highlight, apply_highlight
 from themes import THEMES, DEFAULT_THEME, BASE_ROLES, load_preference, save_preference
 
 BG = '#101a2a'
@@ -140,6 +141,13 @@ class Pane(tk.Frame):
         self.app.set_active(self)
 
     def navigate(self, path):
+        index = self.find_tab(path, exclude=self.tab_index)
+        if index is not None:
+            self.nav_generation += 1
+            self.nav_pending = False
+            self.tab_bar.select(index)
+            self.app.status.set(f'已切换到已有标签：{path}')
+            return True
         self.nav_generation += 1
         self.nav_pending = True
         generation = self.nav_generation
@@ -162,6 +170,27 @@ class Pane(tk.Frame):
                 self.path.set(str(self.current_path))
             return
         resolved, entries = result
+        existing = self.find_tab(resolved, exclude=self.tab_index)
+        if existing is not None:
+            # A service may canonicalise a symlink or alias to an existing path.
+            # A newly-created transient tab is removed; a pre-existing tab keeps
+            # its old path and selection, and we switch to the existing target.
+            if self.tab_states[self.tab_index].get('_new'):
+                index = self.tab_index
+                self.tab_switching = True
+                self.tab_bar.forget(index)
+                del self.tab_states[index]
+                if index < existing: existing -= 1
+                self.tab_index = min(index, len(self.tab_states)-1)
+                self.tab_bar.select(existing)
+                self.tab_index = existing
+                self.tab_switching = False
+                self.load_tab(existing)
+            else:
+                self.tab_bar.select(existing)
+            self.app.status.set(f'已切换到已有标签：{resolved}')
+            return
+        self.tab_states[self.tab_index].pop('_new', None)
         self.path_error = None
         self.error_text.set('')
         self.current_path = resolved; self.path.set(str(resolved)); self.entries = entries
@@ -192,6 +221,16 @@ class Pane(tk.Frame):
     def tab_label(path):
         return path.name or str(path)
 
+    @staticmethod
+    def path_key(path):
+        # Lexical comparison avoids blocking on offline or network paths.
+        return os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(path))))
+
+    def find_tab(self, path, exclude=None):
+        key = self.path_key(path)
+        return next((i for i, state in enumerate(self.tab_states)
+                     if i != exclude and self.path_key(state['path']) == key), None)
+
     def save_tab(self):
         state = self.tab_states[self.tab_index]
         if self.current_path is not None:
@@ -200,8 +239,18 @@ class Pane(tk.Frame):
         state['selected'] = str(selected.path) if selected else None
 
     def new_tab(self, path=None):
-        path = Path(path or self.current_path or self.path.get())
-        self.tab_states.append({'id': uuid.uuid4().hex, 'path': path, 'selected': None, 'name': None, 'pinned': False})
+        self.activate()
+        if path is None:
+            path = filedialog.askdirectory(parent=self.app.root, title='选择新标签目录',
+                                           initialdir=str(self.current_path or self.path.get()))
+            if not path: return 'break'
+        path = Path(path)
+        index = self.find_tab(path)
+        if index is not None:
+            self.tab_bar.select(index)
+            self.app.status.set(f'已切换到已有标签：{path}')
+            return 'break'
+        self.tab_states.append({'id': uuid.uuid4().hex, 'path': path, 'selected': None, 'name': None, 'pinned': False, '_new': True})
         self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(path))
         self.tab_bar.select(len(self.tab_states) - 1)
         self.activate()
@@ -212,7 +261,8 @@ class Pane(tk.Frame):
         if len(self.tab_states) == 1:
             self.app.status.set('每侧至少保留一个标签'); return 'break'
         if self.tab_states[self.tab_index].get('pinned'):
-            self.app.status.set('固定标签不能关闭'); return 'break'
+            if not messagebox.askyesno('关闭固定标签', '该标签已固定，仍要关闭吗？', parent=self.app.root):
+                return 'break'
         index = self.tab_index
         self.tab_switching = True
         self.nav_generation += 1
@@ -430,6 +480,7 @@ class App:
         self.preview_results = queue.Queue()
         self.reading_results = queue.Queue()
         self.preview_generation = 0
+        self.preview_job = None
         self.focus_mode = False
         self.closed = False
         self.root = root; root.title('私有文件管理器 · 图形原型'); root.geometry('1200x760'); root.minsize(760, 500); root.configure(bg=BG)
@@ -534,24 +585,32 @@ class App:
             pane.finish_search(generation, matches)
         while True:
             try:
-                generation, value, segments = self.preview_results.get_nowait()
+                generation, value, segments, spans = self.preview_results.get_nowait()
             except queue.Empty:
                 break
             if generation == self.preview_generation and self.focus_mode:
-                self.set_preview(value, segments)
+                self.set_preview(value, segments, spans)
         while True:
             try:
-                key, frame, widget, value, segments = self.reading_results.get_nowait()
+                key, frame, widget, value, segments, spans = self.reading_results.get_nowait()
             except queue.Empty:
                 break
             if self.tabs.get(key) is frame and widget.winfo_exists():
+                if segments is False:
+                    self.notebook.forget(frame); del self.tabs[key]; frame.destroy()
+                    self.status.set(value)
+                    if not self.tabs: self.show_panels()
+                    continue
                 widget.config(state='normal'); widget.delete('1.0', 'end')
                 widget.insert('end', value)
                 widget._markdown_blocks = segments
                 widget._markdown_prefix = value
+                widget._code_spans = spans
                 if segments is not None:
                     render_markdown(widget, segments, self.palette)
                     self.apply_workspace_colors(widget)
+                elif spans:
+                    apply_highlight(widget, spans, self.palette)
                 widget.config(state='disabled')
         while True:
             try:
@@ -596,6 +655,9 @@ class App:
                     return
             self.session_store.close()
         self.closed = True
+        if self.preview_job:
+            self.root.after_cancel(self.preview_job)
+            self.preview_job = None
         self.root.after_cancel(self.poll_job)
         self.service.close()
         # Complete Tk's deferred theme/layout notifications before teardown.
@@ -607,17 +669,44 @@ class App:
         messagebox.showwarning('标签记录', self.session_error, parent=self.root)
 
     def restore_session(self, data):
+        duplicate = any(len({Pane.path_key(item['path']) for item in data[side]['tabs']}) != len(data[side]['tabs'])
+                        for side in ('left', 'right'))
+        if duplicate and self.session_store:
+            try:
+                backup = self.session_store.backup_original()
+                self.session_error = f'旧标签记录含重复路径，已备份至 {backup}；每侧已合并重复标签。'
+            except (OSError, SessionError) as exc:
+                self.session_store.close()
+                self.session_store = None
+                self.session_error = f'旧标签记录含重复路径，备份失败，本次标签变化不会写入，原记录保留：{exc}'
         for pane, side in ((self.left, 'left'), (self.right, 'right')):
             pane.tab_switching = True
             while pane.tab_bar.tabs():
                 pane.tab_bar.forget(0)
             pane.tab_states = []
-            for item in data[side]['tabs']:
+            indices = {}
+            active = data[side]['active']
+            active_index = 0
+            for old_index, item in enumerate(data[side]['tabs']):
+                key = Pane.path_key(item['path'])
+                if key in indices:
+                    index = indices[key]
+                    state = pane.tab_states[index]
+                    state['pinned'] = state['pinned'] or item['pinned']
+                    if old_index == active and item['name']:
+                        state['name'] = item['name']
+                    elif not state['name']:
+                        state['name'] = item['name']
+                    pane.tab_bar.tab(index, text=state['name'] or pane.tab_label(state['path']))
+                    if old_index == active: active_index = index
+                    continue
                 state = {'id': uuid.uuid4().hex, 'path': Path(item['path']), 'selected': None,
                          'name': item['name'], 'pinned': item['pinned']}
+                indices[key] = len(pane.tab_states)
+                if old_index == active: active_index = len(pane.tab_states)
                 pane.tab_states.append(state)
                 pane.tab_bar.add(tk.Frame(pane.tab_bar), text=item['name'] or pane.tab_label(state['path']))
-            pane.tab_index = data[side]['active']
+            pane.tab_index = active_index
             pane.tab_bar.select(pane.tab_index)
             pane.tab_switching = False
             pane.load_tab(pane.tab_index)
@@ -713,15 +802,18 @@ class App:
         self.active.drive.focus_set()
         return 'break'
 
-    def set_preview(self, value, segments=None):
+    def set_preview(self, value, segments=None, spans=None):
         self.preview.config(state='normal'); self.preview.delete('1.0', 'end')
         self.preview.configure(wrap='word' if segments is not None else 'none')
         self.preview.insert('1.0', value)
         self.preview._markdown_blocks = segments
         self.preview._markdown_prefix = value
+        self.preview._code_spans = spans
         if segments is not None:
             render_markdown(self.preview, segments, self.palette)
             self.apply_workspace_colors(self.preview)
+        elif spans:
+            apply_highlight(self.preview, spans, self.palette)
         self.preview.config(state='disabled')
 
     def update_preview(self, pane):
@@ -729,29 +821,80 @@ class App:
             return
         self.preview_generation += 1
         generation = self.preview_generation
+        if self.preview_job:
+            self.root.after_cancel(self.preview_job)
+            self.preview_job = None
         item = pane.selected()
         if item is None:
             self.set_preview('选择文件查看预览；目录按 Enter 进入。')
             return
-        if item.is_dir:
-            self.set_preview(f'目录：{item.path}\n按 Enter 进入。')
+        self.set_preview('正在读取目录…' if item.is_dir else '正在读取预览…')
+        # Merge rapid cursor movement into one preview job. Like Yazi's preview
+        # scope, every older job is invalidated immediately when selection changes.
+        self.preview_job = self.root.after(100, lambda: self.start_preview(item, generation))
+
+    def start_preview(self, item, generation):
+        self.preview_job = None
+        if self.closed or generation != self.preview_generation or not self.focus_mode:
             return
-        self.set_preview('正在读取预览…')
         def work():
             try:
+                cancelled = lambda: self.closed or generation != self.preview_generation
+                if item.is_dir:
+                    resolved, entries = self.service.list_directory(item.path)
+                    if cancelled(): return
+                    shown = entries[:200]
+                    lines = [f'目录：{resolved}  ·  {len(entries)} 项', '按 Enter 进入。', '']
+                    lines.extend(f'{entry_icon(entry)}  {entry.name}' for entry in shown)
+                    if not entries: lines.append('（空目录）')
+                    if len(entries) > len(shown): lines.append(f'… 仅显示前 {len(shown)} 项，请进入目录查看更多')
+                    self.preview_results.put((generation, '\n'.join(lines), None, None))
+                    return
                 text, encoding = read_preview(item.path)
+                if cancelled(): return
                 is_markdown = item.path.suffix.casefold() in ('.md', '.markdown')
                 value = f'{item.path}  ·  {encoding}  ·  只读\n\n' + ('' if is_markdown else text)
                 if is_markdown:
-                    self.preview_results.put((generation, value, text_while_loading(text)))
+                    # Preview is intentionally bounded; the reading tab still has
+                    # the full document, preventing huge rich Tk trees on selection.
+                    if len(text) > 65536:
+                        # Do not feed incomplete fences, tables or formulas to
+                        # the renderer. Reading the document remains unabridged.
+                        excerpt = text[:65536].rsplit('\n', 1)[0]
+                        value += '[文档较长，预览以原文显示前 65536 字符；打开文件可阅读完整内容]\n\n' + excerpt
+                        self.preview_results.put((generation, value, None, None))
+                        return
+                    loading = text_while_loading(text)
+                    if len(loading) > 500:
+                        self.preview_results.put((generation, value + '[文档格式较复杂，预览显示原文；打开文件可阅读完整渲染]\n\n' + text, None, None))
+                        return
+                    self.preview_results.put((generation, value, loading, None))
+                    if cancelled(): return
                     segments = prepare_markdown(text, document_path=item.path,
-                                                cancelled=lambda: self.closed or generation != self.preview_generation)
+                                                cancelled=cancelled)
+                    table_cells = sum(sum(len(row) for row in block.get('rows', ()))
+                                      for block in segments if isinstance(block, dict) and block.get('kind') == 'table')
+                    if len(segments) > 500 or table_cells > 100:
+                        self.preview_results.put((generation, value + '[文档格式较复杂，预览显示原文；打开文件可阅读完整渲染]\n\n' + text, None, None))
+                        return
+                    spans = None
                 else:
                     segments = None
+                    if len(text) > 65536:
+                        text = text[:65536]
+                        value = f'{item.path}  ·  {encoding}  ·  只读\n\n[预览仅显示前 65536 字符；打开文件可阅读完整内容]\n\n' + text
+                    spans = prepare_highlight(item.path, text, cancelled=cancelled)
+                    # Translate file-relative indices past the header and optional notice.
+                    offset = value[:-len(text)].count('\n') if text else value.count('\n')
+                    spans = [(tag, f'{int(start.split(".")[0]) + offset}.{start.split(".")[1]}',
+                                   f'{int(end.split(".")[0]) + offset}.{end.split(".")[1]}')
+                             for tag, start, end in spans]
             except Exception as exc:
                 value = f'无法预览：{exc}'
                 segments = None
-            self.preview_results.put((generation, value, segments))
+                spans = None
+            if not self.closed and generation == self.preview_generation:
+                self.preview_results.put((generation, value, segments, spans))
         threading.Thread(target=work, daemon=True, name=f'preview-{generation}').start()
 
     def context_snapshot(self):
@@ -821,7 +964,11 @@ class App:
         self.apply_workspace_colors(self.root)
         if hasattr(self, 'active'): self.set_active(self.active)
         for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
-            if widget is None or getattr(widget, '_markdown_blocks', None) is None:
+            if widget is None:
+                continue
+            if getattr(widget, '_markdown_blocks', None) is None:
+                if getattr(widget, '_code_spans', None):
+                    apply_highlight(widget, widget._code_spans, self.palette)
                 continue
             position = widget.yview()[0]
             widget.config(state='normal'); widget.delete('1.0', 'end')
@@ -1010,19 +1157,25 @@ class App:
         if path.suffix.casefold() in ('.md', '.markdown'):
             self.open_markdown(path, key)
             return
-        try:
-            content, encoding = read_preview(path)
-        except (OSError, ValueError) as exc:
-            self.status.set(f'无法阅读 {path.name}：{exc}'); return
         frame = tk.Frame(self.notebook, bg=PANEL)
-        tk.Label(frame, text=f'{path}   ·   {encoding}   ·   只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
+        tk.Label(frame, text=f'{path}   ·   只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
         text = tk.Text(frame, wrap='none', bg='#111e2d', fg=FG, insertbackground=FG, relief='flat', font=('Consolas', 11))
         bar = ttk.Scrollbar(frame, orient='vertical', command=text.yview, style='File.Vertical.TScrollbar'); text.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); text.pack(fill='both', expand=True)
-        text.insert('1.0', content)
+        text.insert('1.0', '正在读取…')
         text.configure(state='disabled')
         self.notebook.add(frame, text=path.name); self.tabs[key] = frame; self.notebook.select(frame)
         self.apply_workspace_colors(frame)
         self.status.set(f'只读打开：{path}'); self.show_reading()
+        def work():
+            try:
+                cancelled = lambda: self.closed or self.tabs.get(key) is not frame
+                content, encoding = read_preview(path)
+                if cancelled(): return
+                spans = prepare_highlight(path, content, cancelled=cancelled)
+                if not cancelled(): self.reading_results.put((key, frame, text, content, None, spans))
+            except Exception as exc:
+                self.reading_results.put((key, frame, text, f'无法阅读 {path.name}：{exc}', False, None))
+        threading.Thread(target=work, daemon=True, name='code-reading').start()
 
     def open_markdown(self, path, key):
         frame = tk.Frame(self.notebook, bg=PANEL)
@@ -1037,12 +1190,26 @@ class App:
         def work():
             try:
                 source, encoding = read_preview(path)
-                self.reading_results.put((key, frame, widget, '', text_while_loading(source)))
+                cancelled = lambda: self.closed or self.tabs.get(key) is not frame
+                if cancelled(): return
+                fallback = '[文档较长或格式复杂，为保持流畅显示完整原文；富内容未渲染]\n\n' + source
+                if len(source) > 65536:
+                    self.reading_results.put((key, frame, widget, fallback, None, None)); return
+                loading = text_while_loading(source)
+                if cancelled(): return
+                if len(loading) > 500:
+                    self.reading_results.put((key, frame, widget, fallback, None, None)); return
+                self.reading_results.put((key, frame, widget, '', loading, None))
                 blocks = prepare_markdown(source, document_path=path,
-                                          cancelled=lambda: self.closed or self.tabs.get(key) is not frame)
-                self.reading_results.put((key, frame, widget, '', blocks))
+                                          cancelled=cancelled)
+                if cancelled(): return
+                cells = sum(sum(len(row) for row in block.get('rows', ()))
+                            for block in blocks if isinstance(block, dict) and block.get('kind') == 'table')
+                if len(blocks) > 500 or cells > 100:
+                    self.reading_results.put((key, frame, widget, fallback, None, None)); return
+                self.reading_results.put((key, frame, widget, '', blocks, None))
             except Exception as exc:
-                self.reading_results.put((key, frame, widget, f'无法阅读 {path.name}：{exc}', None))
+                self.reading_results.put((key, frame, widget, f'无法阅读 {path.name}：{exc}', None, None))
         threading.Thread(target=work, daemon=True, name='markdown-reading').start()
 
     def show_reading(self):

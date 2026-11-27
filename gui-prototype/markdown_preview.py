@@ -11,6 +11,14 @@ from urllib.parse import unquote, urlsplit
 from markdown_it import MarkdownIt
 from PIL import Image, ImageTk, ImageOps, UnidentifiedImageError
 from markdown_math_table import extract_table, insert_table, RichMarkdownError
+from code_highlight import prepare_highlight, apply_highlight, MAX_HIGHLIGHT_SPANS, MAX_HIGHLIGHT_CHARS
+
+FENCE_EXTENSIONS = {'python':'.py', 'py':'.py', 'cpp':'.cpp', 'c++':'.cpp', 'c':'.c',
+                    'lua':'.lua', 'js':'.js', 'javascript':'.js', 'jsx':'.jsx',
+                    'ts':'.ts', 'typescript':'.ts', 'tsx':'.tsx', 'html':'.html',
+                    'css':'.css', 'json':'.json', 'rust':'.rs', 'rs':'.rs',
+                    'sh':'.sh', 'bash':'.sh', 'sql':'.sql', 'xml':'.xml',
+                    'yaml':'.yaml', 'yml':'.yml', 'toml':'.toml'}
 
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 MAX_IMAGE_PIXELS = 16_000_000
@@ -68,7 +76,9 @@ def markdown_segments(source, document_path=None):
         elif typ in ('fence', 'code_block'):
             if typ == 'fence' and token.info.strip().split(' ', 1)[0].casefold() == 'mermaid':
                 add(token.content, ('__mermaid__',))
-            else: add(token.content + '\n', ('codeblock',))
+            else:
+                lang = token.info.strip().split(' ', 1)[0].casefold() if typ == 'fence' else ''
+                add(token.content + '\n', ('codeblock', 'lang:' + lang) if lang in FENCE_EXTENSIONS else ('codeblock',))
         elif typ in ('bullet_list_open', 'ordered_list_open'): lists.append([typ, int(token.attrGet('start') or 1)])
         elif typ in ('bullet_list_close', 'ordered_list_close'):
             if lists: lists.pop()
@@ -137,7 +147,7 @@ def _render_diagram(source, cancelled=None):
 
 def prepare_markdown(source, document_path=None, cancelled=None):
     """Prepare on a worker thread; network images never fetched."""
-    prepared, rich_count, diagram_count = [], 0, 0
+    prepared, rich_count, diagram_count, syntax_count, syntax_chars = [], 0, 0, 0, 0
     segments = markdown_segments(source, document_path)
     formula_items = [(text, tags[0] == '__formula_block__') for text, tags in segments
                      if tags and tags[0] in ('__formula_inline__', '__formula_block__')][:MAX_RICH_ITEMS]
@@ -149,6 +159,12 @@ def prepare_markdown(source, document_path=None, cancelled=None):
         if cancelled and cancelled():
             return prepared
         kind = tags[0] if tags and tags[0].startswith('__') else None
+        if (len(tags) > 1 and tags[0] == 'codeblock' and tags[1].startswith('lang:')
+                and syntax_count < MAX_HIGHLIGHT_SPANS and syntax_chars < MAX_HIGHLIGHT_CHARS):
+            syntax_source = text[:MAX_HIGHLIGHT_CHARS - syntax_chars]; syntax_chars += len(syntax_source)
+            spans = prepare_highlight('code' + FENCE_EXTENSIONS[tags[1][5:]], syntax_source, cancelled or (lambda: False))
+            spans = spans[:MAX_HIGHLIGHT_SPANS - syntax_count]; syntax_count += len(spans)
+            prepared.append({'kind':'code', 'text':text, 'spans':spans}); continue
         if not kind:
             prepared.append((text, tags)); continue
         if kind == '__table__':
@@ -202,6 +218,7 @@ def render_markdown(widget, segments, palette=None):
     widget._rich_images = []
     from themes import THEMES, DEFAULT_THEME
     p = palette or THEMES[DEFAULT_THEME]
+    apply_highlight(widget, [], p)
     for level, size in enumerate((21, 18, 16, 14, 13, 12), 1):
         widget.tag_configure(f'h{level}', font=('Microsoft YaHei UI', size, 'bold'), foreground=p['text'], spacing1=8)
     widget.tag_configure('strong', font=('Microsoft YaHei UI', 10, 'bold'))
@@ -213,7 +230,11 @@ def render_markdown(widget, segments, palette=None):
     width = widget.winfo_width()
     content_width = max(240, min(1100, width - 32)) if width > 1 else 640
     for block in segments:
-        if isinstance(block, dict) and block['kind'] == 'image':
+        if isinstance(block, dict) and block['kind'] == 'code':
+            start = widget.index('end-1c')
+            widget.insert('end', block['text'], ('codeblock',))
+            apply_highlight(widget, block['spans'], p, origin=start, reset=False)
+        elif isinstance(block, dict) and block['kind'] == 'image':
             if block.get('block'): widget.insert('end', '\n')
             image = block['image']
             if block.get('role') == 'formula':

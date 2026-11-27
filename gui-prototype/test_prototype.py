@@ -88,6 +88,7 @@ class PrototypeTests(unittest.TestCase):
             i=next(i for i,e in enumerate(pane.entries) if e.name=='目录'); pane.list.selection_set(i + 1); pane.open_selected()
             pump(root,lambda:pane.current_path==(self.left/'目录').resolve()); self.assertEqual(app.right.current_path,self.right.resolve())
             pane.up(); pump(root,lambda:pane.current_path==self.left.resolve()); app.open_file(self.left/'missing.txt')
+            pump(root,lambda:'无法阅读' in app.status.get())
             self.assertIn('无法阅读',app.status.get()); self.assertEqual(len(app.notebook.tabs()),0)
             app.open_file(self.left/'Alpha.txt'); app.open_file(self.left/'阿尔法.txt'); self.assertEqual(len(app.notebook.tabs()),2)
             self.assertEqual(pane.current_path,self.left.resolve()); self.assertEqual(app.right.current_path,self.right.resolve())

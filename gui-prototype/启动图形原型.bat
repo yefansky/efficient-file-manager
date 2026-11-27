@@ -30,6 +30,7 @@ python -c "import pypinyin, markdown_it, PIL" >nul 2>nul || (
   echo 缺少 Python 依赖 pypinyin、markdown-it-py 或 Pillow，请先在 G 盘配置。
   goto fail
 )
+python -c "import pygments" >nul 2>nul || echo 提示：未安装 Pygments，代码预览将显示为纯文本。
 if not exist "%TEMP%" mkdir "%TEMP%" || goto fail
 if not exist "%CARGO_TARGET_DIR%" mkdir "%CARGO_TARGET_DIR%" || goto fail
 echo 正在离线构建 Yazi 文件服务，请稍候……

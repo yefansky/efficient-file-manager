@@ -85,6 +85,37 @@ class GuiSessionTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_duplicate_restore_backed_up_before_merging(self):
+        original = {'version': 1,
+                    'left': {'tabs': [{'path': str(self.left), 'name': '旧名字', 'pinned': True},
+                                      {'path': str(self.left), 'name': '当前名字', 'pinned': False}], 'active': 1},
+                    'right': {'tabs': [{'path': str(self.right), 'name': None, 'pinned': False}], 'active': 0}}
+        store = SessionStore(self.session); store.acquire(); store.load(); store.save(original); store.close()
+        before = self.session.read_bytes()
+        app = self.start()
+        pump(self.root, lambda: app.left.current_path == self.left and app.right.current_path == self.right)
+        self.assertEqual(len(app.left.tab_states), 1)
+        self.assertEqual(app.left.tab_states[0]['name'], '当前名字')
+        self.assertTrue(app.left.tab_states[0]['pinned'])
+        backups = list(self.base.glob('tabs-before-dedup-*.json'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), before)
+        app.save_session()
+        self.assertEqual(backups[0].read_bytes(), before)
+
+    def test_duplicate_restore_backup_failure_never_overwrites(self):
+        original = {'version': 1,
+                    'left': {'tabs': [{'path': str(self.left), 'name': None, 'pinned': False}] * 2, 'active': 1},
+                    'right': {'tabs': [{'path': str(self.right), 'name': None, 'pinned': False}], 'active': 0}}
+        store = SessionStore(self.session); store.acquire(); store.load(); store.save(original); store.close()
+        before = self.session.read_bytes()
+        with patch.object(SessionStore, 'backup_original', side_effect=SessionError('模拟备份失败')):
+            app = self.start()
+        self.assertIsNone(app.session_store)
+        self.assertIn('原记录保留', app.session_error)
+        app.close()
+        self.assertEqual(self.session.read_bytes(), before)
+
     def test_damaged_and_locked_record_not_overwritten(self):
         self.session.write_bytes(b'{broken')
         app = self.start()

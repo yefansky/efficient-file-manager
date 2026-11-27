@@ -1,12 +1,14 @@
 import os
 from pathlib import Path
 import tempfile
+import shutil
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 import tkinter as tk
 
 from context_menu import (ComparisonSelection, ContextMenu, ExternalToolError,
-                          launch_svn, reveal_in_explorer)
+                          launch_svn, launch_git, local_status, reveal_in_explorer)
 
 class ContextMenuTests(unittest.TestCase):
     def setUp(self):
@@ -23,6 +25,56 @@ class ContextMenuTests(unittest.TestCase):
         capture.assert_called_once_with([str(self.exe), '/command:log', f'/path:{self.left}'], shell=False)
         with self.assertRaises(ExternalToolError): launch_svn(self.left, 'unsafe', self.exe, popen=capture)
         with self.assertRaises(ExternalToolError): launch_svn(self.left, 'log', self.root/'missing.exe', popen=capture)
+    def test_version_control_actions_and_confirmation(self):
+        capture=Mock()
+        launch_git(self.right, 'commit', self.exe, popen=capture)
+        capture.assert_called_once_with([str(self.exe), '/command:commit', f'/path:{self.right}'], shell=False)
+        with self.assertRaises(ExternalToolError): launch_git(self.left, 'unsafe', self.exe, popen=capture)
+        for action in ('commit', 'update', 'cleanup'):
+            capture.reset_mock(); launch_svn(self.left, action, self.exe, popen=capture)
+            capture.assert_called_once_with([str(self.exe), '/command:'+action, f'/path:{self.left}'], shell=False)
+        root = tk.Tk(); root.withdraw()
+        try:
+            menu = ContextMenu(root, {})
+            with patch('context_menu.messagebox.askyesno', return_value=False), patch('context_menu.launch_svn') as launch:
+                menu._vcs_action('svn', self.left, '更新…', 'update'); launch.assert_not_called()
+            with patch('context_menu.messagebox.askyesno', return_value=True), patch('context_menu.launch_svn') as launch:
+                menu._vcs_action('svn', self.left, '更新…', 'update'); launch.assert_called_once_with(self.left, 'update')
+            actual=menu.create(self.left)
+            cascades=[actual.entrycget(i,'label') for i in range(actual.index('end')+1) if actual.type(i)=='cascade']
+            self.assertEqual(cascades, ['SVN 操作', 'GIT 操作'])
+        finally: root.update_idletasks(); root.destroy()
+    def test_local_status_is_bounded_and_parsed(self):
+        def done(output=b'', code=0):
+            result=Mock(); result.returncode=code; result.stdout=output; return result
+        run=Mock(return_value=done(b'<status><target><entry><wc-status item="modified"/></entry></target></status>'))
+        with patch('context_menu.shutil.which',return_value='svn.exe'):
+            self.assertEqual(local_status(self.left, 'svn', run=run), '已修改')
+            args, opts=run.call_args; self.assertEqual(args[0][-1],str(self.left)+'@'); self.assertEqual(opts['timeout'],3)
+        with patch('context_menu.shutil.which',return_value='git.exe'):
+            run.return_value=done(b' M test.py\n')
+            self.assertEqual(local_status(self.left,'git',run=run),'有本地更改')
+            self.assertIn('--',run.call_args.args[0]); self.assertFalse(run.call_args.kwargs.get('shell',False))
+            run.return_value=done(b''); self.assertEqual(local_status(self.left,'git',run=run),'正常或被忽略')
+            run.side_effect=__import__('subprocess').TimeoutExpired('git',3)
+            self.assertEqual(local_status(self.left,'git',run=run),'读取超时')
+    def test_real_local_vcs_status_in_isolated_repositories(self):
+        git=shutil.which('git'); svn=shutil.which('svn'); admin=shutil.which('svnadmin')
+        if not (git and svn and admin): self.skipTest('本机缺少 git / svn / svnadmin')
+        flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+        env=os.environ.copy(); env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
+                                          GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0')
+        folder=self.root/'git repo'; folder.mkdir()
+        subprocess.run([git,'init','-q',str(folder)],check=True,env=env,creationflags=flags,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        target=folder/'中文 @ 文件.py'; target.write_text('print(1)',encoding='utf-8')
+        self.assertEqual(local_status(target,'git'),'有本地更改')
+        self.assertEqual(local_status(folder,'git'),'有本地更改')
+        repo=self.root/'svn repo'; wc=self.root/'svn 工作副本'
+        subprocess.run([admin,'create',str(repo)],check=True,env=env,creationflags=flags,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        subprocess.run([svn,'checkout','--non-interactive',repo.as_uri(),str(wc)],check=True,env=env,creationflags=flags,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        svnfile=wc/'中文 @ 文件.txt'; svnfile.write_text('abc',encoding='utf-8')
+        self.assertEqual(local_status(svnfile,'svn'),'未纳入版本控制')
+        self.assertEqual(local_status(wc,'svn'),'正常')
     def test_beyond_compare_order_type_missing_and_clear(self):
         selection = ComparisonSelection(); capture = Mock()
         with self.assertRaises(ExternalToolError): selection.compare(self.right, self.exe, popen=capture)

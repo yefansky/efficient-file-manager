@@ -79,6 +79,65 @@ class TabsModesTests(unittest.TestCase):
         pump(self.root, lambda: len(right.tab_states) == 1 and right.current_path == self.right)
         self.assertEqual(len(left.tab_states), 2)
 
+    def test_duplicate_target_switches_without_creating_or_changing_other_tab(self):
+        pane = self.app.left
+        pane.new_tab(self.other)
+        pump(self.root, lambda: pane.tab_index == 1 and pane.current_path == self.other)
+        pane.new_tab(self.left / '.')
+        pump(self.root, lambda: pane.tab_index == 0 and pane.current_path == self.left)
+        self.assertEqual(len(pane.tab_states), 2)
+        pane.navigate(self.other)
+        pump(self.root, lambda: pane.tab_index == 1 and pane.current_path == self.other)
+        self.assertEqual([state['path'] for state in pane.tab_states], [self.left, self.other])
+        # Same path on the other side is allowed.
+        self.app.right.new_tab(self.other)
+        pump(self.root, lambda: self.app.right.current_path == self.other)
+        self.assertEqual(len(self.app.right.tab_states), 2)
+
+    def test_new_dialog_cancel_and_close_keep_one_tab(self):
+        pane = self.app.left
+        with patch('app.filedialog.askdirectory', return_value='') as choose:
+            pane.new_tab()
+        self.assertTrue(choose.called)
+        self.assertEqual(len(pane.tab_states), 1)
+        pane.new_tab(self.other)
+        pump(self.root, lambda: pane.tab_index == 1 and pane.current_path == self.other)
+        pane.close_tab()
+        pump(self.root, lambda: pane.tab_index == 0 and pane.current_path == self.left)
+        pane.close_tab()
+        self.assertEqual(len(pane.tab_states), 1)
+
+    def test_service_canonical_alias_switches_existing_tab(self):
+        pane = self.app.left
+        alias = self.base / 'alias'
+        real_list = self.service.list_directory
+        with patch.object(self.service, 'list_directory', side_effect=lambda path:
+                          real_list(self.left if Path(path) == alias else path)):
+            pane.new_tab(alias)
+            pump(self.root, lambda: len(pane.tab_states) == 1 and pane.current_path == self.left and not pane.nav_pending)
+            self.assertEqual(pane.tab_states[0]['path'], self.left)
+
+    def test_pinned_tab_can_be_closed_with_confirmation(self):
+        pane = self.app.left
+        pane.new_tab(self.other)
+        pump(self.root, lambda: pane.tab_index == 1 and pane.current_path == self.other)
+        pane.tab_states[1]['pinned'] = True
+        with patch('app.messagebox.askyesno', return_value=False): pane.close_tab()
+        self.assertEqual(len(pane.tab_states), 2)
+        with patch('app.messagebox.askyesno', return_value=True): pane.close_tab()
+        pump(self.root, lambda: len(pane.tab_states) == 1 and pane.current_path == self.left)
+
+    def test_failed_new_tab_can_be_closed_without_harming_previous(self):
+        pane = self.app.left
+        missing = self.base / '不存在'
+        pane.new_tab(missing)
+        pump(self.root, lambda: pane.tab_index == 1 and pane.path_error is not None)
+        self.assertEqual(len(pane.tab_states), 2)
+        pane.close_tab()
+        pump(self.root, lambda: pane.current_path == self.left and not pane.nav_pending)
+        self.assertEqual(len(pane.tab_states), 1)
+        self.assertEqual(pane.entries[0].name, '甲.py')
+
     def test_fast_switch_discards_late_navigation(self):
         left = self.app.left
         left.new_tab(self.other)
