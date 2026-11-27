@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import file_operations
 
 from file_operations import (plan_operation, execute_operation, ConflictError,
                              OperationCancelled, OperationError, PublishedCleanupError)
@@ -73,8 +74,78 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(list(self.right.iterdir()), [])
         self.assertEqual(self.source.read_bytes(), b'original bytes')
     def test_invalid_directories_and_same_target(self):
-        with self.assertRaises(OperationError): plan_operation('copy', self.left, self.right)
+        with self.assertRaises(OperationError): plan_operation('move', self.left, self.right)
         with self.assertRaises(OperationError): plan_operation('copy', self.source, self.left)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows no-replace directory rename')
+    def test_directory_copy_nested_empty_and_source_untouched(self):
+        (self.left/'nested').mkdir(); (self.left/'nested'/'inner.txt').write_bytes(b'inner')
+        (self.left/'empty').mkdir()
+        plan = plan_operation('copy', self.left, self.right)
+        execute_operation(plan, confirmed=True)
+        self.assertEqual((plan.destination/'nested'/'inner.txt').read_bytes(), b'inner')
+        self.assertTrue((plan.destination/'empty').is_dir())
+        self.assertEqual(self.source.read_bytes(), b'original bytes')
+
+    def test_directory_recursion_and_conflicts_refused(self):
+        child = self.left/'child'; child.mkdir()
+        with self.assertRaisesRegex(OperationError, '自身或其子目录'):
+            plan_operation('copy', self.left, child)
+        (self.right/self.left.name).mkdir()
+        with self.assertRaises(ConflictError): plan_operation('copy', self.left, self.right)
+
+    def test_directory_link_is_rejected_without_publishing(self):
+        try:
+            os.symlink(self.right, self.left/'link', target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f'无法创建隔离符号链接：{exc}')
+        plan = plan_operation('copy', self.left, self.right)
+        with self.assertRaisesRegex(OperationError, '重解析点|链接'):
+            execute_operation(plan, confirmed=True)
+        self.assertFalse(plan.destination.exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows no-replace directory rename')
+    def test_directory_publish_conflict_preserves_existing_and_staging(self):
+        plan = plan_operation('copy', self.left, self.right)
+        rename = os.rename
+        def race(src, dst):
+            Path(dst).mkdir(); (Path(dst)/'keep.txt').write_bytes(b'keep')
+            return rename(src, dst)
+        with patch('file_operations.os.rename', side_effect=race):
+            with self.assertRaisesRegex(OperationError, '暂存目录保留'):
+                execute_operation(plan, confirmed=True)
+        self.assertEqual((plan.destination/'keep.txt').read_bytes(), b'keep')
+        self.assertEqual(self.source.read_bytes(), b'original bytes')
+        self.assertEqual(len(list(self.right.glob('.private-file-manager-dir-*'))), 1)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows no-replace directory rename')
+    def test_directory_midcopy_cancel_keeps_source_and_staging(self):
+        plan=plan_operation('copy',self.left,self.right)
+        class Cancel:
+            calls=0
+            def is_set(self):
+                self.calls+=1
+                return self.calls>=6
+        with self.assertRaises(OperationError): execute_operation(plan,confirmed=True,cancel_event=Cancel())
+        self.assertFalse(plan.destination.exists())
+        self.assertEqual(self.source.read_bytes(), b'original bytes')
+        self.assertEqual(len(list(self.right.glob('.private-file-manager-dir-*'))), 1)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows no-replace directory rename')
+    def test_directory_change_during_copy_prevents_publish(self):
+        plan = plan_operation('copy', self.left, self.right)
+        original = file_operations._manifest
+        calls = []
+        def change_before_second_scan(root, event):
+            calls.append(1)
+            if len(calls) == 2:
+                (self.left/'new.txt').write_bytes(b'new')
+            return original(root, event)
+        with patch('file_operations._manifest', side_effect=change_before_second_scan):
+            with self.assertRaisesRegex(OperationError, '源目录内容发生变化'):
+                execute_operation(plan, confirmed=True)
+        self.assertFalse(plan.destination.exists())
+        self.assertEqual(self.source.read_bytes(), b'original bytes')
     @unittest.skipUnless(os.name == 'nt', 'Windows-specific non-overwriting move')
     def test_move_and_collision(self):
         plan = plan_operation('move', self.source, self.right)

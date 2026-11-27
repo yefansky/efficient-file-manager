@@ -1,7 +1,7 @@
 """Conservative, explicitly confirmed file operations for the GUI prototype.
 
-Files only. No overwrites, directories or cross-volume moves. Copy publishes a
-completed temporary file with a no-replace hard link in the target directory.
+No overwrites or cross-volume moves. File copies publish via a no-replace hard
+link; directory copies stage separately and publish via no-replace rename.
 """
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +35,7 @@ class OperationPlan:
     destination: Path
     size: int
     source_identity: tuple
+    is_directory: bool = False
 
 
 def _identity(st):
@@ -48,32 +49,51 @@ def _normal_file(path):
     return st
 
 
+def _normal_source(path):
+    st = path.lstat()
+    if getattr(st, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400):
+        raise OperationError('不支持链接或重解析点')
+    if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+        raise OperationError('仅支持普通文件和目录')
+    return st
+
+
 def plan_operation(kind, source_path, destination_dir):
     """Freeze and validate operands; this function never writes any files."""
     if kind not in ('copy', 'move'):
         raise OperationError('不支持的文件操作')
     try:
         raw_source = Path(source_path).absolute()
-        source_stat = _normal_file(raw_source)
+        source_stat = _normal_source(raw_source)
         source = raw_source.parent.resolve(strict=True) / raw_source.name
+        is_directory = stat.S_ISDIR(source_stat.st_mode)
+        if is_directory and kind == 'move':
+            raise OperationError('目录移动尚不支持，源目录不会被删除')
         target_dir = Path(destination_dir).resolve(strict=True)
         if not target_dir.is_dir():
             raise OperationError('目标不是目录')
         destination = target_dir / source.name
+        if is_directory:
+            try:
+                within_source = os.path.commonpath((os.path.normcase(str(source)), os.path.normcase(str(target_dir)))) == os.path.normcase(str(source))
+            except ValueError:  # Different Windows volumes cannot be parent/child.
+                within_source = False
+            if within_source:
+                raise OperationError('不能把目录复制到自身或其子目录')
         if os.path.normcase(str(source)) == os.path.normcase(str(destination)):
             raise OperationError('源和目标相同')
         if os.path.lexists(destination):
             raise ConflictError(f'目标已存在，不会覆盖或自动改名：{destination}')
-        return OperationPlan(kind, source, destination, source_stat.st_size, _identity(source_stat))
+        return OperationPlan(kind, source, destination, source_stat.st_size, _identity(source_stat), is_directory)
     except OperationError:
         raise
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise OperationError(f'无法准备文件操作：{exc}') from exc
 
 
 def _check_source(plan):
     try:
-        if _identity(_normal_file(plan.source)) != plan.source_identity:
+        if _identity(_normal_source(plan.source)) != plan.source_identity:
             raise OperationError('源文件自确认后发生变化，请重新确认')
     except OSError as exc:
         raise OperationError(f'源文件不可用：{exc}') from exc
@@ -95,6 +115,10 @@ def execute_operation(plan, *, confirmed=False, cancel_event=None):
     _check_source(plan)
     if os.path.lexists(plan.destination):
         raise ConflictError(f'目标已存在，不会覆盖：{plan.destination}')
+    if plan.is_directory:
+        if plan.kind != 'copy':
+            raise OperationError('目录移动尚不支持')
+        return _copy_directory(plan, cancel_event)
     if plan.kind == 'move':
         if os.name != 'nt':
             raise OperationError('移动仅支持 Windows 不覆盖重命名')
@@ -154,3 +178,82 @@ def execute_operation(plan, *, confirmed=False, cancel_event=None):
                 raise OperationError(
                     f'操作未完成：{prior_error}；临时文件清理失败：{temporary}（{exc}）'
                 ) from exc
+
+
+def _manifest(root, cancel_event):
+    """Collect names, object types and identities without following links."""
+    result = []
+    def walk(folder, relative):
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled('操作已取消')
+        info = _normal_source(folder)
+        result.append((relative, 'dir', _identity(info)))
+        with os.scandir(folder) as iterator:
+            entries = sorted(iterator, key=lambda entry: entry.name.casefold())
+        for entry in entries:
+            if cancel_event is not None and cancel_event.is_set():
+                raise OperationCancelled('操作已取消')
+            child = folder / entry.name
+            st = _normal_source(child)
+            rel = relative / entry.name
+            if stat.S_ISDIR(st.st_mode):
+                walk(child, rel)
+            else:
+                result.append((rel, 'file', _identity(st)))
+    walk(root, Path('.'))
+    return tuple(result)
+
+
+def _copy_directory(plan, cancel_event):
+    """Copy a no-link directory to a new staging directory, then publish.
+
+    Failed staging is deliberately retained for inspection: recursive cleanup
+    cannot safely prove that concurrent external changes belong to this process.
+    """
+    if os.name != 'nt':
+        raise OperationError('目录复制仅支持 Windows 不覆盖重命名')
+    staging = None
+    try:
+        before = _manifest(plan.source, cancel_event)
+        if before[0][2] != plan.source_identity:
+            raise OperationError('源目录自确认后发生变化，请重新确认')
+        staging = Path(tempfile.mkdtemp(prefix='.private-file-manager-dir-', dir=plan.destination.parent))
+        for relative, kind, identity in before[1:]:
+            if cancel_event is not None and cancel_event.is_set():
+                raise OperationCancelled('操作已取消')
+            src, dest = plan.source / relative, staging / relative
+            if kind == 'dir':
+                dest.mkdir()
+                continue
+            if _identity(_normal_file(src)) != identity:
+                raise OperationError(f'源文件发生变化：{src}')
+            with src.open('rb') as inp, dest.open('xb') as out:
+                if _identity(os.fstat(inp.fileno())) != identity:
+                    raise OperationError(f'源文件发生变化：{src}')
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise OperationCancelled('操作已取消')
+                    block = inp.read(1024 * 1024)
+                    if not block:
+                        break
+                    out.write(block)
+                out.flush()
+                os.fsync(out.fileno())
+                if _identity(os.fstat(inp.fileno())) != identity:
+                    raise OperationError(f'复制期间源文件发生变化：{src}')
+        if _manifest(plan.source, cancel_event) != before:
+            raise OperationError('复制期间源目录内容发生变化，未发布目标')
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled('操作已取消')
+        try:
+            os.rename(staging, plan.destination)
+        except FileExistsError as exc:
+            raise ConflictError(f'目标已存在，不会覆盖：{plan.destination}') from exc
+        staging = None
+        return plan.destination
+    except (OSError, OperationError) as exc:
+        if staging is None:
+            if isinstance(exc, OperationError):
+                raise
+            raise OperationError(f'目录复制失败：{exc}') from exc
+        raise OperationError(f'目录复制未完成：{exc}；暂存目录保留供检查：{staging}。源目录未删除。') from exc

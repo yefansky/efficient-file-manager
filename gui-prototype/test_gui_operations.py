@@ -34,6 +34,9 @@ class GuiOperationsTests(unittest.TestCase):
         pump(self.root, lambda:self.app.left.current_path is not None and self.app.right.current_path is not None)
         self.app.left.list.selection_set(0); self.app.set_active(self.app.left)
     def tearDown(self):
+        if self.app.operation_running:
+            with patch('app.messagebox.showerror'):
+                pump(self.root, lambda: not self.app.operation_running)
         self.app.close(); self.temp.cleanup()
     def test_confirmed_copy_shows_source_target_and_preserves_source(self):
         with patch('app.messagebox.askyesno',return_value=True) as confirm, patch('app.messagebox.showerror') as error:
@@ -85,5 +88,55 @@ class GuiOperationsTests(unittest.TestCase):
             self.assertEqual(self.app.keyboard_context_menu(),'break')
         self.assertEqual(captured['path'],self.source)
         self.assertIn('copy',captured['callbacks']);self.assertIn('move',captured['callbacks'])
+
+    def select_directory(self):
+        folder=self.left/'资料目录'; folder.mkdir()
+        (folder/'嵌套').mkdir(); (folder/'嵌套'/'文件.txt').write_text('nested',encoding='utf-8')
+        (folder/'空目录').mkdir()
+        self.app.left.navigate(self.left)
+        pump(self.root,lambda:not self.app.left.nav_pending and any(e.name==folder.name for e in self.app.left.entries))
+        index=next(i for i,e in enumerate(self.app.left.entries) if e.name==folder.name)
+        self.app.left.list.selection_clear(0,'end'); self.app.left.list.selection_set(index)
+        self.app.set_active(self.app.left)
+        return folder
+
+    @unittest.skipUnless(os.name=='nt','Windows no-replace directory rename')
+    def test_directory_gui_copy_nested_and_confirmation(self):
+        folder=self.select_directory()
+        with patch('app.messagebox.askyesno',return_value=True) as confirm, patch('app.messagebox.showerror') as error:
+            self.app.operate_active('copy')
+            dest=self.right/folder.name
+            pump(self.root,lambda:(dest/'嵌套'/'文件.txt').exists())
+            message=confirm.call_args.args[1]
+            self.assertIn(str(folder),message); self.assertIn(str(dest),message)
+            self.assertIn('目录大小需扫描',message); self.assertIn('不会覆盖',message)
+            self.assertEqual((dest/'嵌套'/'文件.txt').read_text(encoding='utf-8'),'nested')
+            self.assertTrue((dest/'空目录').is_dir()); self.assertTrue(folder.is_dir())
+            pump(self.root,lambda:self.app.operation_results.empty()); error.assert_not_called()
+
+    def test_directory_move_rejected_and_copy_cancelled(self):
+        folder=self.select_directory()
+        with patch('app.messagebox.askyesno') as confirm, patch('app.messagebox.showerror') as error:
+            self.app.operate_active('move')
+            error.assert_called_once(); confirm.assert_not_called()
+            self.assertIn('目录移动尚不支持',error.call_args.args[1])
+        with patch('app.messagebox.askyesno',return_value=False) as confirm:
+            self.app.operate_active('copy'); confirm.assert_called_once()
+        self.assertTrue((folder/'嵌套'/'文件.txt').exists())
+        self.assertFalse((self.right/folder.name).exists())
+
+    @unittest.skipUnless(os.name=='nt','Windows no-replace directory rename')
+    def test_directory_context_menu_copy_uses_captured_target(self):
+        folder=self.select_directory(); item=self.app.left.selected(); captured={}
+        class FakeMenu:
+            def __init__(inner,parent,callbacks,comparison): captured['callbacks']=callbacks
+            def show(inner,x,y,path,is_dir): captured.update(path=path,is_dir=is_dir)
+        with patch('app.ContextMenu',FakeMenu), patch('app.messagebox.askyesno',return_value=True), patch('app.messagebox.showerror') as error:
+            self.app.show_context_menu(self.app.left,item,SimpleNamespace(x_root=2,y_root=3))
+            self.assertEqual(captured['path'],folder); self.assertTrue(captured['is_dir'])
+            self.app.right.navigate(self.other); pump(self.root,lambda:self.app.right.current_path==self.other)
+            captured['callbacks']['copy'](captured['path'])
+            pump(self.root,lambda:(self.right/folder.name/'嵌套'/'文件.txt').exists())
+            self.assertFalse((self.other/folder.name).exists()); error.assert_not_called()
 
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -46,7 +46,7 @@ class ContextMenuTests(unittest.TestCase):
             filemenu.invoke(0); self.assertEqual(seen[-1],self.left)
             self.assertEqual(filemenu.entrycget(1,'state'),'normal')
             directory=menu.create(self.folder,True)
-            self.assertEqual(directory.entrycget(1,'state'),'disabled'); directory.invoke(0); self.assertEqual(seen[-1],self.folder)
+            self.assertEqual(directory.entrycget(1,'state'),'normal'); self.assertEqual(directory.entrycget(2,'state'),'disabled'); directory.invoke(0); self.assertEqual(seen[-1],self.folder)
             blank=menu.create(); self.assertEqual(blank.index('end'),0); blank.invoke(0); self.assertEqual(seen[-1],'refresh')
         finally: root.destroy()
 

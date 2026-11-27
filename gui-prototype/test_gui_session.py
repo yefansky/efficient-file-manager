@@ -1,0 +1,120 @@
+"""Hidden-window integration checks for tab session persistence."""
+import os
+from pathlib import Path
+import tempfile
+import time
+import tkinter as tk
+import unittest
+from unittest.mock import patch
+
+from app import App
+from core import list_directory
+from session_store import SessionError, SessionStore
+
+
+class LocalService:
+    def list_directory(self, path):
+        return list_directory(path)
+
+    def close(self):
+        pass
+
+
+def pump(root, predicate, timeout=5):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        root.update()
+        if predicate():
+            return
+        time.sleep(.01)
+    raise AssertionError('GUI state did not settle')
+
+
+class GuiSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=os.environ['PROTOTYPE_TEST_ROOT'])
+        self.base = Path(self.tmp.name)
+        self.left = self.base / '左 目录'; self.left.mkdir()
+        self.right = self.base / '右 目录'; self.right.mkdir()
+        self.session = self.base / 'tabs.json'
+        self.env = patch.dict(os.environ, {'YAZI_GUI_SESSION': str(self.session)})
+        self.env.start()
+        self.warning = patch('app.messagebox.showwarning'); self.warning.start()
+        self.root = None; self.app = None
+
+    def tearDown(self):
+        if self.app is not None and not self.app.closed:
+            with patch('app.messagebox.askyesno', return_value=True):
+                self.app.close()
+        self.warning.stop(); self.env.stop()
+        self.tmp.cleanup()
+
+    def start(self):
+        self.root = tk.Tk(); self.root.withdraw()
+        self.app = App(self.root, self.left, self.right, LocalService())
+        self.root.update_idletasks()
+        return self.app
+
+    def test_save_restore_multiple_tabs_and_active(self):
+        app = self.start()
+        pump(self.root, lambda: app.left.current_path is not None and app.right.current_path is not None)
+        new = self.left / '第二标签'; new.mkdir()
+        app.left.new_tab(new)
+        pump(self.root, lambda: app.left.current_path == new and app.left.tab_index == 1)
+        app.left.tab_states[0]['name'] = '固定标签'; app.left.tab_states[0]['pinned'] = True
+        app.save_session(); app.close()
+        app = self.start()
+        pump(self.root, lambda: app.left.current_path == new and app.right.current_path == self.right)
+        self.assertEqual(app.left.tab_index, 1)
+        self.assertEqual([p['path'] for p in app.left.tab_states], [self.left, new])
+        self.assertEqual(app.left.tab_states[0]['name'], '固定标签')
+        self.assertTrue(app.left.tab_states[0]['pinned'])
+
+    def test_unavailable_restored_tab_not_overwritten(self):
+        offline = self.base / '不在线'
+        original = {'version': 1,
+                    'left': {'tabs': [{'path': str(offline), 'name': None, 'pinned': False}], 'active': 0},
+                    'right': {'tabs': [{'path': str(self.right), 'name': None, 'pinned': False}], 'active': 0}}
+        store = SessionStore(self.session); store.acquire(); store.load(); store.save(original); store.close()
+        app = self.start()
+        pump(self.root, lambda: app.left.path_error is not None and app.right.current_path is not None)
+        app.save_session(); app.close()
+        store = SessionStore(self.session); store.acquire()
+        try:
+            self.assertEqual(store.load(), original)
+        finally:
+            store.close()
+
+    def test_damaged_and_locked_record_not_overwritten(self):
+        self.session.write_bytes(b'{broken')
+        app = self.start()
+        self.assertIsNone(app.session_store); self.assertIn('不会覆盖', app.session_error)
+        app.close(); self.assertEqual(self.session.read_bytes(), b'{broken')
+        self.session.unlink()
+        lock = SessionStore(self.session); lock.acquire(); lock.load(); lock.save({'version': 1,
+             'left': {'tabs': [{'path': str(self.left), 'name': None, 'pinned': False}], 'active': 0},
+             'right': {'tabs': [{'path': str(self.right), 'name': None, 'pinned': False}], 'active': 0}})
+        before = self.session.read_bytes()
+        try:
+            app = self.start()
+            self.assertIsNone(app.session_store); self.assertIn('不会覆盖', app.session_error)
+            app.close(); self.assertEqual(self.session.read_bytes(), before)
+        finally:
+            lock.close()
+
+    def test_exit_save_failure_requires_explicit_choice(self):
+        app = self.start()
+        pump(self.root, lambda: app.left.current_path is not None and app.right.current_path is not None)
+        app.save_session(); before = self.session.read_bytes()
+        with patch.object(app.session_store, 'save', side_effect=SessionError('simulated')), \
+             patch('app.messagebox.askyesno', return_value=False) as ask:
+            app.close(); self.assertFalse(app.closed); self.assertTrue(ask.called)
+            self.assertEqual(self.session.read_bytes(), before)
+            app.close(); self.assertFalse(app.closed); self.assertEqual(ask.call_count, 2)
+        with patch.object(app.session_store, 'save', side_effect=SessionError('simulated')), \
+             patch('app.messagebox.askyesno', return_value=True):
+            app.close(); self.assertTrue(app.closed)
+        self.assertEqual(self.session.read_bytes(), before)
+
+
+if __name__ == '__main__': unittest.main(verbosity=2)

@@ -14,6 +14,7 @@ from file_operations import plan_operation, execute_operation, OperationError
 from context_menu import ContextMenu, ComparisonSelection, ExternalToolError
 from plugin_context.contract import PluginContext
 from plugin_context.runner import PluginRunner, PluginError
+from session_store import SessionStore, SessionError
 
 BG = '#101a2a'
 PANEL = '#18273a'
@@ -58,7 +59,7 @@ class Pane(tk.Frame):
         self.path_error = None
         self.nav_generation = 0
         self.nav_pending = False
-        self.tab_states = [{'id': uuid.uuid4().hex, 'path': Path(start), 'selected': None}]
+        self.tab_states = [{'id': uuid.uuid4().hex, 'path': Path(start), 'selected': None, 'name': None, 'pinned': False}]
         self.tab_index = 0
         self.tab_switching = False
         header = tk.Frame(self, bg=PANEL); header.pack(fill='x', padx=12, pady=(10, 4))
@@ -132,7 +133,7 @@ class Pane(tk.Frame):
         self.error_text.set('')
         self.current_path = resolved; self.path.set(str(resolved)); self.entries = entries; self.list.delete(0, 'end')
         self.tab_states[self.tab_index]['path'] = resolved
-        self.tab_bar.tab(self.tab_index, text=self.tab_label(resolved))
+        self.tab_bar.tab(self.tab_index, text=self.tab_states[self.tab_index].get('name') or self.tab_label(resolved))
         for item in entries:
             self.list.insert('end', f'{entry_icon(item)}  {item.name}')
         self.query.set('')
@@ -143,6 +144,7 @@ class Pane(tk.Frame):
                     self.list.selection_set(index); self.list.activate(index); self.list.see(index); break
         self.app.status.set(f'{self.side}侧：{resolved} · {len(entries)} 项（Yazi）')
         self.selection_changed()
+        self.app.schedule_session_save()
 
     @staticmethod
     def available_drives():
@@ -164,7 +166,7 @@ class Pane(tk.Frame):
 
     def new_tab(self, path=None):
         path = Path(path or self.current_path or self.path.get())
-        self.tab_states.append({'id': uuid.uuid4().hex, 'path': path, 'selected': None})
+        self.tab_states.append({'id': uuid.uuid4().hex, 'path': path, 'selected': None, 'name': None, 'pinned': False})
         self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(path))
         self.tab_bar.select(len(self.tab_states) - 1)
         self.activate()
@@ -173,6 +175,8 @@ class Pane(tk.Frame):
     def close_tab(self, event=None):
         if len(self.tab_states) == 1:
             self.app.status.set('每侧至少保留一个标签'); return 'break'
+        if self.tab_states[self.tab_index].get('pinned'):
+            self.app.status.set('固定标签不能关闭'); return 'break'
         index = self.tab_index
         self.tab_switching = True
         self.nav_generation += 1
@@ -182,6 +186,7 @@ class Pane(tk.Frame):
         self.tab_bar.select(self.tab_index)
         self.tab_switching = False
         self.load_tab(self.tab_index)
+        self.app.schedule_session_save()
         return 'break'
 
     def change_tab(self, event=None):
@@ -192,6 +197,7 @@ class Pane(tk.Frame):
         self.tab_index = index
         self.load_tab(index)
         self.activate()
+        self.app.schedule_session_save()
 
     def load_tab(self, index):
         self.nav_generation += 1
@@ -288,6 +294,21 @@ class App:
         self.comparison = ComparisonSelection()
         self.plugin_results = queue.Queue()
         self.plugin_running = False
+        self.session_store = None
+        self.session_job = None
+        self.session_warning_job = None
+        self.session_error = None
+        session_data = None
+        session_path = os.environ.get('YAZI_GUI_SESSION')
+        if session_path:
+            try:
+                store = SessionStore(session_path)
+                store.acquire()
+                session_data = store.load()
+                self.session_store = store
+            except (OSError, SessionError) as exc:
+                if 'store' in locals(): store.close()
+                self.session_error = f'标签记录未启用，原记录不会覆盖：{exc}'
         self.preview_results = queue.Queue()
         self.preview_generation = 0
         self.focus_mode = False
@@ -314,6 +335,8 @@ class App:
         self.body = tk.Frame(root, bg=BG); self.body.pack(fill='both', expand=True, padx=18, pady=8)
         self.panels = tk.Frame(self.body, bg=BG); self.panels.pack(fill='both', expand=True)
         self.left = Pane(self, self.panels, '左', left); self.right = Pane(self, self.panels, '右', right)
+        if session_data:
+            self.restore_session(session_data)
         startup_errors = [pane.path_error for pane in (self.left, self.right) if pane.path_error]
         if startup_errors:
             self.status.set('；'.join(startup_errors))
@@ -332,6 +355,8 @@ class App:
         tk.Label(root, textvariable=self.status, anchor='w', bg='#0a1421', fg=MUTED, padx=18, pady=7).pack(fill='x', side='bottom')
         tk.Label(root, textvariable=self.comparison_status, anchor='w', bg='#0a1421', fg=ACCENT, padx=18).pack(fill='x', side='bottom')
         self.set_active(self.left); self.left.list.focus_set()
+        if self.session_error:
+            self.session_warning_job = self.root.after(100, self.show_session_warning)
         root.bind('<Tab>', self.switch_pane)
         root.bind('<Control-m>', lambda e: self.toggle_focus_mode())
         root.bind('<Control-t>', lambda e: self.active.new_tab())
@@ -403,10 +428,69 @@ class App:
         if self.operation_running or self.plugin_running:
             messagebox.showwarning('任务进行中', '请等待文件操作或插件完成后再关闭窗口。', parent=self.root)
             return
+        if self.session_job:
+            self.root.after_cancel(self.session_job)
+            self.session_job = None
+        if self.session_warning_job:
+            self.root.after_cancel(self.session_warning_job)
+            self.session_warning_job = None
+        if self.session_store:
+            try:
+                self.save_session()
+            except SessionError as exc:
+                if not messagebox.askyesno('标签保存失败', f'{exc}\n原记录已保留。仍要退出并放弃本次标签变更吗？', parent=self.root, default='no'):
+                    return
+            self.session_store.close()
         self.closed = True
         self.root.after_cancel(self.poll_job)
         self.service.close()
         self.root.destroy()
+
+    def show_session_warning(self):
+        self.session_warning_job = None
+        messagebox.showwarning('标签记录', self.session_error, parent=self.root)
+
+    def restore_session(self, data):
+        for pane, side in ((self.left, 'left'), (self.right, 'right')):
+            pane.tab_switching = True
+            while pane.tab_bar.tabs():
+                pane.tab_bar.forget(0)
+            pane.tab_states = []
+            for item in data[side]['tabs']:
+                state = {'id': uuid.uuid4().hex, 'path': Path(item['path']), 'selected': None,
+                         'name': item['name'], 'pinned': item['pinned']}
+                pane.tab_states.append(state)
+                pane.tab_bar.add(tk.Frame(pane.tab_bar), text=item['name'] or pane.tab_label(state['path']))
+            pane.tab_index = data[side]['active']
+            pane.tab_bar.select(pane.tab_index)
+            pane.tab_switching = False
+            pane.load_tab(pane.tab_index)
+
+    def session_snapshot(self):
+        result = {'version': 1}
+        for pane, side in ((self.left, 'left'), (self.right, 'right')):
+            result[side] = {'active': pane.tab_index, 'tabs': [
+                {'path': str(tab['path']), 'name': tab.get('name'), 'pinned': bool(tab.get('pinned', False))}
+                for tab in pane.tab_states]}
+        return result
+
+    def schedule_session_save(self):
+        if not self.session_store or not hasattr(self, 'left') or not hasattr(self, 'right'):
+            return
+        if self.session_job:
+            self.root.after_cancel(self.session_job)
+        self.session_job = self.root.after(1000, self.save_session_scheduled)
+
+    def save_session_scheduled(self):
+        self.session_job = None
+        try:
+            self.save_session()
+        except SessionError as exc:
+            self.status.set(f'标签保存失败，原记录保留：{exc}')
+
+    def save_session(self):
+        if self.session_store:
+            self.session_store.save(self.session_snapshot())
 
     def toggle_focus_mode(self):
         if self.reading.winfo_ismapped():
@@ -547,7 +631,8 @@ class App:
             messagebox.showerror('无法准备文件操作', str(exc), parent=self.root)
             return
         label = '复制' if kind == 'copy' else '移动（剪切迁移）'
-        if not messagebox.askyesno('确认' + label, f'{label}文件？\n\n源：{plan.source}\n目标：{plan.destination}\n大小：{plan.size} 字节\n\n不会覆盖已存在的文件。操作期间请勿通过其他程序重命名或替换源文件及源、目标目录；并发替换保护尚未完成。', parent=self.root, default='no'):
+        size_label = '目录大小需扫描' if plan.is_directory else f'{plan.size} 字节'
+        if not messagebox.askyesno('确认' + label, f'{label}所选对象？\n\n源：{plan.source}\n目标：{plan.destination}\n大小：{size_label}\n\n不会覆盖已存在的文件。操作期间请勿通过其他程序重命名或替换源文件及源、目标目录；并发替换保护尚未完成。', parent=self.root, default='no'):
             self.status.set('操作已取消，文件未修改')
             return
         self.status.set(f'正在{label}：{plan.source} → {plan.destination}')

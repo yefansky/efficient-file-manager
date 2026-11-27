@@ -137,7 +137,7 @@ class ContextMenu:
         if frozen is not None:
             action = 'enter' if directory else 'open'
             add('打开 / 进入  Enter', lambda: self._callback(action, frozen), action in self.callbacks)
-            add('复制到另一侧  F5', lambda: self._callback('copy', frozen), not directory and 'copy' in self.callbacks)
+            add('复制到另一侧  F5', lambda: self._callback('copy', frozen), 'copy' in self.callbacks)
             add('剪切迁移到另一侧  F6', lambda: self._callback('move', frozen), not directory and 'move' in self.callbacks)
             menu.add_separator()
             def choose():

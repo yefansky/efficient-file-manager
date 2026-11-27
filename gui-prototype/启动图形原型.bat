@@ -41,6 +41,7 @@ if not exist "%YAZI_GUI_BRIDGE%" (
 )
 set "YAZI_GUI_PLUGIN_CONFIG=%BASE%\plugin-config"
 set "YAZI_GUI_PLUGIN_RUNTIME=%BASE%\plugin-runtime"
+set "YAZI_GUI_SESSION=G:\private_brain\私人文件夹\mission\2026-11-26-我的私有文件管理器\tasks\2026-11-27-图形原型实施与验证\运行数据\tabs.json"
 if not exist "%YAZI_GUI_PLUGIN_CONFIG%\plugins" mkdir "%YAZI_GUI_PLUGIN_CONFIG%\plugins" || goto fail
 if not exist "%YAZI_GUI_PLUGIN_RUNTIME%" mkdir "%YAZI_GUI_PLUGIN_RUNTIME%" || goto fail
 echo 正在离线构建适配插件运行器，请稍候……
