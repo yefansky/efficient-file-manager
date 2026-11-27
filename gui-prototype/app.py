@@ -18,6 +18,7 @@ from session_store import SessionStore, SessionError
 from markdown_preview import markdown_segments, prepare_markdown, text_while_loading, render_markdown
 from code_highlight import prepare_highlight, apply_highlight
 from themes import THEMES, DEFAULT_THEME, BASE_ROLES, load_preference, save_preference
+from vcs_status import scan_directory, STATUS_ICONS
 
 BG = '#101a2a'
 PANEL = '#18273a'
@@ -91,6 +92,8 @@ class Pane(tk.Frame):
         self.path_error = None
         self.nav_generation = 0
         self.nav_pending = False
+        self.vcs_status = {}
+        self.row_epoch = 0
         self.tab_states = [{'id': uuid.uuid4().hex, 'path': Path(start), 'selected': None, 'name': None, 'pinned': False}]
         self.tab_index = 0
         self.tab_switching = False
@@ -194,12 +197,14 @@ class Pane(tk.Frame):
         self.path_error = None
         self.error_text.set('')
         self.current_path = resolved; self.path.set(str(resolved)); self.entries = entries
+        self.vcs_status = {}
         self.tab_states[self.tab_index]['path'] = resolved
         self.tab_bar.tab(self.tab_index, text=self.tab_states[self.tab_index].get('name') or self.tab_label(resolved))
         self.filter_active = False
         self.filter_button.config(text='过滤 (Ctrl+S)')
         self.visible_indices = list(range(len(entries)))
         self.render_entries()
+        self.app.submit_vcs_status(self, generation, resolved)
         self.query.set('')
         saved = self.tab_states[self.tab_index].get('selected')
         if saved is not None:
@@ -405,11 +410,40 @@ class Pane(tk.Frame):
         self.highlight_match()
 
     def render_entries(self):
+        self.row_epoch += 1
         self.list.delete(0, 'end')
         self.list.insert('end', '↰  ..  上一级')
         for index in self.visible_indices:
             item = self.entries[index]
-            self.list.insert('end', f'{entry_icon(item)}  {item.name}')
+            self.list.insert('end', self.entry_text(item))
+
+    def entry_text(self, item):
+        icon = STATUS_ICONS.get(self.vcs_status.get(item.name, self.vcs_status.get('\0')), '')
+        return f'{icon}  {entry_icon(item)}  {item.name}' if icon else f'{entry_icon(item)}  {item.name}'
+
+    def apply_vcs_status(self, generation, path, statuses):
+        if generation != self.nav_generation or self.nav_pending or self.current_path != path:
+            return
+        self.vcs_status = statuses
+        epoch = self.row_epoch
+        def batch(start):
+            if (self.app.closed or generation != self.nav_generation or self.nav_pending
+                    or self.current_path != path or epoch != self.row_epoch): return
+            end = min(start + 80, len(self.visible_indices))
+            selected = self.list.curselection()
+            active = self.list.index('active')
+            y = self.list.yview()[0]; x = self.list.xview()[0]
+            for pos in range(start, end):
+                row = pos + 1
+                item = self.entries[self.visible_indices[pos]]
+                value = self.entry_text(item)
+                if self.list.get(row) != value:
+                    self.list.delete(row); self.list.insert(row, value)
+            self.list.selection_clear(0, 'end')
+            for row in selected: self.list.selection_set(row)
+            self.list.activate(active); self.list.yview_moveto(y); self.list.xview_moveto(x)
+            if end < len(self.visible_indices): self.after(1, lambda: batch(end))
+        batch(0)
 
     def toggle_filter(self, event=None):
         self.filter_active = not self.filter_active
@@ -446,6 +480,7 @@ class App:
         self.service = service or YaziDirectoryService(executable)
         self.results = queue.Queue()
         self.search_results = queue.Queue()
+        self.vcs_results = queue.Queue()
         self.operation_results = queue.Queue()
         self.operation_running = False
         self.comparison = ComparisonSelection()
@@ -568,6 +603,13 @@ class App:
                 self.results.put((pane, generation, None, exc))
         threading.Thread(target=work, daemon=True, name=f'Yazi-{pane.side}-{generation}').start()
 
+    def submit_vcs_status(self, pane, generation, path):
+        def cancelled(): return self.closed or pane.nav_generation != generation
+        def work():
+            status = scan_directory(path, cancelled)
+            if not cancelled(): self.vcs_results.put((pane, generation, path, status))
+        threading.Thread(target=work, daemon=True, name=f'vcs-{pane.side}-{generation}').start()
+
     def poll_results(self):
         if self.closed:
             return
@@ -577,6 +619,12 @@ class App:
             except queue.Empty:
                 break
             pane.finish_navigation(generation, result, error)
+        while True:
+            try:
+                pane, generation, path, status = self.vcs_results.get_nowait()
+            except queue.Empty:
+                break
+            pane.apply_vcs_status(generation, path, status)
         while True:
             try:
                 pane, generation, matches = self.search_results.get_nowait()
