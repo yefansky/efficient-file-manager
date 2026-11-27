@@ -189,6 +189,7 @@ class Pane(tk.Frame):
         self.drive = ttk.Combobox(drive_row, state='readonly', width=12, values=self.available_drives(), style='File.TCombobox')
         self.drive.pack(side='left', padx=6); self.drive.bind('<<ComboboxSelected>>', self.choose_drive)
         self.drive.bind('<FocusIn>', self.activate)
+        self.drive.bind('<BackSpace>', lambda event: self.app.workspace_backspace(event, self))
         self.tab_bar = ttk.Notebook(self, height=1, style='File.TNotebook')
         self.tab_bar.pack(fill='x', padx=8)
         self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(Path(start)))
@@ -440,7 +441,7 @@ class Pane(tk.Frame):
     def up(self):
         self.activate()
         current = self.current_path
-        if current is None or self.nav_pending:
+        if current is None:
             return
         parent = current.parent
         if parent == current:
@@ -466,13 +467,7 @@ class Pane(tk.Frame):
         return 'break'
 
     def on_list_backspace(self, event):
-        # Lock/extended Windows state bits are not editing modifiers.  Do not
-        # turn an ordinary Backspace into a no-op when such bits are present.
-        # On Windows Tk reports NumLock as Mod1 (0x08); it is not Alt.
-        if event.state & (0x1 | 0x4 | 0x20000 | (0 if os.name == 'nt' else 0x8)):
-            return 'break'
-        self.up()
-        return 'break'
+        return self.app.workspace_backspace(event, self)
 
     def on_list_key(self, event):
         if event.keysym == 'Escape':
@@ -1200,6 +1195,8 @@ class App:
         """Leave reading without closing files; preserve the prior panel layout."""
         if self.reading.winfo_manager() != 'pack':
             return None
+        if event is not None and self.navigation_modified(event):
+            return None
         widget = getattr(event, 'widget', None)
         if widget is not None:
             if isinstance(widget, (tk.Entry, ttk.Entry, ttk.Combobox, tk.Spinbox)):
@@ -1209,18 +1206,29 @@ class App:
         self.show_panels()
         return 'break'
 
-    def workspace_backspace(self, event):
+    @staticmethod
+    def navigation_modified(event):
+        # Windows Tk uses Mod1 for NumLock and a separate bit for Alt.
+        return bool(getattr(event, 'state', 0) & (0x1 | 0x4 | 0x20000 | (0 if os.name == 'nt' else 0x8)))
+
+    @staticmethod
+    def editable_widget(widget):
+        if isinstance(widget, ttk.Combobox):
+            return str(widget.cget('state')) != 'readonly'
+        if isinstance(widget, (tk.Entry, ttk.Entry, tk.Spinbox)):
+            return True
+        return isinstance(widget, tk.Text) and str(widget.cget('state')) != 'disabled'
+
+    def workspace_backspace(self, event, pane=None):
         """Navigate from non-editing controls as well as the file list."""
         if self.reading.winfo_manager() == 'pack':
             return self.reading_back(event)
-        if event.state & (0x1 | 0x4 | 0x20000 | (0 if os.name == 'nt' else 0x8)):
+        if self.navigation_modified(event):
             return None
         widget = event.widget
-        if isinstance(widget, (tk.Entry, ttk.Entry, tk.Spinbox)):
+        if self.editable_widget(widget):
             return None
-        if isinstance(widget, tk.Text) and str(widget.cget('state')) != 'disabled':
-            return None
-        self.active.up()
+        (pane or self.active).up()
         return 'break'
 
     def bind_reading_back(self, widget):
@@ -1234,6 +1242,8 @@ class App:
         if self.reading.winfo_manager() == 'pack' or not self.focus_mode:
             return None
         if event is not None and getattr(event, 'keysym', 'BackSpace') != 'BackSpace':
+            return None
+        if event is not None and self.navigation_modified(event):
             return None
         self.active.up()
         self.active.list.focus_set()
@@ -1664,11 +1674,17 @@ class App:
     def switch_pane(self, event):
         if self.panels.winfo_manager() != 'pack':
             return
-        if not self.focus_mode:
-            if event.widget in (self.left.list, self.right.list):
-                return self.switch_active_button()
+        if self.editable_widget(event.widget):
             return
-        if event.widget is self.active.list:
+        if not self.focus_mode:
+            return self.switch_active_button()
+        widget = event.widget
+        while widget is not None:
+            if widget is self.preview or widget is self._tabular_view or widget is self.preview_frame:
+                self.active.list.focus_set()
+                return 'break'
+            widget = getattr(widget, 'master', None)
+        if event.widget is not None:
             if self._tabular_view is not None and self._tabular_view.winfo_exists():
                 self._tabular_view.first.focus_set()
                 return 'break'
@@ -1679,13 +1695,6 @@ class App:
             else:
                 self.preview.focus_set()
             return 'break'
-        # A table cell may own focus several nested frames below the preview.
-        widget = event.widget
-        while widget is not None:
-            if widget is self.preview:
-                self.active.list.focus_set()
-                return 'break'
-            widget = getattr(widget, 'master', None)
 
     def switch_pane_shortcut(self, event=None):
         if self.panels.winfo_manager() != 'pack':
