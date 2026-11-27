@@ -468,7 +468,8 @@ class Pane(tk.Frame):
     def on_list_backspace(self, event):
         # Lock/extended Windows state bits are not editing modifiers.  Do not
         # turn an ordinary Backspace into a no-op when such bits are present.
-        if event.state & (0x1 | 0x4 | 0x8):
+        # On Windows Tk reports NumLock as Mod1 (0x08); it is not Alt.
+        if event.state & (0x1 | 0x4 | 0x20000 | (0 if os.name == 'nt' else 0x8)):
             return 'break'
         self.up()
         return 'break'
@@ -476,7 +477,7 @@ class Pane(tk.Frame):
     def on_list_key(self, event):
         if event.keysym == 'Escape':
             return self.clear_search(event)
-        if not (event.state & (0x1 | 0x4 | 0x8 | 0x20000)):
+        if not (event.state & (0x1 | 0x4 | (0 if os.name == 'nt' else 0x8) | 0x20000)):
             if event.keysym in ('BackSpace', 'Left'):
                 self.up()
                 return 'break'
@@ -1212,7 +1213,7 @@ class App:
         """Navigate from non-editing controls as well as the file list."""
         if self.reading.winfo_manager() == 'pack':
             return self.reading_back(event)
-        if event.state & (0x1 | 0x4 | 0x8):
+        if event.state & (0x1 | 0x4 | 0x20000 | (0 if os.name == 'nt' else 0x8)):
             return None
         widget = event.widget
         if isinstance(widget, (tk.Entry, ttk.Entry, tk.Spinbox)):

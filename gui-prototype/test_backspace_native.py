@@ -57,16 +57,25 @@ class NativeBackspaceTests(unittest.TestCase):
                     try:
                         pump(root, lambda: app.left.current_path == left and app.right.current_path == right)
                         pane = app.left
+                        # Mouse selection must transfer focus out of a search input.
+                        pane.search.focus_force(); root.update()
+                        pane.list.event_generate('<ButtonPress-1>', x=8, y=8, when='now')
+                        pane.list.event_generate('<ButtonRelease-1>', x=8, y=8, when='now')
+                        root.update()
+                        assert root.focus_get() is pane.list, 'list click failed to take focus'
+                        pane.list.event_generate('<KeyPress-BackSpace>', when='now'); root.update()
+                        pump(root, lambda: pane.current_path == base and not pane.nav_pending)
+                        pane.navigate(left); pump(root, lambda: pane.current_path == left and not pane.nav_pending)
                         pane.list.focus_force(); root.update()
                         assert root.focus_get() is pane.list
                         pane.list.event_generate('<KeyPress-BackSpace>', when='now'); root.update()
                         pump(root, lambda: pane.current_path == base)
                         assert app.right.current_path == right
 
-                        # Actual key delivery into the right pane under Caps
-                        # Lock, Num Lock and Windows extended-state bits.
+                        # Tk key dispatch into the right pane under Caps
+                        # Lock and Num Lock state bits.
                         other = app.right
-                        for state in (0x2, 0x10, 0x20000):
+                        for state in (0x2, 0x8, 0x10):
                             other.list.focus_force(); root.update()
                             assert root.focus_get() is other.list and app.active is other
                             with patch.object(other, 'up', wraps=other.up) as up:
@@ -78,10 +87,22 @@ class NativeBackspaceTests(unittest.TestCase):
                             other.navigate(right)
                             pump(root, lambda: other.current_path == right and not other.nav_pending)
 
+                        # Alt+Backspace is a different shortcut and must not
+                        # navigate, whether list or toolbar holds focus.
+                        other.list.focus_force(); root.update()
+                        other.list.event_generate('<KeyPress-BackSpace>', state=0x20000, when='now')
+                        root.update()
+                        assert other.current_path == right and not other.nav_pending
+                        alt_button = tk.Button(root, text='alt test'); alt_button.pack()
+                        alt_button.focus_force(); root.update()
+                        alt_button.event_generate('<KeyPress-BackSpace>', state=0x20000, when='now')
+                        root.update()
+                        assert other.current_path == right and not other.nav_pending
+                        alt_button.destroy()
                         app.set_active(pane)
                         pane.navigate(left); pump(root, lambda: pane.current_path == left and not pane.nav_pending)
                         pane.search.focus_force(); root.update(); pane.search.insert(0, 'ab')
-                        pane.search.event_generate('<KeyPress-BackSpace>', when='now'); root.update()
+                        pane.search.event_generate('<KeyPress-BackSpace>', state=0x8, when='now'); root.update()
                         assert pane.query.get() == 'a' and pane.current_path == left
                         pane.search.event_generate('<KeyPress-Escape>', when='now'); root.update()
                         assert pane.query.get() == '' and root.focus_get() is pane.list
@@ -110,7 +131,7 @@ class NativeBackspaceTests(unittest.TestCase):
                         button = tk.Button(root, text='test'); button.pack()
                         button.focus_force(); root.update()
                         assert root.focus_get() is button
-                        button.event_generate('<KeyPress-BackSpace>', when='now'); root.update()
+                        button.event_generate('<KeyPress-BackSpace>', state=0x8, when='now'); root.update()
                         pump(root, lambda: pane.current_path == base and not pane.nav_pending)
                         button.destroy()
 
