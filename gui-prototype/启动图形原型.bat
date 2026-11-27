@@ -26,8 +26,8 @@ python -c "import tkinter" >nul 2>nul || (
   echo 当前 Python 缺少 Tkinter，无法启动图形界面。
   goto fail
 )
-python -c "import pypinyin, markdown_it" >nul 2>nul || (
-  echo 缺少 Python 依赖 pypinyin 或 markdown-it-py，请先在 G 盘配置。
+python -c "import pypinyin, markdown_it, PIL" >nul 2>nul || (
+  echo 缺少 Python 依赖 pypinyin、markdown-it-py 或 Pillow，请先在 G 盘配置。
   goto fail
 )
 if not exist "%TEMP%" mkdir "%TEMP%" || goto fail

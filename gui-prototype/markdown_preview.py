@@ -1,38 +1,74 @@
-"""Read-only Markdown formatting for Tk text; never executes HTML or loads assets."""
+"""Read-only Markdown preview: bounded local resources and visible fallbacks."""
+from __future__ import annotations
+import io
+import json
+import ntpath
+import os
+import re
+import threading
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 from markdown_it import MarkdownIt
+from PIL import Image, ImageTk, UnidentifiedImageError
+from markdown_math_table import extract_table, insert_table, RichMarkdownError
+
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_IMAGE_PIXELS = 16_000_000
+MAX_RICH_ITEMS = 24
+MAX_DIAGRAMS = 4
+_DIAGRAM_LOCK = threading.Lock()
+_DIAGRAM_CACHE = {}
+INLINE_MATH = re.compile(r'(?<!\\)\$(?!\$)([^\n$]{1,512}?)(?<!\\)\$')
 
 
-def markdown_segments(source):
+def markdown_segments(source, document_path=None):
     parser = MarkdownIt('commonmark', {'html': False}).enable('table')
     tokens = parser.parse(source)
-    output = []
-    stack = []
-    lists = []
+    output, stack, lists = [], [], []
     def add(text, extra=()):
-        if text:
-            output.append((text, tuple(stack) + tuple(extra)))
+        if text: output.append((text, tuple(stack) + tuple(extra)))
+    def add_text(text, marks):
+        start = 0
+        for match in INLINE_MATH.finditer(text):
+            add(text[start:match.start()], marks)
+            add(match.group(1), ('__formula_inline__',))
+            start = match.end()
+        add(text[start:], marks)
     def inline(children):
         marks = []
         for token in children or []:
             if token.type in ('strong_open', 'em_open', 'link_open'):
-                marks.append({'strong_open': 'strong', 'em_open': 'em', 'link_open': 'link'}[token.type])
+                marks.append({'strong_open':'strong','em_open':'em','link_open':'link'}[token.type])
             elif token.type in ('strong_close', 'em_close', 'link_close'):
                 if marks: marks.pop()
-            elif token.type == 'code_inline':
-                add(token.content, tuple(marks) + ('code',))
+            elif token.type == 'code_inline': add(token.content, tuple(marks) + ('code',))
             elif token.type == 'image':
-                add('[图片：' + (token.content or '未命名') + '，预览暂不显示]', tuple(marks))
-            elif token.type in ('softbreak', 'hardbreak'):
-                add('\n', tuple(marks))
-            elif token.type in ('text', 'html_inline'):
-                add(token.content, tuple(marks))
-    for token in tokens:
-        typ = token.type
-        if typ == 'heading_open': stack.append(token.tag)
+                alt = token.content or '未命名'
+                add('[图片：' + alt + '，预览暂不显示]', ('__image__', token.attrGet('src') or '', alt))
+            elif token.type in ('softbreak', 'hardbreak'): add('\n', tuple(marks))
+            elif token.type in ('text', 'html_inline'): add_text(token.content, tuple(marks))
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]; typ = token.type
+        if typ == 'table_open':
+            try:
+                rows, i = extract_table(tokens, i)
+                add(json.dumps(rows, ensure_ascii=False), ('__table__',))
+                continue
+            except RichMarkdownError as exc:
+                add(f'[表格无法渲染：{exc}]\n')
+        elif typ == 'heading_open': stack.append(token.tag)
         elif typ == 'heading_close': stack.pop(); add('\n\n')
         elif typ == 'paragraph_close': add('\n\n')
-        elif typ == 'inline': inline(token.children)
-        elif typ in ('fence', 'code_block'): add(token.content + '\n', ('codeblock',))
+        elif typ == 'inline':
+            stripped = token.content.strip()
+            if stripped.startswith('$$') and stripped.endswith('$$') and len(stripped) >= 4:
+                add(stripped[2:-2].strip(), ('__formula_block__',))
+            else: inline(token.children)
+        elif typ in ('fence', 'code_block'):
+            if typ == 'fence' and token.info.strip().split(' ', 1)[0].casefold() == 'mermaid':
+                add(token.content, ('__mermaid__',))
+            else: add(token.content + '\n', ('codeblock',))
         elif typ in ('bullet_list_open', 'ordered_list_open'): lists.append([typ, int(token.attrGet('start') or 1)])
         elif typ in ('bullet_list_close', 'ordered_list_close'):
             if lists: lists.pop()
@@ -44,12 +80,125 @@ def markdown_segments(source):
         elif typ == 'blockquote_open': stack.append('quote')
         elif typ == 'blockquote_close': stack.pop()
         elif typ == 'hr': add('────────────────────\n')
-        elif typ in ('th_close', 'td_close'): add('  |  ')
-        elif typ == 'tr_close': add('\n')
+        i += 1
+    return output
+
+
+def _load_local_image(source, document_path):
+    value = unquote(source.strip())
+    if not value or '\x00' in value or value.startswith(('\\\\', '//')):
+        raise ValueError('图片路径无效或为网络路径')
+    parsed = urlsplit(value)
+    if parsed.scheme and not (len(parsed.scheme) == 1 and ntpath.splitdrive(value)[0]):
+        raise ValueError('远程或特殊协议图片不会自动加载')
+    path = Path(value)
+    if not path.is_absolute():
+        if document_path is None: raise ValueError('缺少文档位置')
+        path = Path(document_path).parent / path
+    if str(path).startswith(('\\\\', '//')):
+        raise ValueError('网络路径图片不会自动加载')
+    if os.name == 'nt':
+        import ctypes
+        anchor = path.absolute().anchor
+        if not anchor or ctypes.windll.kernel32.GetDriveTypeW(str(anchor)) == 4:
+            raise ValueError('网络盘图片不会自动加载')
+    # Avoid following links or junctions into an unrequested network location.
+    for component in (path, *path.parents):
+        if component.is_symlink() or (hasattr(os.path, 'isjunction') and os.path.isjunction(component)):
+            raise ValueError('图片路径包含链接或重解析点')
+    if path.stat().st_size > MAX_IMAGE_BYTES:
+        raise ValueError('图片文件超过大小限制')
+    with path.open('rb') as stream:
+        raw = stream.read(MAX_IMAGE_BYTES + 1)
+    if len(raw) > MAX_IMAGE_BYTES: raise ValueError('图片文件超过大小限制')
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            if image.width * image.height > MAX_IMAGE_PIXELS: raise ValueError('图片尺寸超过限制')
+            image.thumbnail((1100, 800))
+            return image.convert('RGBA').copy()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError(f'图片无法解码：{exc}') from exc
+
+
+def _render_diagram(source, cancelled=None):
+    from mermaid_render import render_mermaid
+    while not _DIAGRAM_LOCK.acquire(timeout=0.1):
+        if cancelled and cancelled(): raise ValueError('预览已取消')
+    try:
+        if cancelled and cancelled(): raise ValueError('预览已取消')
+        if source not in _DIAGRAM_CACHE:
+            png = render_mermaid(source, cancelled=cancelled)
+            if len(_DIAGRAM_CACHE) >= 8: _DIAGRAM_CACHE.pop(next(iter(_DIAGRAM_CACHE)))
+            _DIAGRAM_CACHE[source] = png
+        return _DIAGRAM_CACHE[source]
+    finally:
+        _DIAGRAM_LOCK.release()
+
+
+def prepare_markdown(source, document_path=None, cancelled=None):
+    """Prepare on a worker thread; network images never fetched."""
+    prepared, rich_count, diagram_count = [], 0, 0
+    segments = markdown_segments(source, document_path)
+    formula_items = [(text, tags[0] == '__formula_block__') for text, tags in segments
+                     if tags and tags[0] in ('__formula_inline__', '__formula_block__')][:MAX_RICH_ITEMS]
+    formulas = iter(())
+    if formula_items and not (cancelled and cancelled()):
+        from markdown_math_table import render_formulas_png
+        formulas = iter(render_formulas_png(formula_items, cancelled=cancelled))
+    for text, tags in segments:
+        if cancelled and cancelled():
+            return prepared
+        kind = tags[0] if tags and tags[0].startswith('__') else None
+        if not kind:
+            prepared.append((text, tags)); continue
+        if kind == '__table__':
+            prepared.append({'kind':'table', 'rows':json.loads(text)}); continue
+        rich_count += 1
+        if rich_count > MAX_RICH_ITEMS:
+            original = tags[2] + '：' + tags[1] if kind == '__image__' else text
+            prepared.append((f'[富内容超过 {MAX_RICH_ITEMS} 项，未渲染：{original}]\n', ())); continue
+        try:
+            if kind == '__image__':
+                image = _load_local_image(tags[1], document_path)
+            elif kind == '__mermaid__':
+                diagram_count += 1
+                if diagram_count > MAX_DIAGRAMS:
+                    raise ValueError(f'单篇最多渲染 {MAX_DIAGRAMS} 张 Mermaid 图')
+                with Image.open(io.BytesIO(_render_diagram(text, cancelled=cancelled))) as obj:
+                    obj.thumbnail((1100, 1600)); image = obj.convert('RGBA').copy()
+            else:
+                png, error = next(formulas, (None, '公式数量超过限制'))
+                if error or not png: raise ValueError(error or '公式结果为空')
+                with Image.open(io.BytesIO(png)) as obj:
+                    obj.thumbnail((1100, 800)); image = obj.convert('RGBA').copy()
+            prepared.append({'kind':'image', 'image':image, 'block':kind in ('__mermaid__','__formula_block__')})
+        except Exception as exc:
+            label = {'__image__':'图片', '__mermaid__':'Mermaid', '__formula_inline__':'公式', '__formula_block__':'公式'}[kind]
+            original = f'{tags[2]}（{tags[1]}）' if kind == '__image__' else text
+            prepared.append((f'[{label}无法渲染：{original}；{exc}]', ('code',)))
+    return prepared
+
+
+def text_while_loading(source):
+    """Show text promptly while slower images and diagrams render."""
+    output = []
+    for text, tags in markdown_segments(source):
+        kind = tags[0] if tags and tags[0].startswith('__') else None
+        if kind == '__table__':
+            for row in json.loads(text): output.append((' | '.join(row) + '\n', ()))
+        elif kind == '__image__': output.append((f'[图片：{tags[2]}，加载中…]', ()))
+        elif kind == '__mermaid__': output.append(('[Mermaid 渲染中…]\n', ()))
+        elif kind in ('__formula_inline__', '__formula_block__'): output.append((f'${text}$', ('code',)))
+        else: output.append((text, tags))
     return output
 
 
 def render_markdown(widget, segments):
+    """Apply prepared blocks to Tk on its owning thread."""
+    for window in getattr(widget, '_rich_windows', []):
+        if window.winfo_exists(): window.destroy()
+    widget._rich_windows = []
+    widget._rich_images = []
     for level, size in enumerate((21, 18, 16, 14, 13, 12), 1):
         widget.tag_configure(f'h{level}', font=('Microsoft YaHei UI', size, 'bold'), foreground='#50c9bb', spacing1=8)
     widget.tag_configure('strong', font=('Microsoft YaHei UI', 10, 'bold'))
@@ -58,5 +207,24 @@ def render_markdown(widget, segments):
     widget.tag_configure('codeblock', font=('Consolas', 10), background='#203249', lmargin1=12, lmargin2=12)
     widget.tag_configure('quote', foreground='#9bacbf', lmargin1=16, lmargin2=16)
     widget.tag_configure('link', foreground='#8acbff', underline=True)
-    for text, tags in segments:
-        widget.insert('end', text, tags)
+    width = widget.winfo_width()
+    content_width = max(240, min(1100, width - 32)) if width > 1 else 640
+    for block in segments:
+        if isinstance(block, dict) and block['kind'] == 'image':
+            if block.get('block'): widget.insert('end', '\n')
+            image = block['image']
+            if image.width > content_width:
+                image = image.copy()
+                image.thumbnail((content_width, 1600))
+            photo = ImageTk.PhotoImage(image, master=widget)
+            widget._rich_images.append(photo)
+            widget.image_create('end', image=photo, padx=3, pady=3)
+            if block.get('block'): widget.insert('end', '\n')
+        elif isinstance(block, dict) and block['kind'] == 'table':
+            try: widget._rich_windows.append(insert_table(widget, block['rows'], max_width=content_width))
+            except (ValueError, RichMarkdownError) as exc:
+                widget.insert('end', f'[表格无法渲染：{exc}]\n', ('code',))
+                for row in block['rows']: widget.insert('end', ' | '.join(row) + '\n')
+        else:
+            text, tags = block
+            widget.insert('end', text, tags)

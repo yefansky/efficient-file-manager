@@ -1,0 +1,292 @@
+"""Bounded, offline formula rendering and scrollable Markdown tables.
+
+No TeX executable or shell is invoked.  Rendering functions return data; Tk
+widgets must be created on the GUI thread and kept alive by their parent.
+"""
+from __future__ import annotations
+
+import io
+import os
+import threading
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk, font as tkfont
+
+# The worker process and browser use only this task-specific G: temporary root.
+_DEFAULT_CACHE = Path(r'G:\private_brain\私人文件夹\mission\2026-11-26-我的私有文件管理器\tasks\2026-11-27-图形原型实施与验证\测试临时\vfs\tmp')
+MAX_FORMULA_CHARS = 512
+MAX_TABLE_ROWS = 200
+MAX_TABLE_COLUMNS = 30
+MAX_CELL_CHARS = 4000
+
+class RichMarkdownError(ValueError):
+    """A feature could not be rendered; the original text should remain visible."""
+
+
+def _katex_dist():
+    import hashlib
+    path = Path.home() / '.vscode/extensions/goessner.mdmath-2.7.4/node_modules/katex/dist'
+    expected = {'katex.min.js': 'f84581123e80f25c45bdc9240a18adbfcfd17072bf3dc5af415f83ecf0df942f',
+                'katex.min.css': '84502642dd9d1a4e86f7d9eed9c116cfcff524646704ffc1b06a19c10ed678b1'}
+    try:
+        for name, digest in expected.items():
+            asset = path / name
+            if asset.is_symlink() or hashlib.sha256(asset.read_bytes()).hexdigest() != digest:
+                raise RichMarkdownError(f'KaTeX 资源校验失败：{name}')
+        fonts = path / 'fonts'
+        manifest = hashlib.sha256()
+        for font in sorted(fonts.iterdir(), key=lambda x: x.name):
+            if font.is_symlink() or not font.is_file():
+                raise RichMarkdownError('KaTeX 字体目录包含异常项')
+            manifest.update(font.name.encode() + b'\0' + hashlib.sha256(font.read_bytes()).digest())
+        if manifest.hexdigest() != '96cf434ce5fb3d3ecf672fdcc0c629baad0b56b10adcf4cca3165ddc23d0ba61':
+            raise RichMarkdownError('KaTeX 字体资源校验失败')
+    except OSError as exc:
+        raise RichMarkdownError(f'未找到固定版本的本机离线 KaTeX 资源：{exc}') from exc
+    return path
+
+
+_FORMULA_LIMIT = 32
+_FORMULA_PNG_MAX_BYTES = 4 * 1024 * 1024
+_FORMULA_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_FORMULA_CACHE = {}
+_FORMULA_CACHE_LOCK = threading.Lock()
+_FORMULA_RENDER_LOCK = threading.Lock()
+
+
+def _formula_worker(items, dist):
+    """Run fixed KaTeX in an isolated subprocess, batching formulas in one browser."""
+    import base64, mimetypes, re
+    from playwright.sync_api import sync_playwright
+    if dist.resolve() != _katex_dist().resolve():
+        raise RichMarkdownError('公式资源路径不匹配')
+    css = (dist / 'katex.min.css').read_text(encoding='utf-8')
+    def embed(match):
+        raw = match.group(1).strip('\"\'')
+        if not raw.startswith('fonts/') or '..' in Path(raw).parts:
+            raise RichMarkdownError('KaTeX 字体路径不合法')
+        path = (dist / raw).resolve(strict=True)
+        if not path.is_relative_to((dist / 'fonts').resolve(strict=True)):
+            raise RichMarkdownError('KaTeX 字体路径越界')
+        mime = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+        return 'url(data:' + mime + ';base64,' + base64.b64encode(path.read_bytes()).decode('ascii') + ')'
+    css = re.sub(r'url\(([^)]+)\)', embed, css)
+    javascript = (dist / 'katex.min.js').read_text(encoding='utf-8')
+    chrome = r'C:\Program Files\Google\Chrome\Application\chrome.exe'
+    output = []
+    total_png_bytes = 0
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=chrome, headless=True,
+            args=['--disable-gpu','--disable-extensions','--disable-background-networking',
+                  '--no-first-run','--host-resolver-rules=MAP * ~NOTFOUND'])
+        try:
+            context = browser.new_context(viewport={'width': 1600, 'height': 900}, device_scale_factor=1)
+            page = context.new_page(); page.route('**/*', lambda route: route.abort())
+            page.set_content("""<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:"><body style="margin:0;background:#18273a;color:#e6edf7"><span id="formula" style="display:inline-block;width:max-content;padding:5px"></span></body>""")
+            page.add_style_tag(content=css); page.add_script_tag(content=javascript)
+            for expression, display in items:
+                try:
+                    page.evaluate("([source, display]) => katex.render(source, document.getElementById('formula'), {displayMode:display,throwOnError:true,trust:false,strict:'warn',maxSize:10,maxExpand:100})", [expression, bool(display)])
+                    node = page.locator('#formula'); box = node.bounding_box()
+                    if not box or box['width'] > 4096 or box['height'] > 2048 or box['width'] * box['height'] > 4_000_000:
+                        raise RichMarkdownError('公式渲染尺寸超过限制')
+                    png = node.screenshot(type='png', timeout=10000)
+                    if len(png) > _FORMULA_PNG_MAX_BYTES or total_png_bytes + len(png) > _FORMULA_CACHE_MAX_BYTES:
+                        raise RichMarkdownError('公式图片总大小超过限制')
+                    total_png_bytes += len(png)
+                    output.append({'png':base64.b64encode(png).decode('ascii'), 'error':None})
+                except Exception as exc:
+                    output.append({'png':None, 'error':str(exc)[:1000]})
+            return output
+        finally:
+            browser.close()
+
+
+def render_formulas_png(items, *, timeout: int = 45, cancelled=None):
+    """Return one (png_bytes, error_text) pair per formula, in input order.
+
+    A document may request at most 32 formulas per batch. Unsupported formulae
+    return individual errors, preserving other formulae. Cache and a render
+    lock prevent repeated browser starts and concurrent browser storms.
+    """
+    import base64, json, subprocess, sys, time
+    if not isinstance(items, (tuple, list)) or len(items) > _FORMULA_LIMIT:
+        raise RichMarkdownError('单篇最多渲染 32 个公式')
+    results = [None] * len(items); missing = []; locations = {}
+    if cancelled and cancelled():
+        return [(None, '公式渲染已取消') for _ in items]
+    for i, item in enumerate(items):
+        if not isinstance(item, (tuple, list)) or len(item) != 2 or not isinstance(item[0], str):
+            results[i] = (None, '公式格式不合法'); continue
+        expr, display = item[0].strip(), bool(item[1])
+        if not expr or len(expr) > MAX_FORMULA_CHARS or expr.count('{') > 64 or '\x00' in expr:
+            results[i] = (None, '公式为空、过长或格式无效'); continue
+        key = (expr, display)
+        with _FORMULA_CACHE_LOCK: cached = _FORMULA_CACHE.get(key)
+        if cached is not None: results[i] = cached
+        else:
+            if key not in locations: missing.append(key); locations[key] = []
+            locations[key].append(i)
+    if not missing: return results
+    deadline = time.monotonic() + timeout
+    try:
+        dist = _katex_dist(); _DEFAULT_CACHE.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy(); env.update(TEMP=str(_DEFAULT_CACHE), TMP=str(_DEFAULT_CACHE), PYTHONDONTWRITEBYTECODE='1')
+        while not _FORMULA_RENDER_LOCK.acquire(timeout=.1):
+            if cancelled and cancelled(): raise RichMarkdownError('公式渲染已取消')
+            if time.monotonic() >= deadline: raise RichMarkdownError('公式渲染等待超时')
+        try:
+            if cancelled and cancelled(): raise RichMarkdownError('公式渲染已取消')
+            if time.monotonic() >= deadline: raise RichMarkdownError('公式渲染等待超时')
+            child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--formula-worker'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            payload = json.dumps({'items':missing, 'dist':str(dist)}, ensure_ascii=False).encode('utf-8')
+            first = True
+            try:
+                while True:
+                    if cancelled and cancelled(): raise RichMarkdownError('公式渲染已取消')
+                    if time.monotonic() >= deadline: raise RichMarkdownError('公式渲染超时')
+                    try:
+                        stdout, stderr = child.communicate(payload if first else None, timeout=.15)
+                        break
+                    except subprocess.TimeoutExpired:
+                        first = False
+            except BaseException:
+                if child.poll() is None:
+                    if os.name == 'nt':
+                        try:
+                            subprocess.run(['taskkill','/PID',str(child.pid),'/T','/F'], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=5, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    if child.poll() is None:
+                        child.kill()
+                child.communicate()
+                raise
+        finally:
+            _FORMULA_RENDER_LOCK.release()
+        if child.returncode: raise RichMarkdownError('公式渲染器失败：' + stderr.decode('utf-8',errors='replace')[-1200:])
+        data = json.loads(stdout.decode('utf-8'))
+        if not isinstance(data, list) or len(data) != len(missing): raise RichMarkdownError('公式渲染器响应无效')
+        for key, record in zip(missing, data):
+            png = base64.b64decode(record['png'], validate=True) if record.get('png') else None
+            if png is not None and (len(png) > _FORMULA_PNG_MAX_BYTES or not png.startswith(b'\x89PNG\r\n\x1a\n')):
+                raise RichMarkdownError('公式渲染器返回无效或过大图片')
+            value = (png, record.get('error'))
+            with _FORMULA_CACHE_LOCK:
+                def byte_size(item):
+                    return len(item[0] or b'') + len((item[1] or '').encode('utf-8'))
+                size = sum(byte_size(item) for item in _FORMULA_CACHE.values())
+                while _FORMULA_CACHE and (len(_FORMULA_CACHE) >= 256 or size + byte_size(value) > _FORMULA_CACHE_MAX_BYTES):
+                    oldest = _FORMULA_CACHE.pop(next(iter(_FORMULA_CACHE)))
+                    size -= byte_size(oldest)
+                _FORMULA_CACHE[key] = value
+            for index in locations[key]: results[index] = value
+    except Exception as exc:
+        for key in missing:
+            for index in locations[key]: results[index] = (None, str(exc))
+    return results
+
+
+def render_formula_png(expression: str, display: bool = False, *, timeout: int = 45, cancelled=None) -> bytes:
+    png, error = render_formulas_png([(expression, display)], timeout=timeout, cancelled=cancelled)[0]
+    if error: raise RichMarkdownError(error)
+    return png
+
+
+def _inline_text(token):
+    parts = []
+    for child in token.children or []:
+        if child.type in ('text', 'code_inline', 'html_inline'):
+            parts.append(child.content)
+        elif child.type in ('softbreak', 'hardbreak'):
+            parts.append('\n')
+        elif child.type == 'image':
+            parts.append('[图片：' + (child.content or '未命名') + ']')
+    return ''.join(parts)
+
+
+def extract_table(tokens, start: int):
+    """Return (rows, next_index) for one markdown-it table token range.
+
+    rows[0] is the header. Unsupported huge tables raise rather than silently
+    truncating. Cell content is plain text, preserving Chinese and line breaks.
+    """
+    if not (0 <= start < len(tokens)) or tokens[start].type != 'table_open':
+        raise RichMarkdownError('不是表格起点')
+    rows, row, cell = [], None, None
+    for index in range(start + 1, len(tokens)):
+        token = tokens[index]
+        if token.type == 'tr_open': row = []
+        elif token.type in ('th_open', 'td_open'): cell = []
+        elif token.type == 'inline' and cell is not None: cell.append(_inline_text(token))
+        elif token.type in ('th_close', 'td_close'):
+            value = ''.join(cell or [])
+            if len(value) > MAX_CELL_CHARS: raise RichMarkdownError('表格单元格过长')
+            row.append(value); cell = None
+            if len(row) > MAX_TABLE_COLUMNS: raise RichMarkdownError('表格列数超过限制')
+        elif token.type == 'tr_close':
+            rows.append(row or []); row = None
+            if len(rows) > MAX_TABLE_ROWS: raise RichMarkdownError('表格行数超过限制')
+            if sum(len(r) for r in rows) > 400: raise RichMarkdownError('表格单元格超过 400，暂不渲染')
+        elif token.type == 'table_close':
+            if not rows: raise RichMarkdownError('表格为空')
+            return rows, index + 1
+    raise RichMarkdownError('表格未结束')
+
+
+def insert_table(text_widget: tk.Text, rows, max_width: int = 640):
+    """Embed readable cells in Text; a horizontal scrollbar handles wide tables.
+
+    The returned outer frame is parented to text_widget and must not be destroyed
+    while the document is displayed. Large cell contents wrap at a sensible width.
+    """
+    if not isinstance(rows, (list, tuple)) or not rows or len(rows) > MAX_TABLE_ROWS:
+        raise RichMarkdownError('表格行数不合法')
+    if not 120 <= max_width <= 4096: raise RichMarkdownError('表格宽度不合法')
+    columns = max(len(row) for row in rows)
+    if not 1 <= columns <= MAX_TABLE_COLUMNS: raise RichMarkdownError('表格列数不合法')
+    if len(rows) * columns > 400: raise RichMarkdownError('表格单元格超过 400，暂不渲染')
+    if any(not isinstance(cell, str) or len(cell) > MAX_CELL_CHARS for row in rows for cell in row):
+        raise RichMarkdownError('表格单元格不合法')
+    outer = tk.Frame(text_widget, bg='#18273a')
+    canvas = tk.Canvas(outer, bg='#18273a', highlightthickness=0, width=max_width, height=40)
+    scroll = ttk.Scrollbar(outer, orient='horizontal', command=canvas.xview)
+    canvas.configure(xscrollcommand=scroll.set)
+    canvas.pack(side='top', fill='x', expand=True)
+    scroll.pack(side='bottom', fill='x')
+    grid = tk.Frame(canvas, bg='#42566a')
+    canvas.create_window(0, 0, anchor='nw', window=grid)
+    font = tkfont.Font(root=text_widget, family='Microsoft YaHei UI', size=10)
+    widths = []
+    for col in range(columns):
+        width = max((font.measure(line) for row in rows if col < len(row) for line in row[col].split('\n')), default=0)
+        widths.append(max(70, min(320, width + 20)))
+    for r, row in enumerate(rows):
+        for c in range(columns):
+            value = row[c] if c < len(row) else ''
+            label = tk.Label(grid, text=value, font=('Microsoft YaHei UI', 10, 'bold' if r == 0 else 'normal'),
+                             bg='#263b50' if r == 0 else '#18273a', fg='#e6edf7',
+                             anchor='nw', justify='left', padx=8, pady=5, wraplength=widths[c]-16)
+            label.grid(row=r, column=c, sticky='nsew', padx=1, pady=1)
+            grid.columnconfigure(c, minsize=widths[c])
+    grid.update_idletasks()
+    width, height = grid.winfo_reqwidth(), grid.winfo_reqheight()
+    canvas.configure(scrollregion=(0, 0, width, height), width=min(max_width, width), height=height)
+    text_widget.window_create('end', window=outer)
+    text_widget.insert('end', '\n')
+    return outer
+
+
+if __name__ == '__main__':
+    import json, sys
+    if len(sys.argv) != 2 or sys.argv[1] != '--formula-worker':
+        raise SystemExit('unsupported mode')
+    try:
+        request = json.loads(sys.stdin.buffer.read(65536).decode('utf-8'))
+        output = _formula_worker(request['items'], Path(request['dist']))
+        sys.stdout.buffer.write(json.dumps(output).encode('utf-8'))
+    except Exception as exc:
+        sys.stderr.write(str(exc))
+        raise SystemExit(1)

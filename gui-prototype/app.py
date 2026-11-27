@@ -15,13 +15,29 @@ from context_menu import ContextMenu, ComparisonSelection, ExternalToolError
 from plugin_context.contract import PluginContext
 from plugin_context.runner import PluginRunner, PluginError
 from session_store import SessionStore, SessionError
-from markdown_preview import markdown_segments, render_markdown
+from markdown_preview import markdown_segments, prepare_markdown, text_while_loading, render_markdown
 
 BG = '#101a2a'
 PANEL = '#18273a'
 FG = '#e6edf7'
 MUTED = '#9bacbf'
 ACCENT = '#50c9bb'
+
+def configure_workspace_style(root):
+    """One compact visual language for directory and reading tabs."""
+    style = ttk.Style(root)
+    style.theme_use('clam')
+    style.configure('File.TNotebook', background=BG, borderwidth=0, tabmargins=(2, 4, 2, 0))
+    style.configure('File.TNotebook.Tab', background='#26394c', foreground='#c4d2df',
+                    padding=(14, 7), borderwidth=1, relief='solid', font=('Microsoft YaHei UI', 10))
+    style.map('File.TNotebook.Tab',
+              background=[('selected', PANEL), ('active', '#324b5d')],
+              foreground=[('selected', '#ffffff'), ('active', '#ffffff')],
+              bordercolor=[('selected', ACCENT), ('!selected', '#43566a')],
+              lightcolor=[('selected', ACCENT), ('!selected', '#43566a')],
+              darkcolor=[('selected', PANEL), ('!selected', '#43566a')],
+              font=[('selected', ('Microsoft YaHei UI', 10, 'bold'))])
+    return style
 
 # Stable, cached text icons; no per-file Windows shell icon extraction.
 ICON_BY_SUFFIX = {**dict.fromkeys(('.py','.rs','.js','.ts','.tsx','.jsx','.c','.cpp','.h','.cs','.java','.lua','.go','.sh','.ps1','.bat','.html','.css','.json','.toml','.yaml','.yml'), '◇ 代码'), **dict.fromkeys(('.txt','.md','.log','.ini','.csv'), '▤ 文本'), **dict.fromkeys(('.png','.jpg','.jpeg','.gif','.webp','.bmp','.svg'), '▧ 图片'), **dict.fromkeys(('.mp3','.wav','.flac','.ogg','.mp4','.mkv','.mov'), '♪ 媒体'), **dict.fromkeys(('.zip','.7z','.rar','.tar','.gz'), '▣ 压缩'), **dict.fromkeys(('.pdf','.doc','.docx','.xls','.xlsx','.ppt','.pptx'), '▥ 文档')}
@@ -77,7 +93,7 @@ class Pane(tk.Frame):
         self.drive = ttk.Combobox(drive_row, state='readonly', width=25, values=self.available_drives())
         self.drive.pack(side='left', padx=6); self.drive.bind('<<ComboboxSelected>>', self.choose_drive)
         self.drive.bind('<FocusIn>', self.activate)
-        self.tab_bar = ttk.Notebook(self, height=1)
+        self.tab_bar = ttk.Notebook(self, height=1, style='File.TNotebook')
         self.tab_bar.pack(fill='x', padx=12)
         self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(Path(start)))
         self.tab_bar.bind('<<NotebookTabChanged>>', self.change_tab)
@@ -389,17 +405,19 @@ class App:
                 if 'store' in locals(): store.close()
                 self.session_error = f'标签记录未启用，原记录不会覆盖：{exc}'
         self.preview_results = queue.Queue()
+        self.reading_results = queue.Queue()
         self.preview_generation = 0
         self.focus_mode = False
         self.closed = False
         self.root = root; root.title('私有文件管理器 · 图形原型'); root.geometry('1200x760'); root.minsize(760, 500); root.configure(bg=BG)
+        configure_workspace_style(root)
         self.status = tk.StringVar(value='只读原型')
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.poll_job = root.after(30, self.poll_results)
         top = tk.Frame(root, bg=BG); top.pack(fill='x', padx=18, pady=(10, 6))
         self.toolbar = top
         self.comparison_status = tk.StringVar(value='比较：未选择')
-        self.mode_button = tk.Button(top, text='单栏预览 (Ctrl+M)', command=self.toggle_focus_mode, bg='#24596a', fg=FG, relief='flat', padx=9, pady=4)
+        self.mode_button = tk.Button(top, text='单栏预览 (Ctrl+M)', command=self.mode_button_action, bg='#24596a', fg=FG, relief='flat', padx=9, pady=4)
         self.mode_button.pack(side='left', padx=(0, 8))
         tk.Button(top, text='切换栏 (Tab)', command=self.switch_active_button, bg='#263b50', fg=FG, relief='flat', padx=9, pady=4).pack(side='left', padx=(0, 12))
         tk.Label(top, text='文件工作台', bg=BG, fg=FG, font=('Microsoft YaHei UI', 17, 'bold')).pack(side='left')
@@ -410,7 +428,6 @@ class App:
         tk.Button(actions, text='比较第二项 (Ctrl+Shift+2)', command=self.compare_second, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
         tk.Button(actions, text='取消比较', command=self.compare_clear, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
         tk.Button(actions, text='适配插件 (Ctrl+P)', command=self.run_plugin, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
-        tk.Button(top, text='返回双栏', command=self.show_panels, bg='#263b50', fg=FG, relief='flat', padx=12, pady=5).pack(side='right')
         self.body = tk.Frame(root, bg=BG); self.body.pack(fill='both', expand=True, padx=18, pady=8)
         self.panels = tk.Frame(self.body, bg=BG); self.panels.pack(fill='both', expand=True)
         self.left = Pane(self, self.panels, '左', left); self.right = Pane(self, self.panels, '右', right)
@@ -429,7 +446,7 @@ class App:
         preview_y.pack(side='right', fill='y'); preview_x.pack(side='bottom', fill='x'); self.preview.pack(fill='both', expand=True, padx=8, pady=5)
         self.reading = tk.Frame(self.body, bg=PANEL)
         tk.Label(self.reading, text='阅读工作区  ·  只读，不保存', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 12, 'bold')).pack(anchor='w', padx=14, pady=12)
-        self.notebook = ttk.Notebook(self.reading); self.notebook.pack(fill='both', expand=True, padx=12, pady=(0,12))
+        self.notebook = ttk.Notebook(self.reading, style='File.TNotebook'); self.notebook.pack(fill='both', expand=True, padx=12, pady=(0,12))
         self.tabs = {}
         tk.Label(root, textvariable=self.status, anchor='w', bg='#0a1421', fg=MUTED, padx=18, pady=7).pack(fill='x', side='bottom')
         tk.Label(root, textvariable=self.comparison_status, anchor='w', bg='#0a1421', fg=ACCENT, padx=18).pack(fill='x', side='bottom')
@@ -437,7 +454,7 @@ class App:
         if self.session_error:
             self.session_warning_job = self.root.after(100, self.show_session_warning)
         root.bind('<Tab>', self.switch_pane)
-        root.bind('<Control-m>', lambda e: self.toggle_focus_mode())
+        root.bind('<Control-m>', lambda e: self.mode_button_action())
         root.bind('<Control-t>', lambda e: self.active.new_tab())
         root.bind('<Control-w>', lambda e: self.active.close_tab())
         root.bind('<Control-Tab>', self.next_tab)
@@ -485,6 +502,16 @@ class App:
                 break
             if generation == self.preview_generation and self.focus_mode:
                 self.set_preview(value, segments)
+        while True:
+            try:
+                key, frame, widget, value, segments = self.reading_results.get_nowait()
+            except queue.Empty:
+                break
+            if self.tabs.get(key) is frame and widget.winfo_exists():
+                widget.config(state='normal'); widget.delete('1.0', 'end')
+                widget.insert('end', value)
+                if segments is not None: render_markdown(widget, segments)
+                widget.config(state='disabled')
         while True:
             try:
                 ok, text, source_pane, source_dir, target_pane, target_dir = self.operation_results.get_nowait()
@@ -578,6 +605,12 @@ class App:
         if self.session_store:
             self.session_store.save(self.session_snapshot())
 
+    def mode_button_action(self):
+        if self.reading.winfo_manager() == 'pack':
+            self.show_panels()
+            return 'break'
+        return self.toggle_focus_mode()
+
     def toggle_focus_mode(self):
         if self.reading.winfo_ismapped():
             self.reading.pack_forget(); self.panels.pack(fill='both', expand=True)
@@ -630,9 +663,14 @@ class App:
             try:
                 text, encoding = read_preview(item.path)
                 is_markdown = item.path.suffix.casefold() in ('.md', '.markdown')
-                segments = markdown_segments(text) if is_markdown else None
                 value = f'{item.path}  ·  {encoding}  ·  只读\n\n' + ('' if is_markdown else text)
-            except (OSError, ValueError) as exc:
+                if is_markdown:
+                    self.preview_results.put((generation, value, text_while_loading(text)))
+                    segments = prepare_markdown(text, document_path=item.path,
+                                                cancelled=lambda: self.closed or generation != self.preview_generation)
+                else:
+                    segments = None
+            except Exception as exc:
                 value = f'无法预览：{exc}'
                 segments = None
             self.preview_results.put((generation, value, segments))
@@ -811,6 +849,9 @@ class App:
         key = str(path)
         if key in self.tabs:
             self.notebook.select(self.tabs[key]); self.show_reading(); return
+        if path.suffix.casefold() in ('.md', '.markdown'):
+            self.open_markdown(path, key)
+            return
         try:
             content, encoding = read_preview(path)
         except (OSError, ValueError) as exc:
@@ -819,22 +860,40 @@ class App:
         tk.Label(frame, text=f'{path}   ·   {encoding}   ·   只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
         text = tk.Text(frame, wrap='none', bg='#111e2d', fg=FG, insertbackground=FG, relief='flat', font=('Consolas', 11))
         bar = ttk.Scrollbar(frame, orient='vertical', command=text.yview); text.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); text.pack(fill='both', expand=True)
-        if path.suffix.casefold() in ('.md', '.markdown'):
-            text.configure(wrap='word')
-            render_markdown(text, markdown_segments(content))
-        else:
-            text.insert('1.0', content)
+        text.insert('1.0', content)
         text.configure(state='disabled')
         self.notebook.add(frame, text=path.name); self.tabs[key] = frame; self.notebook.select(frame)
         self.status.set(f'只读打开：{path}'); self.show_reading()
 
+    def open_markdown(self, path, key):
+        frame = tk.Frame(self.notebook, bg=PANEL)
+        tk.Label(frame, text=f'{path}   ·   Markdown 只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
+        widget = tk.Text(frame, wrap='word', bg='#111e2d', fg=FG, relief='flat', font=('Microsoft YaHei UI', 10))
+        bar = ttk.Scrollbar(frame, orient='vertical', command=widget.yview)
+        widget.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); widget.pack(fill='both', expand=True)
+        widget.insert('1.0', '正在读取 Markdown…'); widget.config(state='disabled')
+        self.notebook.add(frame, text=path.name); self.tabs[key] = frame; self.notebook.select(frame)
+        self.show_reading()
+        def work():
+            try:
+                source, encoding = read_preview(path)
+                self.reading_results.put((key, frame, widget, '', text_while_loading(source)))
+                blocks = prepare_markdown(source, document_path=path, cancelled=lambda: self.closed)
+                self.reading_results.put((key, frame, widget, '', blocks))
+            except Exception as exc:
+                self.reading_results.put((key, frame, widget, f'无法阅读 {path.name}：{exc}', None))
+        threading.Thread(target=work, daemon=True, name='markdown-reading').start()
+
     def show_reading(self):
         self.panels.pack_forget(); self.reading.pack(fill='both', expand=True)
+        self.mode_button.config(text='返回文件列表 (Ctrl+M)')
 
     def show_panels(self):
         self.reading.pack_forget(); self.panels.pack(fill='both', expand=True)
         if self.focus_mode:
             self.toggle_focus_mode()
+        else:
+            self.mode_button.config(text='单栏预览 (Ctrl+M)')
         self.active.list.focus_set()
 
 if __name__ == '__main__':
