@@ -46,16 +46,32 @@ SVN_ACTIONS = (('查看修改 / 状态', 'repostatus'), ('日志', 'log'), ('比
                ('提交…', 'commit'), ('更新…', 'update'), ('清理…', 'cleanup'),
                ('添加…', 'add'), ('还原…', 'revert'), ('解决冲突…', 'resolve'),
                ('仓库浏览器', 'repobrowser'), ('切换…', 'switch'), ('合并…', 'merge'),
-               ('逐行追溯', 'blame'))
+               ('逐行追溯', 'blame'), ('检出到此目录…', 'checkout'),
+               ('编辑冲突…', 'conflicteditor'), ('版本图', 'revisiongraph'),
+               ('分支 / 标签…', 'copy'), ('重命名…', 'rename'), ('版本控制删除…', 'remove'),
+               ('获取锁…', 'lock'), ('释放锁…', 'unlock'), ('SVN 属性…', 'properties'),
+               ('创建补丁…', 'createpatch'), ('导出…', 'export'), ('重新定位…', 'relocate'))
 GIT_ACTIONS = (('查看修改 / 状态', 'repostatus'), ('日志', 'log'), ('比较修改', 'diff'),
                ('提交…', 'commit'), ('拉取…', 'pull'), ('推送…', 'push'), ('抓取…', 'fetch'),
                ('清理…', 'cleanup'), ('添加…', 'add'), ('还原…', 'revert'),
                ('切换分支…', 'switch'), ('合并…', 'merge'), ('变基…', 'rebase'),
                ('创建分支…', 'branch'), ('标签…', 'tag'), ('储藏更改…', 'stashsave'),
-               ('仓库浏览器', 'repobrowser'), ('逐行追溯', 'blame'))
+               ('仓库浏览器', 'repobrowser'), ('逐行追溯', 'blame'), ('克隆到此目录…', 'clone'),
+               ('编辑冲突…', 'conflicteditor'), ('标记冲突已解决…', 'resolve'),
+               ('重命名…', 'rename'), ('版本控制删除…', 'remove'), ('加入忽略列表…', 'ignore'),
+               ('应用最近储藏…', 'stashapply'), ('弹出最近储藏…', 'stashpop'),
+               ('更新子模块…', 'subupdate'), ('同步子模块…', 'subsync'),
+               ('引用日志', 'reflog'), ('引用浏览器', 'refbrowse'), ('版本图', 'revisiongraph'),
+               ('工作树列表', 'worktreelist'))
 # Some Tortoise commands can start changing the working copy immediately.
-CONFIRM_ACTIONS = frozenset(('update', 'cleanup', 'add', 'revert', 'resolve', 'switch', 'merge',
-                             'pull', 'push', 'fetch', 'rebase', 'branch', 'tag', 'stashsave'))
+CONFIRM_ACTIONS = frozenset(('commit', 'update', 'cleanup', 'add', 'revert', 'resolve', 'switch', 'merge',
+                             'pull', 'push', 'fetch', 'rebase', 'branch', 'tag', 'stashsave',
+                             'checkout', 'clone', 'conflicteditor', 'copy', 'rename', 'remove',
+                             'lock', 'unlock', 'properties', 'createpatch', 'export', 'relocate',
+                             'ignore', 'stashapply', 'stashpop', 'subupdate', 'subsync'))
+SVN_NETWORK_ACTIONS = frozenset(('log', 'blame', 'repobrowser', 'revisiongraph'))
+DIRECTORY_ONLY_ACTIONS = {'svn': frozenset(('checkout', 'relocate')),
+                          'git': frozenset(('clone', 'subupdate', 'subsync', 'worktreelist'))}
 
 
 def find_beyond_compare():
@@ -208,8 +224,9 @@ class ContextMenu:
 
     def _vcs_action(self, kind, frozen, label, action):
         detail = ('确认后 TortoiseSVN 将立即更新该目标。' if kind == 'svn' and action == 'update'
-                  else '继续打开对应工具？')
-        if action in CONFIRM_ACTIONS and not messagebox.askyesno(
+                  else '此操作可能修改文件、版本库或访问网络；确认后启动对应工具。')
+        needs_confirmation = action in CONFIRM_ACTIONS or (kind == 'svn' and action in SVN_NETWORK_ACTIONS)
+        if needs_confirmation and not messagebox.askyesno(
                 f'{kind.upper()} 操作确认', f'{label}\n目标：{frozen}\n\n{detail}', parent=self.parent):
             return
         self._notice(lambda: (launch_git if kind == 'git' else launch_svn)(frozen, action))
@@ -270,7 +287,8 @@ class ContextMenu:
                 menu._status_indices[kind] = menu.index('end')
                 submenu = tk.Menu(menu, tearoff=False, **colors)
                 for label, command in actions:
-                    submenu.add_command(label=label, command=lambda k=kind, l=label, c=command:
+                    enabled = directory or command not in DIRECTORY_ONLY_ACTIONS[kind]
+                    submenu.add_command(label=label, state='normal' if enabled else 'disabled', command=lambda k=kind, l=label, c=command:
                                         self._vcs_action(k, frozen, l, c))
                 menu.add_cascade(label=f'{kind.upper()} 操作', menu=submenu)
             menu.add_separator()

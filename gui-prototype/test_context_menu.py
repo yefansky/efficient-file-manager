@@ -8,7 +8,8 @@ from unittest.mock import Mock, patch
 import tkinter as tk
 
 from context_menu import (ComparisonSelection, ContextMenu, ExternalToolError,
-                          launch_svn, launch_git, local_status, reveal_in_explorer)
+                          launch_svn, launch_git, local_status, reveal_in_explorer,
+                          SVN_ACTIONS, GIT_ACTIONS, CONFIRM_ACTIONS, SVN_NETWORK_ACTIONS)
 
 class ContextMenuTests(unittest.TestCase):
     def setUp(self):
@@ -58,6 +59,37 @@ class ContextMenuTests(unittest.TestCase):
             run.return_value=done(b''); self.assertEqual(local_status(self.left,'git',run=run),'正常或被忽略')
             run.side_effect=__import__('subprocess').TimeoutExpired('git',3)
             self.assertEqual(local_status(self.left,'git',run=run),'读取超时')
+    def test_common_vcs_commands_and_frozen_target_are_safe(self):
+        root = tk.Tk(); root.withdraw()
+        try:
+            context = ContextMenu(root, {})
+            expected_svn = {'checkout', 'conflicteditor', 'revisiongraph', 'copy', 'rename',
+                            'remove', 'lock', 'unlock', 'properties', 'createpatch', 'export'}
+            expected_git = {'clone', 'conflicteditor', 'resolve', 'rename', 'remove', 'ignore',
+                            'stashapply', 'stashpop', 'subupdate', 'subsync', 'reflog', 'refbrowse'}
+            self.assertTrue(expected_svn <= {cmd for _, cmd in SVN_ACTIONS})
+            self.assertTrue(expected_git <= {cmd for _, cmd in GIT_ACTIONS})
+            for kind, actions in (('svn', SVN_ACTIONS), ('git', GIT_ACTIONS)):
+                function = 'context_menu.launch_' + kind
+                with patch('context_menu.messagebox.askyesno', return_value=False) as confirm, patch(function) as launch:
+                    for label, command in actions:
+                        if command in CONFIRM_ACTIONS or (kind == 'svn' and command in SVN_NETWORK_ACTIONS):
+                            context._vcs_action(kind, self.left, label, command)
+                    launch.assert_not_called()
+                    self.assertGreater(confirm.call_count, 10)
+                with patch('context_menu.messagebox.askyesno', return_value=True), patch(function) as launch:
+                    context._vcs_action(kind, self.right, '重命名…', 'rename')
+                    launch.assert_called_once_with(self.right, 'rename')
+            for is_dir, target in ((False, self.left), (True, self.folder)):
+                menu = context.create(target, is_dir)
+                for i in range(menu.index('end') + 1):
+                    if menu.type(i) != 'cascade': continue
+                    submenu = root.nametowidget(menu.entrycget(i, 'menu'))
+                    for j in range(submenu.index('end') + 1):
+                        if submenu.entrycget(j, 'label') in ('检出到此目录…', '克隆到此目录…'):
+                            self.assertEqual(submenu.entrycget(j, 'state'), 'normal' if is_dir else 'disabled')
+        finally:
+            root.update_idletasks(); root.destroy()
     def test_real_local_vcs_status_in_isolated_repositories(self):
         git=shutil.which('git'); svn=shutil.which('svn'); admin=shutil.which('svnadmin')
         if not (git and svn and admin): self.skipTest('本机缺少 git / svn / svnadmin')
