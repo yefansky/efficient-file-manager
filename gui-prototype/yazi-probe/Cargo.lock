@@ -2125,6 +2125,7 @@ dependencies = [
 name = "m11-yazi-vfs-probe"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tokio",
  "yazi-boot",
  "yazi-config",

@@ -1,10 +1,13 @@
 """A deliberately read-only Windows file manager vertical slice."""
 import os
 import sys
+import queue
+import threading
 import tkinter as tk
 from tkinter import ttk
 from pathlib import Path
-from core import list_directory, locate, read_preview
+from core import locate, read_preview
+from yazi_service import YaziDirectoryService
 
 BG = '#101a2a'
 PANEL = '#18273a'
@@ -19,6 +22,8 @@ class Pane(tk.Frame):
         self.entries, self.matches, self.match_index = [], [], 0
         self.current_path = None
         self.path_error = None
+        self.nav_generation = 0
+        self.nav_pending = False
         header = tk.Frame(self, bg=PANEL); header.pack(fill='x', padx=12, pady=(10, 4))
         self.title = tk.Label(header, text=side + '  文件面板', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 10, 'bold')); self.title.pack(side='left')
         tk.Button(header, text='↑ 上一级', command=self.up, relief='flat', bg='#263b50', fg=FG).pack(side='right')
@@ -50,21 +55,34 @@ class Pane(tk.Frame):
         self.app.set_active(self)
 
     def navigate(self, path):
-        try:
-            resolved, entries = list_directory(path)
-        except (OSError, ValueError) as exc:
-            self.path_error = f'{self.side}侧无法打开目录：{exc}'
+        self.nav_generation += 1
+        self.nav_pending = True
+        generation = self.nav_generation
+        if self.current_path is not None:
+            self.path.set(str(self.current_path))
+        self.error_text.set('')
+        self.app.status.set(f'{self.side}侧正在读取：{path}')
+        self.app.submit_navigation(self, generation, path)
+        return True
+
+    def finish_navigation(self, generation, result, error):
+        if generation != self.nav_generation:
+            return
+        self.nav_pending = False
+        if error is not None:
+            self.path_error = f'{self.side}侧无法打开目录：{error}'
             self.error_text.set(self.path_error)
             self.app.status.set(self.path_error)
-            if self.current_path is not None: self.path.set(str(self.current_path))
-            return False
+            if self.current_path is not None:
+                self.path.set(str(self.current_path))
+            return
+        resolved, entries = result
         self.path_error = None
         self.error_text.set('')
         self.current_path = resolved; self.path.set(str(resolved)); self.entries = entries; self.list.delete(0, 'end')
         for item in entries:
             self.list.insert('end', ('▸  ' if item.is_dir else '    ') + item.name)
-        self.query.set(''); self.app.status.set(f'{self.side}侧：{resolved} · {len(entries)} 项')
-        return True
+        self.query.set(''); self.app.status.set(f'{self.side}侧：{resolved} · {len(entries)} 项（Yazi）')
 
     def up(self):
         self.navigate(self.current_path.parent if self.current_path else Path(self.path.get()).parent)
@@ -113,9 +131,15 @@ class Pane(tk.Frame):
         self.query.set(''); self.list.focus_set(); return 'break'
 
 class App:
-    def __init__(self, root, left, right):
+    def __init__(self, root, left, right, service=None):
+        executable = os.environ.get('YAZI_GUI_BRIDGE', '')
+        self.service = service or YaziDirectoryService(executable)
+        self.results = queue.Queue()
+        self.closed = False
         self.root = root; root.title('私有文件管理器 · 图形原型'); root.geometry('1200x760'); root.minsize(760, 500); root.configure(bg=BG)
         self.status = tk.StringVar(value='只读原型')
+        root.protocol('WM_DELETE_WINDOW', self.close)
+        self.poll_job = root.after(30, self.poll_results)
         top = tk.Frame(root, bg=BG); top.pack(fill='x', padx=18, pady=(16, 8))
         tk.Label(top, text='文件工作台', bg=BG, fg=FG, font=('Microsoft YaHei UI', 17, 'bold')).pack(side='left')
         tk.Label(top, text='图形原型  /  只读', bg=BG, fg=MUTED, font=('Microsoft YaHei UI', 10)).pack(side='left', padx=14)
@@ -134,6 +158,46 @@ class App:
         tk.Label(root, textvariable=self.status, anchor='w', bg='#0a1421', fg=MUTED, padx=18, pady=7).pack(fill='x', side='bottom')
         self.set_active(self.left); self.left.list.focus_set()
         root.bind('<Tab>', self.switch_pane)
+
+    def submit_navigation(self, pane, generation, path):
+        def work():
+            try:
+                result = self.service.list_directory(path)
+                self.results.put((pane, generation, result, None))
+            except Exception as exc:
+                self.results.put((pane, generation, None, exc))
+        threading.Thread(target=work, daemon=True, name=f'Yazi-{pane.side}-{generation}').start()
+
+    def poll_results(self):
+        if self.closed:
+            return
+        while True:
+            try:
+                pane, generation, result, error = self.results.get_nowait()
+            except queue.Empty:
+                break
+            pane.finish_navigation(generation, result, error)
+        self.poll_job = self.root.after(30, self.poll_results)
+
+    def close(self):
+        self.closed = True
+        self.root.after_cancel(self.poll_job)
+        self.service.close()
+        self.root.destroy()
+
+    def context_snapshot(self):
+        """Freeze the current, fully loaded source and target for controlled probes."""
+        if any(pane.current_path is None or pane.nav_pending or pane.path_error is not None for pane in (self.left, self.right)):
+            raise ValueError('双栏尚未完成加载，无法取得操作上下文')
+        source = self.active
+        target = self.right if source is self.left else self.left
+        selected = source.selected()
+        return {
+            'active_side': 'left' if source is self.left else 'right',
+            'source_dir': str(source.current_path),
+            'target_dir': str(target.current_path),
+            'selected_paths': [str(selected.path)] if selected else [],
+        }
 
     def set_active(self, pane):
         self.active = pane
