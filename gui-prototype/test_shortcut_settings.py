@@ -23,6 +23,37 @@ class ShortcutSettingsTests(unittest.TestCase):
         candidate = dict(DEFAULTS); candidate['refresh'] = candidate['search']
         with self.assertRaises(ShortcutError): validate(candidate)
 
+    def test_legacy_html_key_conflicts_preserve_user_settings(self):
+        from app import App
+        from core import list_directory
+        class Service:
+            def list_directory(self, path): return list_directory(path)
+            def close(self): pass
+        with tempfile.TemporaryDirectory(dir=os.environ['PROTOTYPE_TEST_ROOT']) as temp:
+            base = Path(temp); left = base / 'left'; right = base / 'right'
+            left.mkdir(); right.mkdir(); session = base / 'session.json'
+            saved = dict(DEFAULTS); saved['refresh'] = 'Alt+N'; saved['plugin'] = 'Ctrl+Shift+R'
+            store = ShortcutStore(session.with_name('shortcuts.json'), writable=True)
+            store.load(); store.save(saved)
+            original = store.path.read_bytes()
+            with patch.dict(os.environ, {'YAZI_GUI_SESSION': str(session)}):
+                root = tk.Tk(); root.withdraw(); app = App(root, left, right, Service())
+                try:
+                    self.assertEqual(app.shortcuts, saved)
+                    self.assertIsNone(app.shortcut_error)
+                    self.assertTrue(root.bind('<Alt-n>'))
+                    self.assertTrue(root.bind('<Control-Shift-r>'))
+                    self.assertNotIn('browser_network', app.html_browser_shortcuts())
+                    self.assertNotIn('browser_refresh', app.html_browser_shortcuts())
+                    self.assertIn('快捷键被占用', app.html_network_button.cget('text'))
+                    self.assertIn('快捷键被占用', app.html_navigation_buttons[2].cget('text'))
+                    self.assertEqual(store.path.read_bytes(), original)
+                    app.save_shortcuts(DEFAULTS)
+                    self.assertIn('Alt+N', app.html_network_button.cget('text'))
+                    self.assertIn('Ctrl+Shift+R', app.html_navigation_buttons[2].cget('text'))
+                    self.assertEqual(app.html_browser_shortcuts()['browser_network'], 'Alt+N')
+                finally: app.close()
+
     def test_atomic_persistence_conflict_and_corruption(self):
         with tempfile.TemporaryDirectory(dir=os.environ['PROTOTYPE_TEST_ROOT']) as temp:
             path = Path(temp) / 'shortcuts.json'; store = ShortcutStore(path, writable=True)

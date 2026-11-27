@@ -9,7 +9,6 @@ import tkinter as tk
 import unittest
 from unittest.mock import patch
 
-from PIL import Image
 from app import App
 from core import list_directory
 from html_preview import render_html_preview, HtmlPreviewError
@@ -17,6 +16,20 @@ from html_preview import render_html_preview, HtmlPreviewError
 class Service:
     def list_directory(self, path): return list_directory(path)
     def close(self): pass
+
+class FakeHost:
+    instances = []
+    def __init__(self, parent, path, **options):
+        self.path, self.options = Path(path), options
+        self.hidden = self.closed = False
+        self.__class__.instances.append(self)
+    def show(self): self.hidden = False
+    def hide(self): self.hidden = True
+    def close(self): self.closed = True
+    def resize(self): pass
+    def set_zoom(self, value): pass
+    def set_shortcuts(self, mapping): pass
+    def focus(self): pass
 
 def pump(root, pred, timeout=8):
     deadline = time.monotonic() + timeout
@@ -72,51 +85,59 @@ class HtmlTests(unittest.TestCase):
 
     def test_preview_and_reading_toggle_and_stale(self):
         right = self.rootdir / 'right'; right.mkdir()
+        FakeHost.instances = []
+        host_patch = patch('app.InteractiveHtmlHost', FakeHost); host_patch.start()
         root = tk.Tk(); root.withdraw(); app = App(root, self.rootdir, right, Service())
         try:
             pump(root, lambda: app.left.current_path == self.rootdir and app.right.current_path == right)
             app.set_active(app.left); app.toggle_focus_mode()
             item_index = next(i for i,e in enumerate(app.left.entries) if e.path == self.file)
             app.left.list.selection_clear(0,'end'); app.left.list.selection_set(item_index+1)
-            with patch('app.render_html_preview', return_value=(Image.new('RGBA',(50,60),'red'), False)):
-                app.update_preview(app.left)
-                pump(root, lambda: getattr(app.preview, '_html_state', None) and app.preview._html_state['image'] is not None)
-                self.assertTrue(app.html_preview_button.winfo_manager())
-                self.assertTrue(app.preview.bind('<Control-Shift-KeyPress-H>'))
-                app.html_preview_button.invoke()
-                self.assertIn('HTML_MARKER', app.preview.get('1.0','end'))
-                app.toggle_html(); self.assertEqual(app.preview._html_state['mode'],'page')
-                app.open_file(self.file)
-                frame = app.tabs[str(self.file)]
-                widget = next(w for w in frame.winfo_children() if isinstance(w,tk.Text))
-                pump(root, lambda: getattr(widget,'_html_state',None) and widget._html_state['image'] is not None)
-                self.assertTrue(widget.bind('<Control-Shift-KeyPress-H>'))
-                widget._html_button.invoke(); self.assertIn('HTML_MARKER',widget.get('1.0','end'))
-                self.assertEqual(widget._html_state['mode'],'source')
-        finally: app.close()
+            app.update_preview(app.left)
+            pump(root, lambda: getattr(app.preview, '_html_host', None) is not None)
+            preview_host = app.preview._html_host
+            self.assertTrue(app.html_preview_button.winfo_manager())
+            self.assertTrue(app.preview.bind('<Control-Shift-KeyPress-H>'))
+            app.html_preview_button.invoke()
+            self.assertTrue(preview_host.hidden)
+            self.assertIn('HTML_MARKER', app.preview.get('1.0','end'))
+            app.toggle_html(); self.assertEqual(app.preview._html_state['mode'],'page')
+            self.assertIs(app.preview._html_host, preview_host)
+            app.open_file(self.file)
+            frame = app.tabs[str(self.file)]
+            widget = next(w for w in frame.winfo_children() if isinstance(w,tk.Text))
+            pump(root, lambda: getattr(widget,'_html_host',None) is not None)
+            self.assertTrue(widget.bind('<Control-Shift-KeyPress-H>'))
+            widget._html_button.invoke(); self.assertIn('HTML_MARKER',widget.get('1.0','end'))
+            self.assertEqual(widget._html_state['mode'],'source')
+        finally: app.close(); host_patch.stop()
 
     def test_late_page_never_overwrites_new_file_and_cancelled(self):
         right = self.rootdir / 'right'; right.mkdir()
         other = self.rootdir / 'later.txt'; other.write_text('LATEST_TEXT',encoding='utf-8')
+        FakeHost.instances = []
+        host_patch = patch('app.InteractiveHtmlHost', FakeHost); host_patch.start()
         root = tk.Tk(); root.withdraw(); app = App(root, self.rootdir, right, Service())
         started, release, cancelled_observed = threading.Event(), threading.Event(), threading.Event()
-        def slow(source, path, cancelled):
+        original = app.prepare_html
+        def slow(target, token, path, source, cancelled):
             started.set(); release.wait(3)
             if cancelled(): cancelled_observed.set()
-            return Image.new('RGBA',(50,60),'red'), False
+            return original(target, token, path, source, cancelled)
         try:
             pump(root, lambda: app.left.current_path == self.rootdir and app.right.current_path == right)
             app.set_active(app.left); app.toggle_focus_mode()
             def choose(path):
                 i = next(i for i,e in enumerate(app.left.entries) if e.path == path)
                 app.left.list.selection_clear(0,'end'); app.left.list.selection_set(i+1); app.update_preview(app.left)
-            with patch('app.render_html_preview', side_effect=slow):
+            with patch.object(app, 'prepare_html', side_effect=slow):
                 choose(self.file); pump(root, started.is_set)
                 choose(other); pump(root, lambda: 'LATEST_TEXT' in app.preview.get('1.0','end'))
                 release.set(); pump(root, cancelled_observed.is_set)
                 self.assertIn('LATEST_TEXT', app.preview.get('1.0','end'))
                 self.assertFalse(app.html_preview_button.winfo_manager())
+                self.assertFalse(FakeHost.instances)
         finally:
-            release.set(); app.close()
+            release.set(); app.close(); host_patch.stop()
 
 if __name__ == '__main__': unittest.main(verbosity=2)

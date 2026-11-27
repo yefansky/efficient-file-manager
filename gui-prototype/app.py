@@ -19,6 +19,8 @@ from session_store import SessionStore, SessionError
 from markdown_preview import markdown_segments, prepare_markdown, text_while_loading, render_markdown
 from code_highlight import prepare_highlight, apply_highlight
 from html_preview import render_html_preview
+from interactive_html import InteractiveHtmlHost
+from tabular_preview import TabularPreview
 from zoom import ZoomController
 from themes import THEMES, DEFAULT_THEME, BASE_ROLES, load_preference, save_preference
 from vcs_status import scan_directory, STATUS_ICONS
@@ -66,7 +68,7 @@ def configure_workspace_style(root, palette=None):
     return style
 
 # Stable, cached text icons; no per-file Windows shell icon extraction.
-ICON_BY_SUFFIX = {**dict.fromkeys(('.py','.rs','.js','.ts','.tsx','.jsx','.c','.cpp','.h','.cs','.java','.lua','.go','.sh','.ps1','.bat','.html','.css','.json','.toml','.yaml','.yml'), '‹›'), **dict.fromkeys(('.txt','.md','.log','.ini','.csv'), '▤'), **dict.fromkeys(('.png','.jpg','.jpeg','.gif','.webp','.bmp','.svg'), '▧'), **dict.fromkeys(('.mp3','.wav','.flac','.ogg','.mp4','.mkv','.mov'), '♪'), **dict.fromkeys(('.zip','.7z','.rar','.tar','.gz'), '▣'), **dict.fromkeys(('.pdf','.doc','.docx','.xls','.xlsx','.ppt','.pptx'), '▥')}
+ICON_BY_SUFFIX = {**dict.fromkeys(('.py','.rs','.js','.ts','.tsx','.jsx','.c','.cpp','.h','.cs','.java','.lua','.go','.sh','.ps1','.bat','.html','.css','.json','.toml','.yaml','.yml'), '‹›'), **dict.fromkeys(('.txt','.md','.log','.ini','.csv'), '▤'), **dict.fromkeys(('.png','.jpg','.jpeg','.gif','.webp','.bmp','.svg'), '▧'), **dict.fromkeys(('.mp3','.wav','.flac','.ogg','.mp4','.mkv','.mov'), '♪'), **dict.fromkeys(('.zip','.7z','.rar','.tar','.gz'), '▣'), **dict.fromkeys(('.pdf','.doc','.docx','.xls','.xlsx','.ppt','.pptx','.tab'), '▥')}
 
 def entry_icon(item):
     return '📁' if item.is_dir else ICON_BY_SUFFIX.get(item.path.suffix.casefold(), '▫')
@@ -616,9 +618,13 @@ class App:
             self.status.set('；'.join(startup_errors))
         self.left.pack(side='left', fill='both', expand=True, padx=(0,5)); self.right.pack(side='left', fill='both', expand=True, padx=(5,0))
         self.preview_frame = tk.Frame(self.panels, bg=PANEL)
+        self._tabular_view = None
         preview_header = tk.Frame(self.preview_frame, bg=PANEL); preview_header.pack(fill='x', padx=10, pady=7)
-        tk.Label(preview_header, text='预览 · Tab 切列表 · Alt+←/→ 选链接 · Enter 打开', bg=PANEL, fg=ACCENT, anchor='w').pack(side='left')
+        self.preview_header_label = tk.Label(preview_header, text='预览 · Tab 切列表 · Alt+←/→ 选链接 · Enter 打开', bg=PANEL, fg=ACCENT, anchor='w'); self.preview_header_label.pack(side='left')
         self.html_preview_button = tk.Button(preview_header, text='显示源码 (Ctrl+Shift+H)', command=self.toggle_html, bg='#263b50', fg=FG, relief='flat')
+        self.html_network_button = tk.Button(preview_header, text='联网关闭 (Alt+N)', command=self.toggle_html_network, bg='#263b50', fg=FG, relief='flat')
+        self.html_navigation_buttons = [tk.Button(preview_header, text=label, command=lambda a=action: self.html_navigation(a), bg='#263b50', fg=FG, relief='flat')
+                                        for label, action in (('后退 (Alt+←)', 'back'), ('前进 (Alt+→)', 'forward'), ('刷新 (Ctrl+Shift+R)', 'refresh'))]
         self.preview = tk.Text(self.preview_frame, wrap='none', bg='#111e2d', fg=FG, state='disabled')
         # Text's class-level Shift+Tab binding returns break, so bind both keys
         # on the widget before that class binding can consume them.
@@ -630,6 +636,7 @@ class App:
         preview_x = ttk.Scrollbar(self.preview_frame, orient='horizontal', command=self.preview.xview, style='File.Horizontal.TScrollbar')
         self.preview.configure(yscrollcommand=preview_y.set, xscrollcommand=preview_x.set)
         preview_y.pack(side='right', fill='y'); preview_x.pack(side='bottom', fill='x'); self.preview.pack(fill='both', expand=True, padx=8, pady=5)
+        self.preview._html_scrollbars = (preview_y, preview_x)
         self.reading = tk.Frame(self.body, bg=PANEL)
         reading_header = tk.Frame(self.reading, bg=PANEL); reading_header.pack(fill='x', padx=12, pady=(8, 4))
         tk.Label(reading_header, text='阅读工作区 · 只读', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 11, 'bold')).pack(side='left')
@@ -637,6 +644,7 @@ class App:
         tk.Button(reading_header, text='关闭文件 (Ctrl+W)', command=self.close_current_tab, bg='#263b50', fg=FG, relief='flat').pack(side='right')
         self.notebook = ttk.Notebook(self.reading, style='File.TNotebook'); self.notebook.pack(fill='both', expand=True, padx=12, pady=(0,12))
         self.tabs = {}
+        self.notebook.bind('<<NotebookTabChanged>>', self.html_tab_changed, add='+')
         tk.Label(root, text='Ctrl+Tab 切换标签  ·  Shift+F10 右键菜单  ·  Ctrl+R 刷新  ·  Backspace / ← 上一级  ·  → 进入目录',
                  anchor='w', bg='#0a1421', fg=MUTED, padx=18).pack(fill='x', side='bottom')
         tk.Label(root, textvariable=self.status, anchor='w', bg='#0a1421', fg=MUTED, padx=18, pady=7).pack(fill='x', side='bottom')
@@ -665,6 +673,7 @@ class App:
         if self.zoom_controller.error:
             self.status.set(f'缩放设置无法读取，原记录保留：{self.zoom_controller.error}')
         self._shortcut_bindings = []
+        self._html_fixed_bindings = []
         self._shortcut_widgets = [self.preview]
         self._install_shortcuts(self.shortcuts)
         self.refresh_shortcut_labels()
@@ -711,6 +720,9 @@ class App:
         }
 
     def _install_shortcuts(self, mapping):
+        for sequence in self._html_fixed_bindings:
+            self.root.unbind(sequence)
+        self._html_fixed_bindings = []
         for sequence in self._shortcut_bindings:
             self.root.unbind(sequence)
         for widget in self._shortcut_widgets:
@@ -729,9 +741,23 @@ class App:
                     return 'break'
                 self.root.bind(sequence, invoke)
                 self._shortcut_bindings.append(sequence)
+        for action, value, sequences in (
+                ('browser_network', 'Alt+N', ('<Alt-n>',)),
+                ('browser_back', 'Alt+Left', ('<Alt-Left>',)),
+                ('browser_forward', 'Alt+Right', ('<Alt-Right>',)),
+                ('browser_refresh', 'Ctrl+Shift+R', ('<Control-Shift-r>', '<Control-Shift-R>'))):
+            if value in self.shortcuts.values(): continue
+            for sequence in sequences:
+                self.root.bind(sequence, lambda event, a=action: self.html_fixed_shortcut(a, event))
+                self._html_fixed_bindings.append(sequence)
         self._shortcut_widgets = [widget for widget in self._shortcut_widgets if widget.winfo_exists()]
         for widget in self._shortcut_widgets:
             self.register_html_shortcuts(widget)
+        for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
+            host = getattr(widget, '_html_host', None) if widget is not None else None
+            if host is not None:
+                host.set_shortcuts(self.html_browser_shortcuts())
+        self.refresh_html_fixed_hints()
 
     def register_html_shortcuts(self, widget):
         # Text class bindings can swallow modified key events before the root.
@@ -754,6 +780,7 @@ class App:
                 pass
             for child in widget.winfo_children(): visit(child)
         visit(self.root)
+        self.refresh_html_fixed_hints()
 
     def submit_navigation(self, pane, generation, path):
         def work():
@@ -821,13 +848,34 @@ class App:
                 button = getattr(widget, '_html_button', None)
             if not valid: continue
             if part == 'source':
-                widget._html_state = {'source':payload[0], 'spans':payload[1], 'image':None, 'truncated':False, 'error':None, 'mode':'page'}
+                widget._html_state = {'source':payload[0], 'spans':payload[1], 'path':payload[2],
+                                      'error':None, 'mode':'page', 'allow_network':False,
+                                      'target':target, 'token':token, 'source_epoch':0}
                 if button is not None:
                     button.config(text=self.shortcut_text('显示源码 (Ctrl+Shift+H)')); button.pack(side='right')
-            elif getattr(widget, '_html_state', None) is not None:
-                if part == 'image': widget._html_state.update(image=payload[0], truncated=payload[1])
-                else: widget._html_state['error'] = payload
-            self.show_html(widget)
+                network = self.html_network_button if widget is self.preview else getattr(widget, '_html_network_button', None)
+                if network is not None:
+                    network.pack(side='right', padx=4)
+                if widget is self.preview:
+                    self.preview_header_label.config(text='交互页面 · 默认离线 · Tab 切列表')
+                    for control in self.html_navigation_buttons: control.pack(side='right', padx=2)
+                self.refresh_html_fixed_hints()
+            elif part == 'current_source':
+                state, epoch, source, spans, truncated = payload
+                if (getattr(widget, '_html_state', None) is not state or state['mode'] != 'source'
+                        or state.get('source_epoch') != epoch):
+                    continue
+                state['current_source'] = source
+                state['current_spans'] = spans
+                state['source_pending'] = False
+                state['source_truncated'] = truncated
+                self.status.set('显示当前页面 DOM 源码' + ('（过长已截断）' if truncated else ''))
+            # A background reading tab must not start an invisible live browser.
+            # Source text is safe to update while hidden; page hosts are created
+            # only when the corresponding tab is actually selected.
+            if (target is None or (self.reading.winfo_manager() == 'pack' and str(frame) == self.notebook.select())
+                    or widget._html_state.get('mode') == 'source'):
+                self.show_html(widget)
         while True:
             try:
                 key, frame, widget, value, segments, spans = self.reading_results.get_nowait()
@@ -895,6 +943,9 @@ class App:
                     return
             self.session_store.close()
         self.closed = True
+        for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
+            if widget is not None:
+                self.dispose_html(widget)
         if hasattr(self, 'zoom_controller'):
             self.zoom_controller.close()
         if self.preview_job:
@@ -1005,6 +1056,8 @@ class App:
             self.update_preview(self.active)
         else:
             self.preview_generation += 1
+            self.dispose_tabular_preview()
+            self.dispose_html(self.preview)
             self.left.pack(side='left', fill='both', expand=True, padx=(0, 5))
             self.right.pack(side='left', fill='both', expand=True, padx=(5, 0))
             self.mode_button.config(text=self.shortcut_text('单栏预览 (Ctrl+M)'))
@@ -1073,6 +1126,7 @@ class App:
         return 'break'
 
     def set_preview(self, value, segments=None, spans=None, *, directory=False):
+        self.cancel_html_source_render(self.preview)
         self.invalidate_markdown_render(self.preview)
         self.preview.config(state='normal'); self.preview.delete('1.0', 'end')
         # Folder icons need breathing room; reset when switching to text or code.
@@ -1108,8 +1162,13 @@ class App:
             return
         self.preview_generation += 1
         generation = self.preview_generation
+        self.dispose_tabular_preview()
+        self.dispose_html(self.preview)
         self.preview._html_state = None
         self.html_preview_button.pack_forget()
+        self.html_network_button.pack_forget()
+        for button in self.html_navigation_buttons: button.pack_forget()
+        self.preview_header_label.config(text='预览 · Tab 切列表 · Alt+←/→ 选链接 · Enter 打开')
         if self.preview_job:
             self.root.after_cancel(self.preview_job)
             self.preview_job = None
@@ -1126,6 +1185,17 @@ class App:
     def start_preview(self, item, generation):
         self.preview_job = None
         if self.closed or generation != self.preview_generation or not self.focus_mode:
+            return
+        if not item.is_dir and item.path.suffix.casefold() == '.tab':
+            # Build a lightweight shell on Tk; all file I/O and indexing occur
+            # on its cancellable background workers, outside read_preview's 2 MiB cap.
+            self.preview.pack_forget()
+            for bar in self.preview._html_scrollbars: bar.pack_forget()
+            self._tabular_view = TabularPreview(self.preview_frame, item.path,
+                                               switch_to_list=lambda: self.active.list.focus_set())
+            self._tabular_view.pack(fill='both', expand=True, padx=8, pady=5)
+            self.apply_workspace_colors(self._tabular_view)
+            if hasattr(self, 'zoom_controller'): self.zoom_controller.refresh()
             return
         def work():
             try:
@@ -1186,6 +1256,17 @@ class App:
             if not self.closed and generation == self.preview_generation:
                 self.preview_results.put((generation, value, segments, spans))
         threading.Thread(target=work, daemon=True, name=f'preview-{generation}').start()
+
+    def dispose_tabular_preview(self):
+        view = self._tabular_view
+        if view is not None:
+            self._tabular_view = None
+            if view.winfo_exists(): view.destroy()
+            for index, bar in enumerate(self.preview._html_scrollbars):
+                if bar.winfo_exists() and not bar.winfo_manager():
+                    bar.pack(side='right' if index == 0 else 'bottom', fill='y' if index == 0 else 'x')
+            if self.preview.winfo_exists() and not self.preview.winfo_manager():
+                self.preview.pack(fill='both', expand=True, padx=8, pady=5)
 
     def context_snapshot(self):
         """Freeze the current, fully loaded source and target for controlled probes."""
@@ -1284,17 +1365,11 @@ class App:
         return result
 
     def refresh_zoom_images(self, factor):
-        # HTML is rendered once off-thread; zoom rescales the retained image
-        # rather than starting another browser process on each wheel event.
+        # A live browser applies zoom in place, without reloading the page.
         for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
-            if widget is None or not getattr(widget, '_html_state', None):
-                continue
-            state = widget._html_state
-            if state.get('mode') != 'page' or state.get('image') is None:
-                continue
-            y, x = widget.yview()[0], widget.xview()[0]
-            self.show_html(widget)
-            widget.yview_moveto(y); widget.xview_moveto(x)
+            host = getattr(widget, '_html_host', None) if widget is not None else None
+            if host is not None:
+                host.set_zoom(factor)
 
     def filter_shortcut(self, event):
         if event.widget in (self.active.list, self.active.search):
@@ -1453,7 +1528,15 @@ class App:
                 return self.switch_active_button()
             return
         if event.widget is self.active.list:
-            self.preview.focus_set()
+            if self._tabular_view is not None and self._tabular_view.winfo_exists():
+                self._tabular_view.first.focus_set()
+                return 'break'
+            host = getattr(self.preview, '_html_host', None)
+            state = getattr(self.preview, '_html_state', None)
+            if host is not None and state and state.get('mode') == 'page':
+                host.focus()
+            else:
+                self.preview.focus_set()
             return 'break'
         # A table cell may own focus several nested frames below the preview.
         widget = event.widget
@@ -1520,6 +1603,18 @@ class App:
         if path.suffix.casefold() in ('.md', '.markdown'):
             self.open_markdown(path, key)
             return
+        if path.suffix.casefold() == '.tab':
+            frame = tk.Frame(self.notebook, bg=PANEL)
+            tk.Label(frame, text=f'{path}   ·   GBK 表格 · 只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
+            view = TabularPreview(frame, path)
+            view.pack(fill='both', expand=True, padx=8, pady=5)
+            self.bind_reading_back(view.first); self.bind_reading_back(view.rest)
+            self.notebook.add(frame, text=path.name); self.tabs[key] = frame; self.notebook.select(frame)
+            self.apply_workspace_colors(frame)
+            if hasattr(self, 'zoom_controller'): self.zoom_controller.refresh()
+            self.status.set(f'只读打开表格：{path}')
+            self.show_reading()
+            return
         if path.suffix.casefold() in ('.html', '.htm'):
             self.open_html(path, key)
             return
@@ -1547,75 +1642,301 @@ class App:
     def prepare_html(self, target, token, path, source, cancelled):
         spans = prepare_highlight(path, source, cancelled=cancelled)
         if cancelled(): return
-        self.html_results.put((target, token, 'source', (source, spans)))
-        try:
-            result = render_html_preview(source, path, cancelled=cancelled)
-            if not cancelled(): self.html_results.put((target, token, 'image', result))
-        except Exception as exc:
-            if not cancelled(): self.html_results.put((target, token, 'error', str(exc)))
+        self.html_results.put((target, token, 'source', (source, spans, path)))
 
-    def show_html(self, widget):
-        from PIL import ImageTk
-        state = getattr(widget, '_html_state', None)
-        if state is None: return
-        self.invalidate_markdown_render(widget)
-        widget.config(state='normal', wrap='none'); widget.delete('1.0', 'end')
-        widget._markdown_blocks = None; widget._code_spans = None
-        button = self.html_preview_button if widget is self.preview else getattr(widget, '_html_button', None)
-        if state['mode'] == 'source':
-            text = state['source']
-            if widget is self.preview and len(text) > 65536:
-                text = text[:65536] + '\n[源码预览仅显示前 65536 字符；打开文件可阅读完整源码]'
-            widget.insert('end', text)
-            widget._code_spans = state['spans']
-            apply_highlight(widget, state['spans'], self.palette)
-            if button is not None: button.config(text=self.shortcut_text('显示页面 (Ctrl+Shift+H)'))
-        else:
-            widget.insert('end', '静态页面预览 · 禁用脚本和网络 · 不能与页面交互\n')
-            if state['image'] is not None:
-                import math
-                from PIL import Image
-                source = state['image']
-                factor = getattr(getattr(self, 'zoom_controller', None), 'value', 100) / 100
-                factor = min(factor, math.sqrt(12_000_000 / max(1, source.width * source.height)))
-                size = (max(1, round(source.width * factor)), max(1, round(source.height * factor)))
-                scaled = source if size == source.size else source.resize(size, Image.Resampling.LANCZOS)
-                photo = ImageTk.PhotoImage(scaled, master=widget)
-                widget._html_photo = photo
-                widget.image_create('end', image=photo)
-                if state['truncated']: widget.insert('end', '\n[页面过长，仅显示前 6000 像素；可查看源码]')
-            elif state['error']:
-                widget.insert('end', f"无法渲染页面：{state['error']}\n请切换到源码查看。")
-            else: widget.insert('end', '正在离线渲染页面…')
-            if button is not None: button.config(text=self.shortcut_text('显示源码 (Ctrl+Shift+H)'))
+    def dispose_html(self, widget):
+        """Close a live page without blocking the Tk thread and restore the text surface."""
+        self.cancel_html_source_render(widget)
+        host = getattr(widget, '_html_host', None)
+        if host is not None:
+            widget._html_host = None
+            host.close()
+        holder = getattr(widget, '_html_holder', None)
+        if holder is not None and holder.winfo_exists():
+            holder.pack_forget()
+        for index, bar in enumerate(getattr(widget, '_html_scrollbars', ())):
+            if bar.winfo_exists() and not bar.winfo_manager():
+                bar.pack(side='right' if index == 0 else 'bottom', fill='y' if index == 0 else 'x')
+        if widget.winfo_exists() and not widget.winfo_manager():
+            widget.pack(fill='both', expand=True, padx=8 if widget is self.preview else 0,
+                        pady=5 if widget is self.preview else 0)
+
+    def html_shortcut(self, widget, action):
+        """Forward trusted native-browser keyboard events to the existing workspace actions."""
+        if action in ('area_switch', 'area_switch_reverse'):
+            if widget is self.preview:
+                self.active.list.focus_set()
+            return
+        if action in ('return', 'return_backspace'):
+            if widget is not self.preview:
+                self.reading_back()
+            else:
+                self.active.list.focus_set()
+            return
+        if action == 'settings':
+            self.open_settings(); return
+        if action == 'browser_network':
+            self.toggle_html_network(); return
+        if action in ('browser_back', 'browser_forward', 'browser_refresh'):
+            self.html_navigation(action.removeprefix('browser_')); return
+        handler = self._shortcut_handlers().get(action)
+        if handler is not None:
+            class Event: pass
+            event = Event(); event.widget = widget
+            handler(event)
+
+    def html_browser_shortcuts(self):
+        mapping = {**self.shortcuts, 'settings':'F1', 'return':'Esc', 'return_backspace':'Backspace',
+                   'area_switch':'Tab', 'area_switch_reverse':'Shift+Tab'}
+        for action, value in (('browser_network','Alt+N'), ('browser_back','Alt+Left'),
+                              ('browser_forward','Alt+Right'), ('browser_refresh','Ctrl+Shift+R')):
+            if value not in self.shortcuts.values(): mapping[action] = value
+        return mapping
+
+    def refresh_html_fixed_hints(self):
+        network_key = 'Alt+N' not in self.shortcuts.values()
+        refresh_key = 'Ctrl+Shift+R' not in self.shortcuts.values()
+        for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
+            if widget is None: continue
+            state = getattr(widget, '_html_state', None)
+            network = self.html_network_button if widget is self.preview else getattr(widget, '_html_network_button', None)
+            if network is not None:
+                text = '联网已开启' if state and state.get('allow_network') else '联网关闭'
+                network.config(text=text + (' (Alt+N)' if network_key else '（快捷键被占用）'))
+            buttons = self.html_navigation_buttons if widget is self.preview else getattr(widget, '_html_navigation_buttons', ())
+            if len(buttons) > 2:
+                buttons[2].config(text='刷新 (Ctrl+Shift+R)' if refresh_key else '刷新（快捷键被占用）')
+
+    def html_navigation(self, action):
+        widget = self.current_html_widget()
+        host = getattr(widget, '_html_host', None) if widget is not None else None
+        if host is not None and action in ('back', 'forward', 'refresh'):
+            getattr(host, action)()
+        elif widget is not None and action == 'refresh':
+            state = getattr(widget, '_html_state', None)
+            if state and state.get('mode') == 'page':
+                state['error'] = None
+                self.show_html(widget)
+        return 'break'
+
+    def html_fixed_shortcut(self, action, event=None):
+        if event is not None and isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Combobox, tk.Spinbox)):
+            return
+        widget = self.current_html_widget()
+        if widget is not None and getattr(widget, '_html_state', None):
+            self.html_shortcut(widget, action)
+            return 'break'
+
+    def html_failure(self, widget, message):
+        if self.closed or not widget.winfo_exists() or not getattr(widget, '_html_state', None): return
+        state = widget._html_state
+        state['error'] = message
+        self.dispose_html(widget)
+        widget.config(state='normal'); widget.delete('1.0', 'end')
+        widget.insert('end', f'无法启动交互页面：{message}\n可点击“显示源码”查看文件。')
         widget.config(state='disabled')
 
-    def toggle_html(self, event=None):
-        widget = self.preview
+    def toggle_html_network(self):
+        widget = self.current_html_widget()
+        state = getattr(widget, '_html_state', None) if widget else None
+        if not state: return 'break'
+        allow = not state.get('allow_network', False)
+        if allow and not messagebox.askyesno('允许页面联网',
+                '允许当前页面访问网络？页面脚本可能向外发送当前页面能够读取的本地数据。\n切换会重新加载页面。',
+                parent=self.root, default='no'):
+            return 'break'
+        state['allow_network'] = allow
+        state['error'] = None
+        self.dispose_html(widget)
+        button = self.html_network_button if widget is self.preview else getattr(widget, '_html_network_button', None)
+        self.refresh_html_fixed_hints()
+        self.show_html(widget)
+        return 'break'
+
+    def current_html_widget(self):
         if self.reading.winfo_manager() == 'pack':
             selected = self.notebook.select()
             frame = next((frame for frame in self.tabs.values() if str(frame) == selected), None)
-            widget = next((w for w in frame.winfo_children() if isinstance(w, tk.Text)), None) if frame else None
+            return next((w for w in frame.winfo_children() if isinstance(w, tk.Text)), None) if frame else None
+        return self.preview if self.focus_mode else None
+
+    def show_html(self, widget):
+        state = getattr(widget, '_html_state', None)
+        if state is None: return
+        self.cancel_html_source_render(widget)
+        self.invalidate_markdown_render(widget)
+        widget._markdown_blocks = None; widget._code_spans = None
+        button = self.html_preview_button if widget is self.preview else getattr(widget, '_html_button', None)
+        if state['mode'] == 'source':
+            host = getattr(widget, '_html_host', None)
+            if host is not None: host.hide()
+            holder = getattr(widget, '_html_holder', None)
+            if holder is not None: holder.pack_forget()
+            for index, bar in enumerate(getattr(widget, '_html_scrollbars', ())):
+                if not bar.winfo_manager():
+                    bar.pack(side='right' if index == 0 else 'bottom', fill='y' if index == 0 else 'x')
+            if not widget.winfo_manager():
+                widget.pack(fill='both', expand=True, padx=8 if widget is self.preview else 0,
+                            pady=5 if widget is self.preview else 0)
+            widget.config(state='normal', wrap='none'); widget.delete('1.0', 'end')
+            text = ('正在读取当前页面源码…' if state.get('source_pending')
+                    else state.get('current_source', state['source']))
+            if widget is self.preview and len(text) > 65536:
+                text = text[:65536] + '\n[源码预览仅显示前 65536 字符；打开文件可阅读完整源码]'
+            spans = [] if state.get('source_pending') else state.get('current_spans', state['spans'])
+            widget._code_spans = spans
+            if button is not None: button.config(text=self.shortcut_text('显示页面 (Ctrl+Shift+H)'))
+            widget.config(state='disabled')
+            self.render_html_source_incrementally(widget, state, text, spans)
+        else:
+            if button is not None: button.config(text=self.shortcut_text('显示源码 (Ctrl+Shift+H)'))
+            if state.get('error'):
+                self.html_failure(widget, state['error']); return
+            widget.pack_forget()
+            for bar in getattr(widget, '_html_scrollbars', ()): bar.pack_forget()
+            holder = getattr(widget, '_html_holder', None)
+            if holder is None or not holder.winfo_exists():
+                holder = tk.Frame(widget.master, bg=self.palette['field'], takefocus=True)
+                widget._html_holder = holder
+                holder._html_loading = tk.Label(holder, text='正在启动交互页面…（默认离线）', bg=self.palette['field'], fg=self.palette['text'])
+                holder._html_loading.pack(anchor='nw', padx=10, pady=10)
+                holder.bind('<Configure>', lambda event: getattr(widget, '_html_host', None) and widget._html_host.resize(), add='+')
+                holder.bind('<Destroy>', lambda event: self.dispose_html(widget) if event.widget is holder and not self.closed and widget.winfo_exists() else None, add='+')
+            if not holder.winfo_manager(): holder.pack(fill='both', expand=True, padx=8 if widget is self.preview else 0, pady=5 if widget is self.preview else 0)
+            host = getattr(widget, '_html_host', None)
+            if host is None:
+                try:
+                    if not holder._html_loading.winfo_manager(): holder._html_loading.pack(anchor='nw', padx=10, pady=10)
+                    host = InteractiveHtmlHost(holder, state['path'],
+                        on_error=lambda message: self.html_failure(widget, message),
+                        on_ready=lambda: holder._html_loading.pack_forget() if holder.winfo_exists() else None,
+                        on_shortcut=lambda action: self.html_shortcut(widget, action),
+                        allow_network=state.get('allow_network', False))
+                    widget._html_host = host
+                    host.set_shortcuts(self.html_browser_shortcuts())
+                    host.set_zoom(getattr(getattr(self, 'zoom_controller', None), 'value', 100) / 100)
+                    host.show()
+                except Exception as exc:
+                    self.html_failure(widget, str(exc)); return
+            else:
+                host.show()
+
+    @staticmethod
+    def cancel_html_source_render(widget):
+        widget._html_source_epoch = getattr(widget, '_html_source_epoch', 0) + 1
+        job = getattr(widget, '_html_source_job', None)
+        if job is not None:
+            try: widget.after_cancel(job)
+            except (tk.TclError, ValueError): pass
+            widget._html_source_job = None
+            widget._html_source_incomplete = True
+
+    def render_html_source_incrementally(self, widget, state, text, spans):
+        """Insert source without a long Tk operation; never write into a newer view."""
+        epoch = getattr(widget, '_html_source_epoch', 0)
+        widget._html_source_incomplete = bool(text)
+        if not getattr(widget, '_html_source_destroy_bound', False):
+            widget.bind('<Destroy>', lambda event: self.cancel_html_source_render(widget)
+                        if event.widget is widget else None, add='+')
+            widget._html_source_destroy_bound = True
+        highlighted = [False]
+        def batch(offset=0):
+            widget._html_source_job = None
+            if (self.closed or not widget.winfo_exists() or getattr(widget, '_html_state', None) is not state
+                    or state.get('mode') != 'source' or getattr(widget, '_html_source_epoch', 0) != epoch):
+                return
+            end = min(offset + 8192, len(text))
+            if end > offset:
+                widget.config(state='normal')
+                try: widget.insert('end', text[offset:end])
+                finally: widget.config(state='disabled')
+            if not highlighted[0] and (end >= min(65536, len(text))):
+                apply_highlight(widget, spans, self.palette)
+                highlighted[0] = True
+            if end < len(text):
+                widget._html_source_job = widget.after(1, lambda: batch(end))
+            else:
+                widget._html_source_incomplete = False
+        batch()
+
+    def toggle_html(self, event=None):
+        widget = self.current_html_widget()
         state = getattr(widget, '_html_state', None) if widget else None
         if state is not None:
-            state['mode'] = 'source' if state['mode'] == 'page' else 'page'
+            state['source_epoch'] = state.get('source_epoch', 0) + 1
+            epoch = state['source_epoch']
+            if state['mode'] == 'page':
+                state['mode'] = 'source'
+                host = getattr(widget, '_html_host', None)
+                state['source_pending'] = host is not None
+                state['source_waiting'] = host is not None
+                state.pop('current_source', None); state.pop('current_spans', None)
+                if host is not None:
+                    def got_source(record):
+                        if (self.closed or not widget.winfo_exists() or getattr(widget, '_html_state', None) is not state
+                                or state.get('source_epoch') != epoch or state.get('mode') != 'source'
+                                or not state.get('source_waiting')):
+                            return
+                        state['source_waiting'] = False
+                        if not isinstance(record, dict) or not isinstance(record.get('html'), str):
+                            state['source_pending'] = False
+                            self.status.set('无法读取当前页面源码，显示原文件源码')
+                            self.show_html(widget); return
+                        source = record['html']; truncated = bool(record.get('truncated'))
+                        def work():
+                            cancelled = lambda: self.closed or getattr(widget, '_html_state', None) is not state or state.get('source_epoch') != epoch
+                            spans = prepare_highlight(state['path'], source, cancelled=cancelled)
+                            if not cancelled():
+                                self.html_results.put((state['target'], state['token'], 'current_source', (state, epoch, source, spans, truncated)))
+                        threading.Thread(target=work, daemon=True, name='html-current-source').start()
+                    try:
+                        host.request_source(got_source)
+                        def source_timeout():
+                            if (not self.closed and widget.winfo_exists() and getattr(widget, '_html_state', None) is state
+                                    and state.get('source_epoch') == epoch and state.get('mode') == 'source'
+                                    and state.get('source_waiting')):
+                                state['source_waiting'] = False; state['source_pending'] = False
+                                self.status.set('读取当前页面源码超时，显示原文件源码')
+                                self.show_html(widget)
+                        widget.after(5000, source_timeout)
+                    except Exception:
+                        state['source_waiting'] = False; state['source_pending'] = False
+                        self.status.set('无法读取当前页面源码，显示原文件源码')
+            else:
+                state['mode'] = 'page'
+                state['source_waiting'] = False; state['source_pending'] = False
             self.show_html(widget)
         return 'break'
 
     def open_html(self, path, key):
         frame = tk.Frame(self.notebook, bg=PANEL)
         header = tk.Frame(frame, bg=PANEL); header.pack(fill='x', padx=8, pady=5)
-        tk.Label(header, text=f'{path} · HTML 只读', bg=PANEL, fg=MUTED, anchor='w').pack(side='left')
+        tk.Label(header, text=f'{path} · 交互页面（默认离线）', bg=PANEL, fg=MUTED, anchor='w').pack(side='left')
         button = tk.Button(header, text=self.shortcut_text('显示源码 (Ctrl+Shift+H)'), command=self.toggle_html, bg='#263b50', fg=FG, relief='flat'); button.pack(side='right')
+        network = tk.Button(header, text='联网关闭 (Alt+N)', command=self.toggle_html_network, bg='#263b50', fg=FG, relief='flat'); network.pack(side='right', padx=4)
+        navigation_buttons = []
+        for label, action in (('后退 (Alt+←)', 'back'), ('前进 (Alt+→)', 'forward'), ('刷新 (Ctrl+Shift+R)', 'refresh')):
+            item = tk.Button(header, text=label, command=lambda a=action: self.html_navigation(a), bg='#263b50', fg=FG, relief='flat')
+            item.pack(side='right', padx=2); navigation_buttons.append(item)
         widget = tk.Text(frame, wrap='none', bg='#111e2d', fg=FG, relief='flat')
+        def dispose_on_destroy(event):
+            if event.widget is widget:
+                host = getattr(widget, '_html_host', None)
+                widget._html_host = None
+                if host is not None: host.close()
+        widget.bind('<Destroy>', dispose_on_destroy, add='+')
         self.bind_reading_back(widget)
         self.register_html_shortcuts(widget)
         widget._html_button = button
+        widget._html_network_button = network
+        widget._html_navigation_buttons = navigation_buttons
         bar = ttk.Scrollbar(frame, orient='vertical', command=widget.yview, style='File.Vertical.TScrollbar')
         horizontal = ttk.Scrollbar(frame, orient='horizontal', command=widget.xview, style='File.Horizontal.TScrollbar')
         widget.configure(yscrollcommand=bar.set, xscrollcommand=horizontal.set); bar.pack(side='right', fill='y'); horizontal.pack(side='bottom', fill='x'); widget.pack(fill='both', expand=True)
+        widget._html_scrollbars = (bar, horizontal)
         widget.insert('1.0', '正在读取 HTML…'); widget.config(state='disabled')
         self.notebook.add(frame, text=path.name); self.tabs[key] = frame; self.notebook.select(frame)
+        self.refresh_html_fixed_hints()
         self.apply_workspace_colors(frame); self.show_reading()
         def work():
             cancelled = lambda: self.closed or self.tabs.get(key) is not frame
@@ -1662,13 +1983,48 @@ class App:
         threading.Thread(target=work, daemon=True, name='markdown-reading').start()
 
     def show_reading(self):
+        if self.panels.winfo_manager() == 'pack':
+            self.preview_generation += 1
+            if self.preview_job:
+                self.root.after_cancel(self.preview_job); self.preview_job = None
+            self.dispose_tabular_preview()
+        if getattr(self.preview, '_html_host', None) is not None:
+            self.dispose_html(self.preview)
         self.panels.pack_forget(); self.reading.pack(fill='both', expand=True)
         self.mode_button.config(text=self.shortcut_text('返回文件列表 (Ctrl+M)'))
+        self.html_tab_changed()
 
     def show_panels(self):
+        for widget in self._reading_text_widgets():
+            if getattr(widget, '_html_state', None) is not None:
+                self.dispose_html(widget)
         self.reading.pack_forget(); self.panels.pack(fill='both', expand=True)
         self.mode_button.config(text=self.shortcut_text('返回双栏 (Ctrl+M)' if self.focus_mode else '单栏预览 (Ctrl+M)'))
+        state = getattr(self.preview, '_html_state', None)
+        if self.focus_mode and state and state.get('mode') == 'page':
+            # Entering reading invalidates the preview generation. Recreate it
+            # for the selected file so delayed page-source results stay valid.
+            self.update_preview(self.active)
+        elif self.focus_mode:
+            selected = self.active.selected()
+            if selected is not None and not selected.is_dir and selected.path.suffix.casefold() == '.tab':
+                self.update_preview(self.active)
         self.active.list.focus_set()
+
+    def html_tab_changed(self, event=None):
+        if self.closed or self.reading.winfo_manager() != 'pack': return
+        selected = self.notebook.select()
+        for frame in self.tabs.values():
+            for widget in frame.winfo_children():
+                if not isinstance(widget, tk.Text): continue
+                if str(frame) != selected and getattr(widget, '_html_state', None) is not None:
+                    self.dispose_html(widget)
+                elif str(frame) == selected:
+                    state = getattr(widget, '_html_state', None)
+                    if state and state.get('mode') == 'page' and getattr(widget, '_html_host', None) is None:
+                        self.show_html(widget)
+                    elif state and state.get('mode') == 'source' and getattr(widget, '_html_source_incomplete', False):
+                        self.show_html(widget)
 
 if __name__ == '__main__':
     start = Path.cwd()

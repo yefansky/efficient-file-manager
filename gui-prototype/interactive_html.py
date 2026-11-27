@@ -1,0 +1,395 @@
+"""Isolated interactive HTML surface embedded in a Tk frame on Windows.
+
+The child owns Qt/Chromium. The Tk thread never waits for browser startup.
+Local assets are served read-only under an unguessable loopback URL; external
+network is denied unless explicitly enabled by the caller.
+"""
+from __future__ import annotations
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import threading
+
+_TEMP = Path(r'G:\private_brain\私人文件夹\mission\2026-11-26-我的私有文件管理器\tasks\2026-11-27-图形原型实施与验证\测试临时\vfs\tmp')
+_SLOTS = threading.BoundedSemaphore(2)
+MAX_SOURCE_CHARS = 2 * 1024 * 1024
+
+class InteractiveHtmlHost:
+    def __init__(self, parent_frame, path, on_error=None, on_ready=None, *, allow_network=False, testing=False, on_shortcut=None):
+        self.parent = parent_frame
+        self.path = Path(path).absolute()
+        self.on_error = on_error or (lambda text: None)
+        self.on_ready = on_ready or (lambda: None)
+        self.on_shortcut = on_shortcut or (lambda action: None)
+        self.allow_network = bool(allow_network)
+        self.testing = bool(testing)
+        self.process = None
+        self._queue = queue.Queue()
+        self._closed = False
+        self._job = None
+        self._callbacks = {}
+        self._source_callbacks = {}
+        self._serial = 0
+        self._launching = False
+        self._hidden = False
+        self._shortcuts = {}
+        self._zoom = 100
+        self._focus_requested = False
+        self.child_hwnd = None
+
+    def _send(self, obj):
+        child = self.process
+        if not child or child.poll() is not None or not child.stdin: return
+        try:
+            child.stdin.write(json.dumps(obj, ensure_ascii=False) + '\n'); child.stdin.flush()
+        except (OSError, ValueError): pass
+
+    def show(self):
+        if self._closed: return
+        self._hidden = False
+        if self.process is not None:
+            self._send({'op':'show'}); return
+        if self._launching: return
+        self._launching = True
+        try:
+            _TEMP.mkdir(parents=True, exist_ok=True)
+            env = os.environ.copy()
+            env.update(TEMP=str(_TEMP), TMP=str(_TEMP), TMPDIR=str(_TEMP),
+                       XDG_CACHE_HOME=str(_TEMP), XDG_CONFIG_HOME=str(_TEMP),
+                       PYTHONDONTWRITEBYTECODE='1')
+            args = [sys.executable, str(Path(__file__).resolve()), '--worker',
+                    str(int(self.parent.winfo_id())), str(self.path),
+                    '1' if self.allow_network else '0', '1' if self.testing else '0']
+        except (OSError, ValueError) as exc:
+            self.on_error(f'交互浏览器启动失败：{exc}'); return
+        def launch_and_read():
+            while not _SLOTS.acquire(timeout=.1):
+                if self._closed: return
+            try:
+                if self._closed: return
+                child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, text=True, encoding='utf-8', env=env,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                self.process = child
+                if self._closed:
+                    self._send({'op':'quit'})
+                    self._reap(child)
+                else:
+                    self._send({'op':'shortcuts','mapping':self._shortcuts})
+                    self._send({'op':'zoom','value':self._zoom})
+                    if self._hidden: self._send({'op':'hide'})
+                    if self._focus_requested: self._send({'op':'focus'})
+                for line in child.stdout:
+                    try: self._queue.put(json.loads(line))
+                    except (ValueError, TypeError): pass
+            except OSError as exc:
+                self._queue.put({'event':'error','message':f'交互浏览器启动失败：{exc}'})
+            finally:
+                child = self.process
+                if child and child.stdout: child.stdout.close()
+                if child and child.poll() is None:
+                    try: child.wait(timeout=2)
+                    except subprocess.TimeoutExpired: child.kill(); child.wait()
+                _SLOTS.release()
+                self._queue.put({'event':'exit'})
+        threading.Thread(target=launch_and_read, name='interactive-html-output', daemon=True).start()
+        self._poll()
+
+    def _poll(self):
+        self._job = None
+        if self._closed: return
+        try:
+            while True:
+                item = self._queue.get_nowait()
+                if item.get('event') == 'ready':
+                    self.child_hwnd = item.get('hwnd')
+                    self.on_ready()
+                elif item.get('event') == 'error': self.on_error(item.get('message', '浏览器出错'))
+                elif item.get('event') == 'eval':
+                    callback = self._callbacks.pop(item.get('id'), None)
+                    if callback: callback(item.get('value'))
+                elif item.get('event') == 'source':
+                    pending = self._source_callbacks.pop(item.get('id'), None)
+                    if pending:
+                        callback, job = pending
+                        try: self.parent.after_cancel(job)
+                        except Exception: pass
+                        callback({'html':item.get('html', ''), 'truncated':bool(item.get('truncated'))})
+                elif item.get('event') == 'shortcut': self.on_shortcut(item.get('action'))
+                elif item.get('event') == 'exit' and self.process and self.process.poll() not in (None, 0):
+                    self.on_error('交互浏览器已退出，请切换源码或重试。')
+        except queue.Empty: pass
+        if not self._closed and self.parent.winfo_exists(): self._job = self.parent.after(50, self._poll)
+
+    def hide(self): self._hidden = True; self._send({'op':'hide'})
+    def resize(self): self._send({'op':'resize'})
+    def set_zoom(self, percent):
+        value = float(percent)
+        if value <= 2.5: value *= 100
+        self._zoom = max(50, min(200, int(value))); self._send({'op':'zoom','value':self._zoom})
+    def back(self): self._send({'op':'back'})
+    def forward(self): self._send({'op':'forward'})
+    def refresh(self): self._send({'op':'refresh'})
+    def focus(self): self._focus_requested = True; self._send({'op':'focus'})
+    def set_shortcuts(self, mapping): self._shortcuts = dict(mapping); self._send({'op':'shortcuts','mapping':self._shortcuts})
+
+    def evaluate_for_test(self, javascript, callback):
+        if not self.testing: raise RuntimeError('测试探针未启用')
+        self._serial += 1; self._callbacks[self._serial] = callback
+        self._send({'op':'eval', 'id':self._serial, 'js':javascript})
+
+    def request_source(self, callback, *, timeout_ms=5000):
+        """Return the current page's serialized DOM asynchronously on Tk thread.
+
+        This is a DOM serialization, not the original bytes fetched from disk.
+        The callback receives ``{'html': str, 'truncated': bool}``, or an
+        ``{'error': str}`` on shutdown, missing browser or timeout.
+        """
+        if self._closed or self.process is None or self.process.poll() is not None:
+            callback({'error':'交互页面尚未就绪或已关闭'})
+            return
+        self._serial += 1
+        key = self._serial
+        def expired():
+            pending = self._source_callbacks.pop(key, None)
+            if pending: pending[0]({'error':'读取页面源码超时'})
+        job = self.parent.after(max(1, int(timeout_ms)), expired)
+        self._source_callbacks[key] = (callback, job)
+        self._send({'op':'source','id':key})
+
+    def close(self):
+        if self._closed: return
+        self._closed = True
+        pending_sources = tuple(self._source_callbacks.values())
+        self._source_callbacks.clear()
+        for callback, job in pending_sources:
+            try: self.parent.after_cancel(job)
+            except Exception: pass
+            try: callback({'error':'交互页面已关闭'})
+            except Exception: pass
+        if self._job:
+            try: self.parent.after_cancel(self._job)
+            except Exception: pass
+            self._job = None
+        child = self.process
+        if child is None: return
+        self._send({'op':'quit'})
+        self._reap(child)
+
+    def _reap(self, child):
+        if child.stdin:
+            try: child.stdin.close()
+            except OSError: pass
+        def reap():
+            try: child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                if os.name == 'nt':
+                    try: subprocess.run(['taskkill','/PID',str(child.pid),'/T','/F'], stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=5, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                    except (OSError, subprocess.TimeoutExpired): pass
+                if child.poll() is None: child.kill()
+                child.wait()
+        threading.Thread(target=reap, name='interactive-html-close', daemon=True).start()
+
+
+def _worker(parent_hwnd, document, allow_network, testing):
+    import ctypes
+    import http.server
+    import mimetypes
+    import secrets
+    from urllib.parse import unquote, urlsplit
+    from PySide6.QtCore import QObject, QTimer, QUrl, Signal
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineUrlRequestInterceptor, QWebEngineScript
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+
+    if os.name != 'nt': raise RuntimeError('交互 HTML 预览需要 Windows')
+    source = Path(document).absolute()
+    if not source.is_file(): raise RuntimeError('HTML 文件不存在')
+    # Reject symlink/junction directory chains, including root itself.
+    for component in (source, *source.parents):
+        if component.is_symlink() or (hasattr(component, 'isjunction') and component.isjunction()):
+            raise RuntimeError('HTML 路径包含链接或重解析点')
+    root = source.parent.resolve(strict=True)
+    token = secrets.token_urlsafe(24)
+    event_token = secrets.token_urlsafe(32)
+    active_keys = {}
+    user32 = ctypes.windll.user32
+    user32.IsWindow.argtypes = [ctypes.c_void_p]
+    user32.SetParent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.SetParent.restype = ctypes.c_void_p
+    user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    user32.GetClientRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    if not user32.IsWindow(parent_hwnd): raise RuntimeError('预览容器已关闭')
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self):
+            from pathlib import PurePosixPath
+            parsed = urlsplit(self.path)
+            parts = PurePosixPath(unquote(parsed.path)).parts
+            if len(parts) < 3 or parts[1] != token or any(x in ('.', '..') for x in parts):
+                self.send_error(404); return
+            try:
+                relative = parts[2:]
+                if any('\\' in item or '\x00' in item or ':' in item for item in relative): raise ValueError()
+                candidate = root.joinpath(*relative)
+                for item in (candidate, *candidate.parents):
+                    if item == root: break
+                    if item.is_symlink() or (hasattr(item, 'isjunction') and item.isjunction()): raise ValueError()
+                path = candidate.resolve(strict=True)
+                if not path.is_relative_to(root) or not path.is_file(): raise ValueError()
+                size = path.stat().st_size
+                if size > 8 * 1024 * 1024: raise ValueError()
+                raw = path.read_bytes()
+                if len(raw) > 8 * 1024 * 1024: raise ValueError()
+                self.send_response(200)
+                mime = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+                if mime == 'text/html':
+                    # Match the file reader's supported encodings when an HTML
+                    # document has no explicit charset declaration.
+                    if raw.startswith((b'\xff\xfe', b'\xfe\xff')): mime += '; charset=utf-16'
+                    else:
+                        try: raw.decode('utf-8-sig'); mime += '; charset=utf-8'
+                        except UnicodeDecodeError: pass
+                self.send_header('Content-Type', mime)
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers(); self.wfile.write(raw)
+            except (OSError, ValueError): self.send_error(404)
+    class Server(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+    server = Server(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, name='html-local-server', daemon=True).start()
+    port = server.server_port
+    class Interceptor(QWebEngineUrlRequestInterceptor):
+        def interceptRequest(self, info):
+            url = info.requestUrl(); scheme = url.scheme().lower()
+            local = scheme == 'http' and url.host() == '127.0.0.1' and url.port() == port and url.path().startswith('/' + token + '/')
+            permitted = local or scheme in ('data','blob','about') or (allow_network and scheme in ('http','https'))
+            if not permitted: info.block(True)
+    class Page(QWebEnginePage):
+        def javaScriptConsoleMessage(self, level, message, line, source):
+            if message.startswith(event_token):
+                action = message[len(event_token):]
+                if action in ('html','switch_pane','toggle_mode','settings','zoom_in','zoom_out','zoom_reset','return','return_backspace','area_switch','area_switch_reverse','close_tab','next_tab','browser_network','browser_back','browser_forward','browser_refresh'):
+                    emit({'event':'shortcut','action':action})
+        def acceptNavigationRequest(self, url, kind, is_main):
+            scheme = url.scheme().lower()
+            local = scheme == 'http' and url.host() == '127.0.0.1' and url.port() == port and url.path().startswith('/' + token + '/')
+            return local or (allow_network and scheme in ('http','https')) or scheme == 'about'
+        def createWindow(self, typ): return None
+        def javaScriptAlert(self, securityOrigin, message): pass
+        def javaScriptConfirm(self, securityOrigin, message): return False
+        def javaScriptPrompt(self, securityOrigin, message, defaultValue): return False, ''
+    app = QApplication([])
+    app.setQuitOnLastWindowClosed(True)
+    profile = QWebEngineProfile(app)  # off-the-record; no persistent Chromium profile
+    interceptor = Interceptor(profile); profile.setUrlRequestInterceptor(interceptor)
+    profile.downloadRequested.connect(lambda item: item.cancel())
+    view = QWebEngineView(); view.setAttribute(__import__('PySide6').QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+    page = Page(profile, view); view.setPage(page)
+    page.featurePermissionRequested.connect(lambda origin, feature: page.setFeaturePermission(origin, feature, QWebEnginePage.PermissionPolicy.PermissionDeniedByUser))
+    hwnd = int(view.winId()); user32.SetParent(hwnd, parent_hwnd)
+    # Convert the Qt top-level native window to a true child before showing.
+    get_long = user32.GetWindowLongPtrW if hasattr(user32, 'GetWindowLongPtrW') else user32.GetWindowLongW
+    set_long = user32.SetWindowLongPtrW if hasattr(user32, 'SetWindowLongPtrW') else user32.SetWindowLongW
+    get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]; get_long.restype = ctypes.c_ssize_t
+    set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]; set_long.restype = ctypes.c_ssize_t
+    style = get_long(hwnd, -16); set_long(hwnd, -16, (style & ~0x80000000) | 0x40000000)
+    class RECT(ctypes.Structure): _fields_ = [('left',ctypes.c_long),('top',ctypes.c_long),('right',ctypes.c_long),('bottom',ctypes.c_long)]
+    def resize():
+        if not user32.IsWindow(parent_hwnd): app.quit(); return
+        rect = RECT()
+        if user32.GetClientRect(parent_hwnd, ctypes.byref(rect)):
+            user32.SetWindowPos(hwnd, None, 0, 0, max(1, rect.right), max(1, rect.bottom), 0x0014)
+    timer = QTimer(); timer.timeout.connect(resize); timer.start(100); resize()
+    def emit(data):
+        print(json.dumps(data, ensure_ascii=False), flush=True)
+    def install_keys():
+        # The key listener is installed before page scripts; only trusted user
+        # events can enter this private console channel. Editable fields retain
+        # Tab/Backspace/Escape for normal in-page editing.
+        mapping = {str(k): str(v) for k,v in active_keys.items() if k in
+                   ('html','switch_pane','toggle_mode','settings','zoom_in','zoom_out','zoom_reset','return','return_backspace','area_switch','area_switch_reverse','close_tab','next_tab','browser_network','browser_back','browser_forward','browser_refresh')}
+        script = """(() => {
+          if (window.__privateBrainKeys) document.removeEventListener('keydown', window.__privateBrainKeys, true);
+          if (window.__privateBrainWheel) document.removeEventListener('wheel', window.__privateBrainWheel, true);
+          const mappings = MAPPING, output = console.log.bind(console), secret = SECRET;
+          window.__privateBrainKeys = function(e) {
+            if (!e.isTrusted) return;
+            const el = e.target, tag = (el && el.tagName || '').toLowerCase();
+            const edit = tag === 'input' || tag === 'textarea' || tag === 'select' || !!(el && el.isContentEditable);
+            if (edit && ['Backspace','Tab','Escape'].includes(e.key)) return;
+            let key = e.key === 'Escape' ? 'Esc' : e.key === 'ArrowLeft' ? 'Left' : e.key === 'ArrowRight' ? 'Right' : e.key === '+' || e.key === '=' ? 'Plus' : e.key === '-' ? 'Minus' : e.key;
+            if (key.length === 1) key = key.toUpperCase();
+            let parts = []; if (e.ctrlKey) parts.push('Ctrl'); if (e.altKey) parts.push('Alt');
+            if (e.shiftKey && key !== 'Plus') parts.push('Shift'); parts.push(key);
+            const pressed = parts.join('+');
+            for (const [action, binding] of Object.entries(mappings)) {
+              if (binding === pressed) {
+                e.preventDefault(); e.stopImmediatePropagation(); output(secret + action); break;
+              }
+            }
+          }; document.addEventListener('keydown', window.__privateBrainKeys, true);
+          window.__privateBrainWheel = function(e) {
+            if (!e.isTrusted || !e.ctrlKey || !e.deltaY) return;
+            e.preventDefault(); e.stopImmediatePropagation(); output(secret + (e.deltaY < 0 ? 'zoom_in' : 'zoom_out'));
+          }; document.addEventListener('wheel', window.__privateBrainWheel, {capture:true, passive:false});
+        })();""".replace('MAPPING',json.dumps(mapping, ensure_ascii=False)).replace('SECRET',json.dumps(event_token))
+        page.scripts().clear()
+        item = QWebEngineScript(); item.setName('private-brain-shortcuts'); item.setSourceCode(script)
+        item.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        item.setWorldId(QWebEngineScript.ScriptWorldId.ApplicationWorld); item.setRunsOnSubFrames(False)
+        page.scripts().insert(item)
+        page.runJavaScript(script, int(QWebEngineScript.ScriptWorldId.ApplicationWorld.value))
+    page.loadFinished.connect(lambda ok: emit({'event':'ready','hwnd':hwnd} if ok else {'event':'error','message':'页面加载失败'}))
+    class Bridge(QObject):
+        command = Signal(object)
+    bridge = Bridge()
+    def command(obj):
+        op = obj.get('op')
+        if op == 'quit': app.quit()
+        elif op == 'hide': view.hide()
+        elif op == 'show': resize(); view.show()
+        elif op == 'resize': resize()
+        elif op == 'focus': view.setFocus()
+        elif op == 'zoom': view.setZoomFactor(max(.5, min(2., float(obj.get('value',100))/100)))
+        elif op == 'back': page.triggerAction(QWebEnginePage.WebAction.Back)
+        elif op == 'forward': page.triggerAction(QWebEnginePage.WebAction.Forward)
+        elif op == 'refresh': page.triggerAction(QWebEnginePage.WebAction.Reload)
+        elif op == 'shortcuts':
+            active_keys.clear(); active_keys.update(obj.get('mapping') or {}); install_keys()
+        elif op == 'source':
+            key = obj.get('id')
+            def source_ready(value):
+                text = str(value or '')
+                emit({'event':'source','id':key,'html':text[:MAX_SOURCE_CHARS],
+                      'truncated':len(text) > MAX_SOURCE_CHARS})
+            page.toHtml(source_ready)
+        elif op == 'eval' and testing:
+            key = obj.get('id'); page.runJavaScript(str(obj.get('js','')), lambda value: emit({'event':'eval','id':key,'value':value}))
+    bridge.command.connect(command)
+    def read_commands():
+        for line in sys.stdin:
+            try: bridge.command.emit(json.loads(line))
+            except (ValueError, TypeError): pass
+        bridge.command.emit({'op':'quit'})
+    threading.Thread(target=read_commands, daemon=True).start()
+    from urllib.parse import quote
+    page.load(QUrl(f'http://127.0.0.1:{port}/{token}/{quote(source.name)}'))
+    view.show(); resize()
+    try: app.exec()
+    finally:
+        view.close(); server.shutdown(); server.server_close()
+
+if __name__ == '__main__':
+    try:
+        if len(sys.argv) != 6 or sys.argv[1] != '--worker': raise ValueError('unsupported mode')
+        _worker(int(sys.argv[2]), sys.argv[3], sys.argv[4] == '1', sys.argv[5] == '1')
+    except Exception as exc:
+        print(json.dumps({'event':'error','message':str(exc)}, ensure_ascii=False), flush=True)
+        raise SystemExit(1)

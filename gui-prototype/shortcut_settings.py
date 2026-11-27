@@ -49,6 +49,9 @@ FIXED = (
     ('选择预览链接 / 打开', 'Alt+←/→ / Enter'),
     ('表格翻页', 'Ctrl+PageUp / Ctrl+PageDown'),
     ('鼠标调整缩放', 'Ctrl+鼠标滚轮'),
+    ('交互网页联网开关（与自定义冲突时仅按钮）', 'Alt+N'),
+    ('交互网页后退 / 前进', 'Alt+← / Alt+→'),
+    ('交互网页刷新（与自定义冲突时仅按钮）', 'Ctrl+Shift+R'),
 )
 DEFAULTS = {key: value[1] for key, value in ACTIONS.items()}
 
