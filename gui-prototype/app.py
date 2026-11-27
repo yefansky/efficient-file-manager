@@ -31,6 +31,16 @@ PANEL = '#18273a'
 FG = '#e6edf7'
 MUTED = '#9bacbf'
 ACCENT = '#50c9bb'
+APP_USER_MODEL_ID = 'PrivateBrain.EfficientFileManager'
+
+def set_windows_app_identity():
+    """Give the source-run GUI its own Windows taskbar identity."""
+    if os.name != 'nt':
+        return False
+    try:
+        return ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID) == 0
+    except (AttributeError, OSError):
+        return False
 
 # Rich rendering uses bounded background parsing and cancellable Tk batches.
 # The text reader still enforces its separate 2 MiB file-size limit.
@@ -583,7 +593,7 @@ class App:
         self.closed = False
         self.root = root; root.title('高效文件管理器'); root.geometry('1200x760'); root.minsize(760, 500); root.configure(bg=BG)
         # Resolve from the source tree, independent of the launcher's cwd.
-        icon_path = Path(__file__).resolve().parent / 'assets' / 'app.ico'
+        icon_path = Path(__file__).resolve().parent / 'assets' / 'app-v2.ico'
         if icon_path.is_file():
             try:
                 root.iconbitmap(default=str(icon_path))
@@ -2039,4 +2049,5 @@ if __name__ == '__main__':
     start = Path.cwd()
     left = Path(sys.argv[1]) if len(sys.argv) > 1 else start
     right = Path(sys.argv[2]) if len(sys.argv) > 2 else start
+    set_windows_app_identity()
     root = tk.Tk(); App(root, left, right); root.mainloop()

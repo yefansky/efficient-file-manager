@@ -1,0 +1,68 @@
+"""Windows shell identity and native title-bar/taskbar icon checks."""
+import ctypes
+import os
+import subprocess
+import sys
+import tempfile
+import tkinter as tk
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+from app import App
+from core import list_directory
+
+
+class Service:
+    def list_directory(self, path): return list_directory(path)
+    def close(self): pass
+
+
+@unittest.skipUnless(os.name == 'nt', 'Windows shell test')
+class WindowsIconTests(unittest.TestCase):
+    def test_icon_has_standard_sizes_and_transparency(self):
+        with Image.open(Path(__file__).parent / 'assets' / 'app-v2.ico') as icon:
+            self.assertTrue({(16, 16), (24, 24), (32, 32), (48, 48),
+                             (64, 64), (128, 128), (256, 256)} <= icon.ico.sizes())
+            for size in ((16, 16), (32, 32), (256, 256)):
+                alpha = icon.ico.getimage(size).convert('RGBA').getchannel('A')
+                self.assertEqual(alpha.getextrema(), (0, 255))
+
+    def test_process_identity_in_isolated_process(self):
+        code = """import ctypes
+from app import APP_USER_MODEL_ID,set_windows_app_identity
+assert set_windows_app_identity()
+pointer=ctypes.c_wchar_p()
+api=ctypes.windll.shell32.GetCurrentProcessExplicitAppUserModelID
+api.argtypes=[ctypes.POINTER(ctypes.c_wchar_p)]
+assert api(ctypes.byref(pointer)) == 0
+assert pointer.value == APP_USER_MODEL_ID
+ctypes.windll.ole32.CoTaskMemFree(pointer)
+"""
+        result = subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).parent,
+                                capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+
+    def test_app_wrapper_receives_both_native_icon_sizes(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['PROTOTYPE_TEST_ROOT']) as temp:
+            base = Path(temp); left = base / 'left'; right = base / 'right'
+            left.mkdir(); right.mkdir()
+            with patch.dict(os.environ, {'YAZI_GUI_SESSION': str(base / 'tabs.json')}):
+                root = tk.Tk(); root.withdraw(); app = App(root, left, right, Service())
+                try:
+                    root.update_idletasks()
+                    user32 = ctypes.windll.user32
+                    user32.GetParent.argtypes = [ctypes.c_void_p]
+                    user32.GetParent.restype = ctypes.c_void_p
+                    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+                    user32.SendMessageW.restype = ctypes.c_ssize_t
+                    wrapper = user32.GetParent(root.winfo_id())
+                    self.assertTrue(wrapper)
+                    self.assertTrue(user32.SendMessageW(wrapper, 0x7f, 0, 0))
+                    self.assertTrue(user32.SendMessageW(wrapper, 0x7f, 1, 0))
+                finally:
+                    app.close()
+
+
+if __name__ == '__main__': unittest.main(verbosity=2)

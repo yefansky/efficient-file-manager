@@ -1,6 +1,8 @@
 # 高效文件管理器
 
-双击 `高效文件管理器.bat`（原 `启动图形原型.bat` 继续可用）：先在 G 盘离线构建当前 Yazi 目录桥和适配插件运行器，构建失败则停止，不使用旧程序。依赖本机 Python 3/Tkinter、pypinyin、markdown-it-py 和 Pillow、`G:\tmp\yazi-windows\rustup` 的 1.99 工具链和 `G:\tmp\yazi-windows\cargo` 的已缓存依赖；不自动下载。
+双击 `高效文件管理器.bat` 直接启动源码版（原 `启动图形原型.bat` 仍可用）。启动只检查上次成功构建的两个组件与 Python 依赖，不执行构建；缺失组件或上次构建未完成时会提示。首次使用或修改 Rust 组件后，请手动双击 `构建高效文件管理器.bat`，完成离线构建后再启动。快捷启动不会扫描源码判断是否变化，因此 Rust 源码变更后需要主动重新构建。
+
+启动依赖本机 Python 3/Tkinter、pypinyin、markdown-it-py 和 Pillow；构建另需 `G:\tmp\yazi-windows\rustup` 的 1.99 工具链和 `G:\tmp\yazi-windows\cargo` 中已缓存依赖，不自动下载。程序以与检查环境相同的 Python 安装中的 `pythonw.exe` 启动，避免控制台窗口常驻；启动异常会提示并写入 G 盘任务运行目录的 `gui-startup-error.log`。
 
 代码预览与 Markdown 代码块的语法高亮使用可选依赖 Pygments；未安装时保留纯文本预览并提示，不阻止启动。安装或缓存依赖时请将依赖和临时文件放在 G 盘。大文件只高亮前 65536 个字符，避免影响切换速度。
 
