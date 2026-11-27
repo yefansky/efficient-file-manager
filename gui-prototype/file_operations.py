@@ -1,6 +1,6 @@
 """Conservative, explicitly confirmed file operations for the GUI prototype.
 
-No overwrites or cross-volume moves. File copies publish via a no-replace hard
+No overwrites. File copies publish via a no-replace hard
 link; directory copies stage separately and publish via no-replace rename.
 """
 from dataclasses import dataclass
@@ -10,6 +10,8 @@ import errno
 import stat
 import sys
 import tempfile
+import hashlib
+import uuid
 
 
 class OperationError(Exception):
@@ -27,6 +29,12 @@ class OperationCancelled(OperationError):
 class PublishedCleanupError(OperationError):
     """Copy was published but its staging file could not be removed."""
     pass
+
+
+@dataclass(frozen=True)
+class CrossVolumeMoveResult:
+    destination: Path
+    backup: Path
 
 
 @dataclass(frozen=True)
@@ -124,7 +132,7 @@ def execute_operation(plan, *, confirmed=False, cancel_event=None):
             raise ConflictError(f'目标已存在，不会覆盖：{plan.destination}') from exc
         except OSError as exc:
             if exc.errno == errno.EXDEV or getattr(exc, 'winerror', None) == 17:
-                raise OperationError(f'移动失败：跨盘移动尚不支持，源对象未删除：{exc}') from exc
+                return _cross_volume_move(plan, cancel_event)
             raise OperationError(f'移动失败：{exc}') from exc
     if plan.is_directory:
         return _copy_directory(plan, cancel_event)
@@ -157,6 +165,18 @@ def execute_operation(plan, *, confirmed=False, cancel_event=None):
             published = True
         except FileExistsError as exc:
             raise ConflictError(f'目标已存在，不会覆盖：{plan.destination}') from exc
+        except OSError as exc:
+            # FAT/exFAT do not support hard links. Windows rename on the same
+            # destination volume is also atomic and never replaces an existing
+            # target; do not fall back for arbitrary errors or on POSIX.
+            if os.name != 'nt' or not (getattr(exc, 'winerror', None) in (1, 50) or exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP)):
+                raise
+            try:
+                os.rename(temporary, plan.destination)
+            except FileExistsError as conflict:
+                raise ConflictError(f'目标已存在，不会覆盖：{plan.destination}') from conflict
+            temporary = None
+            published = True
         return plan.destination
     except OperationError:
         raise
@@ -256,3 +276,48 @@ def _copy_directory(plan, cancel_event):
                 raise
             raise OperationError(f'目录复制失败：{exc}') from exc
         raise OperationError(f'目录复制未完成：{exc}；暂存目录保留供检查：{staging}。源目录未删除。') from exc
+
+
+def _digest(path, cancel_event):
+    value = hashlib.sha256()
+    with path.open('rb') as stream:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise OperationCancelled('操作已取消')
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                return value.digest()
+            value.update(chunk)
+
+
+def _cross_volume_move(plan, cancel_event):
+    """Publish a verified copy, then retain the complete source as a backup.
+
+    Recursive source deletion cannot be rolled back after partial failure.  A
+    same-volume, no-replace rename preserves all source data until the user
+    explicitly handles the backup, even for directories.
+    """
+    before = _manifest(plan.source, cancel_event) if plan.is_directory else None
+    copy_plan = OperationPlan('copy', plan.source, plan.destination, plan.size,
+                              plan.source_identity, plan.is_directory)
+    execute_operation(copy_plan, confirmed=True, cancel_event=cancel_event)
+    try:
+        _check_source(plan)
+        if plan.is_directory:
+            if _manifest(plan.source, cancel_event) != before:
+                raise OperationError('源目录在复制期间发生变化')
+            for relative, kind, _ in before:
+                if kind == 'file' and _digest(plan.source / relative, cancel_event) != _digest(plan.destination / relative, cancel_event):
+                    raise OperationError(f'文件校验不一致：{relative}')
+            if _manifest(plan.source, cancel_event) != before:
+                raise OperationError('源目录在校验期间发生变化')
+        elif _digest(plan.source, cancel_event) != _digest(plan.destination, cancel_event):
+            raise OperationError('文件校验不一致')
+        _check_source(plan)
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled('操作已取消')
+        backup = plan.source.parent / ('.private-file-manager-move-' + uuid.uuid4().hex + '-' + plan.source.name)
+        os.rename(plan.source, backup)
+        return CrossVolumeMoveResult(plan.destination, backup)
+    except (OSError, OperationError) as exc:
+        raise OperationError(f'跨盘移动未完成：{exc}；源保留在 {plan.source}；已复制目标保留在 {plan.destination}。请核对后再处理。') from exc

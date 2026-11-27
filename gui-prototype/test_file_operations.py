@@ -1,4 +1,5 @@
 import os
+import errno
 from pathlib import Path
 import tempfile
 import unittest
@@ -57,6 +58,26 @@ class OperationsTests(unittest.TestCase):
             with self.assertRaisesRegex(OperationError, '硬链接'): execute_operation(plan, confirmed=True)
         self.assertEqual(list(self.right.iterdir()), [])
         self.assertEqual(self.source.read_bytes(), b'original bytes')
+    @unittest.skipUnless(os.name == 'nt', 'Windows no-replace rename fallback')
+    def test_filesystem_without_hardlinks_uses_no_replace_rename(self):
+        plan = plan_operation('copy', self.source, self.right)
+        with patch('file_operations.os.link', side_effect=OSError(errno.ENOTSUP, 'unsupported')):
+            execute_operation(plan, confirmed=True)
+        self.assertEqual(plan.destination.read_bytes(), b'original bytes')
+        self.assertEqual(self.source.read_bytes(), b'original bytes')
+        self.assertEqual(len(list(self.right.iterdir())), 1)
+    @unittest.skipUnless(os.name == 'nt', 'Windows no-replace rename fallback')
+    def test_filesystem_without_hardlinks_race_does_not_overwrite(self):
+        plan = plan_operation('copy', self.source, self.right)
+        real_rename = os.rename
+        def race(src, dst):
+            Path(dst).write_bytes(b'other process')
+            return real_rename(src, dst)
+        with patch('file_operations.os.link', side_effect=OSError(errno.ENOTSUP, 'unsupported')), patch('file_operations.os.rename', side_effect=race):
+            with self.assertRaises(ConflictError):
+                execute_operation(plan, confirmed=True)
+        self.assertEqual(plan.destination.read_bytes(), b'other process')
+        self.assertEqual(self.source.read_bytes(), b'original bytes')
     def test_source_change_and_missing_refuse(self):
         plan = plan_operation('copy', self.source, self.right)
         self.source.write_bytes(b'changed after user confirmation')
@@ -101,11 +122,16 @@ class OperationsTests(unittest.TestCase):
 
         other = self.base/'other'; other.mkdir()
         plan = plan_operation('move', self.left, other)
-        with patch('file_operations.os.rename', side_effect=OSError(18, 'cross volume')):
-            with self.assertRaisesRegex(OperationError, '跨盘移动尚不支持'):
-                execute_operation(plan, confirmed=True)
-        self.assertEqual(self.source.read_bytes(), b'original bytes')
-        self.assertFalse(plan.destination.exists())
+        real_rename = os.rename
+        def cross_once(src, dst):
+            if Path(src) == plan.source and Path(dst) == plan.destination:
+                raise OSError(18, 'cross volume')
+            return real_rename(src, dst)
+        with patch('file_operations.os.rename', side_effect=cross_once):
+            result = execute_operation(plan, confirmed=True)
+        self.assertEqual((result.backup / self.source.name).read_bytes(), b'original bytes')
+        self.assertEqual((plan.destination / self.source.name).read_bytes(), b'original bytes')
+        self.assertFalse(plan.source.exists())
 
     @unittest.skipUnless(os.name == 'nt', 'Windows no-replace directory rename')
     def test_directory_copy_nested_empty_and_source_untouched(self):

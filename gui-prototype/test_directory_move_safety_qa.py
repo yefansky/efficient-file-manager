@@ -10,7 +10,7 @@ from file_operations import ConflictError, OperationError, execute_operation, pl
 
 @unittest.skipUnless(os.name == 'nt', 'Windows directory rename')
 class DirectoryMoveSafetyQA(unittest.TestCase):
-    def test_refuse_conflict_and_fail_cross_volume_without_deleting_source(self):
+    def test_refuse_conflict_and_failed_cross_volume_publish_preserves_source(self):
         with tempfile.TemporaryDirectory(dir=os.environ['PROTOTYPE_TEST_ROOT']) as temp:
             root = Path(temp); source = root / 'source'; target = root / 'target'
             source.mkdir(); target.mkdir(); (source / 'payload').write_bytes(b'data')
@@ -20,7 +20,9 @@ class DirectoryMoveSafetyQA(unittest.TestCase):
             self.assertEqual((source / 'payload').read_bytes(), b'data')
             self.assertEqual((plan.destination / 'existing').read_bytes(), b'keep')
             other = root / 'other'; other.mkdir(); plan = plan_operation('move', source, other)
-            with patch('file_operations.os.rename', side_effect=OSError(18, 'cross device')):
+            # Both initial cross-volume rename and staging publication fail.
+            # A failed fallback must never remove the original tree.
+            with patch('file_operations.os.rename', side_effect=OSError(18, 'injected rename failure')):
                 with self.assertRaises(OperationError): execute_operation(plan, confirmed=True)
             self.assertTrue((source / 'payload').is_file())
             self.assertFalse(plan.destination.exists())

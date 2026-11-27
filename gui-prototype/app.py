@@ -11,7 +11,7 @@ from tkinter import ttk, messagebox, simpledialog
 from pathlib import Path
 from core import locate, read_preview
 from yazi_service import YaziDirectoryService
-from file_operations import plan_operation, execute_operation, OperationError
+from file_operations import plan_operation, execute_operation, OperationError, CrossVolumeMoveResult
 from context_menu import ContextMenu, ComparisonSelection, ExternalToolError
 from plugin_context.contract import PluginContext
 from plugin_context.runner import PluginRunner, PluginError
@@ -1024,9 +1024,11 @@ class App:
                 break
             self.operation_running = False
             self.status.set(text)
-            if not ok:
+            if ok == 'backup':
+                messagebox.showwarning('跨盘移动：源备份已保留', text, parent=self.root)
+            elif not ok:
                 messagebox.showerror('文件操作失败', text, parent=self.root)
-            else:
+            if ok:
                 if source_pane.current_path == source_dir and not source_pane.nav_pending:
                     source_pane.navigate(source_dir)
                 if target_pane.current_path == target_dir and not target_pane.nav_pending:
@@ -1618,7 +1620,9 @@ class App:
             return
         label = '复制' if kind == 'copy' else '移动（剪切迁移）'
         size_label = ('目录未扫描' if kind == 'move' else '目录大小需扫描') if plan.is_directory else f'{plan.size} 字节'
-        directory_move_note = '\n文件夹内的相对链接可能因位置改变而失效。跨盘移动不支持，失败时不会删除源。' if kind == 'move' and plan.is_directory else ''
+        directory_move_note = '\n文件夹内的相对链接可能因位置改变而失效。' if kind == 'move' and plan.is_directory else ''
+        if kind == 'move':
+            directory_move_note += '\n跨盘移动先复制校验，再将源改名保留为完整备份；源盘空间不会自动释放。'
         if not messagebox.askyesnocancel('确认' + label, f'{label}所选对象？\n\n源：{plan.source}\n目标：{plan.destination}\n大小：{size_label}\n\n不会覆盖已存在的文件。{directory_move_note}\n操作期间请勿通过其他程序重命名或替换源文件及源、目标目录；并发替换保护尚未完成。', parent=self.root, default='no'):
             self.status.set('操作已取消，文件未修改')
             return
@@ -1627,7 +1631,11 @@ class App:
         def work():
             try:
                 result = execute_operation(plan, confirmed=True)
-                self.operation_results.put((True, f'{label}完成：{result}', pane, plan.source.parent, target, target_dir))
+                if isinstance(result, CrossVolumeMoveResult):
+                    text = f'目标已复制并校验：{result.destination}\n原源已保留为完整备份：{result.backup}\n源盘空间尚未释放，请核对后自行处理备份。'
+                    self.operation_results.put(('backup', text, pane, plan.source.parent, target, target_dir))
+                else:
+                    self.operation_results.put((True, f'{label}完成：{result}', pane, plan.source.parent, target, target_dir))
             except Exception as exc:
                 self.operation_results.put((False, f'{label}失败：{exc}', pane, plan.source.parent, target, target_dir))
         threading.Thread(target=work, daemon=True, name='file-operation').start()
