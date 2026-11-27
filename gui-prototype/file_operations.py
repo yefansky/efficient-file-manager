@@ -6,6 +6,7 @@ link; directory copies stage separately and publish via no-replace rename.
 from dataclasses import dataclass
 from pathlib import Path
 import os
+import errno
 import stat
 import sys
 import tempfile
@@ -67,8 +68,6 @@ def plan_operation(kind, source_path, destination_dir):
         source_stat = _normal_source(raw_source)
         source = raw_source.parent.resolve(strict=True) / raw_source.name
         is_directory = stat.S_ISDIR(source_stat.st_mode)
-        if is_directory and kind == 'move':
-            raise OperationError('目录移动尚不支持，源目录不会被删除')
         target_dir = Path(destination_dir).resolve(strict=True)
         if not target_dir.is_dir():
             raise OperationError('目标不是目录')
@@ -79,7 +78,7 @@ def plan_operation(kind, source_path, destination_dir):
             except ValueError:  # Different Windows volumes cannot be parent/child.
                 within_source = False
             if within_source:
-                raise OperationError('不能把目录复制到自身或其子目录')
+                raise OperationError('不能把目录复制或移动到自身或其子目录')
         if os.path.normcase(str(source)) == os.path.normcase(str(destination)):
             raise OperationError('源和目标相同')
         if os.path.lexists(destination):
@@ -115,10 +114,6 @@ def execute_operation(plan, *, confirmed=False, cancel_event=None):
     _check_source(plan)
     if os.path.lexists(plan.destination):
         raise ConflictError(f'目标已存在，不会覆盖：{plan.destination}')
-    if plan.is_directory:
-        if plan.kind != 'copy':
-            raise OperationError('目录移动尚不支持')
-        return _copy_directory(plan, cancel_event)
     if plan.kind == 'move':
         if os.name != 'nt':
             raise OperationError('移动仅支持 Windows 不覆盖重命名')
@@ -128,7 +123,11 @@ def execute_operation(plan, *, confirmed=False, cancel_event=None):
         except FileExistsError as exc:
             raise ConflictError(f'目标已存在，不会覆盖：{plan.destination}') from exc
         except OSError as exc:
-            raise OperationError(f'移动失败（跨盘移动尚不支持）：{exc}') from exc
+            if exc.errno == errno.EXDEV or getattr(exc, 'winerror', None) == 17:
+                raise OperationError(f'移动失败：跨盘移动尚不支持，源对象未删除：{exc}') from exc
+            raise OperationError(f'移动失败：{exc}') from exc
+    if plan.is_directory:
+        return _copy_directory(plan, cancel_event)
     if plan.kind != 'copy':
         raise OperationError('不支持的文件操作')
     temporary = None

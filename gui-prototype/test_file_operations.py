@@ -74,8 +74,38 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(list(self.right.iterdir()), [])
         self.assertEqual(self.source.read_bytes(), b'original bytes')
     def test_invalid_directories_and_same_target(self):
-        with self.assertRaises(OperationError): plan_operation('move', self.left, self.right)
+        with self.assertRaises(OperationError): plan_operation('move', self.left, self.left)
         with self.assertRaises(OperationError): plan_operation('copy', self.source, self.left)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows no-replace rename')
+    def test_directory_move_atomic_and_nested_content(self):
+        (self.left/'nested').mkdir(); (self.left/'nested'/'inner.txt').write_bytes(b'inner')
+        plan = plan_operation('move', self.left, self.right)
+        with self.assertRaises(OperationError): execute_operation(plan)
+        self.assertTrue(self.left.exists()); self.assertFalse(plan.destination.exists())
+        execute_operation(plan, confirmed=True)
+        self.assertFalse(self.left.exists())
+        self.assertEqual((plan.destination/'nested'/'inner.txt').read_bytes(), b'inner')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows no-replace rename')
+    def test_directory_move_race_and_cross_volume_leave_source(self):
+        plan = plan_operation('move', self.left, self.right)
+        def race(src, dst):
+            Path(dst).mkdir()
+            (Path(dst)/'untouched.txt').write_bytes(b'keep')
+            raise FileExistsError('target created by another process')
+        with patch('file_operations.os.rename', side_effect=race):
+            with self.assertRaises(ConflictError): execute_operation(plan, confirmed=True)
+        self.assertEqual((plan.destination/'untouched.txt').read_bytes(), b'keep')
+        self.assertEqual(self.source.read_bytes(), b'original bytes')
+
+        other = self.base/'other'; other.mkdir()
+        plan = plan_operation('move', self.left, other)
+        with patch('file_operations.os.rename', side_effect=OSError(18, 'cross volume')):
+            with self.assertRaisesRegex(OperationError, '跨盘移动尚不支持'):
+                execute_operation(plan, confirmed=True)
+        self.assertEqual(self.source.read_bytes(), b'original bytes')
+        self.assertFalse(plan.destination.exists())
 
     @unittest.skipUnless(os.name == 'nt', 'Windows no-replace directory rename')
     def test_directory_copy_nested_empty_and_source_untouched(self):

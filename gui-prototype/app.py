@@ -1617,8 +1617,9 @@ class App:
             messagebox.showerror('无法准备文件操作', str(exc), parent=self.root)
             return
         label = '复制' if kind == 'copy' else '移动（剪切迁移）'
-        size_label = '目录大小需扫描' if plan.is_directory else f'{plan.size} 字节'
-        if not messagebox.askyesno('确认' + label, f'{label}所选对象？\n\n源：{plan.source}\n目标：{plan.destination}\n大小：{size_label}\n\n不会覆盖已存在的文件。操作期间请勿通过其他程序重命名或替换源文件及源、目标目录；并发替换保护尚未完成。', parent=self.root, default='no'):
+        size_label = ('目录未扫描' if kind == 'move' else '目录大小需扫描') if plan.is_directory else f'{plan.size} 字节'
+        directory_move_note = '\n文件夹内的相对链接可能因位置改变而失效。跨盘移动不支持，失败时不会删除源。' if kind == 'move' and plan.is_directory else ''
+        if not messagebox.askyesnocancel('确认' + label, f'{label}所选对象？\n\n源：{plan.source}\n目标：{plan.destination}\n大小：{size_label}\n\n不会覆盖已存在的文件。{directory_move_note}\n操作期间请勿通过其他程序重命名或替换源文件及源、目标目录；并发替换保护尚未完成。', parent=self.root, default='no'):
             self.status.set('操作已取消，文件未修改')
             return
         self.status.set(f'正在{label}：{plan.source} → {plan.destination}')

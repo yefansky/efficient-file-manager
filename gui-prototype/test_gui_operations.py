@@ -40,7 +40,7 @@ class GuiOperationsTests(unittest.TestCase):
                 pump(self.root, lambda: not self.app.operation_running)
         self.app.close(); self.temp.cleanup()
     def test_confirmed_copy_shows_source_target_and_preserves_source(self):
-        with patch('app.messagebox.askyesno',return_value=True) as confirm, patch('app.messagebox.showerror') as error:
+        with patch('app.messagebox.askyesnocancel',return_value=True) as confirm, patch('app.messagebox.showerror') as error:
             self.app.operate_active('copy')
             pump(self.root,lambda:(self.right/self.source.name).exists())
             text=confirm.call_args.args[1]
@@ -50,15 +50,19 @@ class GuiOperationsTests(unittest.TestCase):
             pump(self.root,lambda:self.app.operation_results.empty())
             error.assert_not_called()
     def test_cancel_and_existing_target_never_overwrite(self):
-        with patch('app.messagebox.askyesno',return_value=False): self.app.operate_active('copy')
+        with patch('app.messagebox.askyesnocancel',return_value=False): self.app.operate_active('copy')
         self.assertFalse((self.right/self.source.name).exists()); self.assertTrue(self.source.exists())
+        with patch('app.messagebox.askyesnocancel',return_value=None) as confirm:
+            self.app.operate_active('move')
+            self.assertEqual(confirm.call_args.kwargs['default'], 'no')
+        self.assertFalse((self.right/self.source.name).exists()); self.assertEqual(self.source.read_text(encoding='utf-8'), 'user-data')
         target=self.right/self.source.name; target.write_text('keep',encoding='utf-8')
-        with patch('app.messagebox.askyesno') as confirm, patch('app.messagebox.showerror') as error:
+        with patch('app.messagebox.askyesnocancel') as confirm, patch('app.messagebox.showerror') as error:
             self.app.operate_active('copy'); error.assert_called_once(); confirm.assert_not_called()
         self.assertEqual(target.read_text(encoding='utf-8'),'keep')
     @unittest.skipUnless(os.name=='nt','Windows move semantics')
     def test_confirmed_move(self):
-        with patch('app.messagebox.askyesno',return_value=True), patch('app.messagebox.showerror') as error:
+        with patch('app.messagebox.askyesnocancel',return_value=True), patch('app.messagebox.showerror') as error:
             self.app.operate_active('move'); pump(self.root,lambda:(self.right/self.source.name).exists())
             self.assertFalse(self.source.exists()); self.assertEqual((self.right/self.source.name).read_text(encoding='utf-8'),'user-data')
             pump(self.root,lambda:self.app.operation_results.empty()); error.assert_not_called()
@@ -68,7 +72,7 @@ class GuiOperationsTests(unittest.TestCase):
             def __init__(inner,parent,callbacks,comparison): captured['callbacks']=callbacks
             def show(inner,x,y,path,is_dir): captured.update(path=path,is_dir=is_dir)
         item=self.app.left.entries[0]
-        with patch('app.ContextMenu',FakeMenu), patch('app.messagebox.askyesno',return_value=True), patch('app.messagebox.showerror') as error:
+        with patch('app.ContextMenu',FakeMenu), patch('app.messagebox.askyesnocancel',return_value=True), patch('app.messagebox.showerror') as error:
             self.app.show_context_menu(self.app.left,item,SimpleNamespace(x_root=2,y_root=3))
             self.assertEqual(captured['path'],self.source); self.assertFalse(captured['is_dir'])
             self.app.set_active(self.app.right)
@@ -116,7 +120,7 @@ class GuiOperationsTests(unittest.TestCase):
     @unittest.skipUnless(os.name=='nt','Windows no-replace directory rename')
     def test_directory_gui_copy_nested_and_confirmation(self):
         folder=self.select_directory()
-        with patch('app.messagebox.askyesno',return_value=True) as confirm, patch('app.messagebox.showerror') as error:
+        with patch('app.messagebox.askyesnocancel',return_value=True) as confirm, patch('app.messagebox.showerror') as error:
             self.app.operate_active('copy')
             dest=self.right/folder.name
             pump(self.root,lambda:(dest/'嵌套'/'文件.txt').exists())
@@ -127,16 +131,21 @@ class GuiOperationsTests(unittest.TestCase):
             self.assertTrue((dest/'空目录').is_dir()); self.assertTrue(folder.is_dir())
             pump(self.root,lambda:self.app.operation_results.empty()); error.assert_not_called()
 
-    def test_directory_move_rejected_and_copy_cancelled(self):
+    @unittest.skipUnless(os.name=='nt','Windows no-replace directory rename')
+    def test_directory_move_and_copy_cancelled(self):
         folder=self.select_directory()
-        with patch('app.messagebox.askyesno') as confirm, patch('app.messagebox.showerror') as error:
-            self.app.operate_active('move')
-            error.assert_called_once(); confirm.assert_not_called()
-            self.assertIn('目录移动尚不支持',error.call_args.args[1])
-        with patch('app.messagebox.askyesno',return_value=False) as confirm:
+        with patch('app.messagebox.askyesnocancel',return_value=False) as confirm:
             self.app.operate_active('copy'); confirm.assert_called_once()
         self.assertTrue((folder/'嵌套'/'文件.txt').exists())
         self.assertFalse((self.right/folder.name).exists())
+        with patch('app.messagebox.askyesnocancel',return_value=True) as confirm, patch('app.messagebox.showerror') as error:
+            self.app.operate_active('move')
+            pump(self.root,lambda:not self.app.operation_running and (self.right/folder.name/'嵌套'/'文件.txt').exists())
+            confirm.assert_called_once(); error.assert_not_called()
+            self.assertIn('相对链接', confirm.call_args.args[1])
+            self.assertIn('跨盘移动不支持', confirm.call_args.args[1])
+        self.assertFalse(folder.exists())
+        self.assertEqual((self.right/folder.name/'嵌套'/'文件.txt').read_text(encoding='utf-8'),'nested')
 
     @unittest.skipUnless(os.name=='nt','Windows no-replace directory rename')
     def test_directory_context_menu_copy_uses_captured_target(self):
@@ -144,7 +153,7 @@ class GuiOperationsTests(unittest.TestCase):
         class FakeMenu:
             def __init__(inner,parent,callbacks,comparison): captured['callbacks']=callbacks
             def show(inner,x,y,path,is_dir): captured.update(path=path,is_dir=is_dir)
-        with patch('app.ContextMenu',FakeMenu), patch('app.messagebox.askyesno',return_value=True), patch('app.messagebox.showerror') as error:
+        with patch('app.ContextMenu',FakeMenu), patch('app.messagebox.askyesnocancel',return_value=True), patch('app.messagebox.showerror') as error:
             self.app.show_context_menu(self.app.left,item,SimpleNamespace(x_root=2,y_root=3))
             self.assertEqual(captured['path'],folder); self.assertTrue(captured['is_dir'])
             self.app.right.navigate(self.other); pump(self.root,lambda:self.app.right.current_path==self.other)
