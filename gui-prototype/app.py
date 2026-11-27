@@ -484,7 +484,7 @@ class Pane(tk.Frame):
                 if item and item.is_dir:
                     self.navigate(item.path)
                 return 'break'
-        if event.char and event.char.isprintable() and not (event.state & 0x4):
+        if event.char and event.char.isprintable() and not (event.state & (0x4 | 0x20000 | (0 if os.name == 'nt' else 0x8))):
             # Transfer ordinary typing to a real text input; Tk owns text input/IME.
             self.search.focus_set(); self.search.insert('end', event.char)
             return 'break'
@@ -769,6 +769,7 @@ class App:
         self._shortcut_bindings = []
         self._html_fixed_bindings = []
         self._shortcut_widgets = [self.preview]
+        self._readonly_shortcut_widgets = [self.preview]
         self._install_shortcuts(self.shortcuts)
         self.refresh_shortcut_labels()
 
@@ -825,10 +826,18 @@ class App:
                     widget.unbind(sequence)
             except tk.TclError:
                 pass
+        for widget in self._readonly_shortcut_widgets:
+            try:
+                for sequence in getattr(widget, '_managed_next_tab_shortcuts', ()):
+                    widget.unbind(sequence)
+            except tk.TclError:
+                pass
         self._shortcut_bindings = []
         self.shortcuts = dict(mapping)
         self.root._shortcut_values = self.shortcuts
-        for action, callback in self._shortcut_handlers().items():
+        handlers = self._shortcut_handlers()
+        self._next_tab_handler = handlers['next_tab']
+        for action, callback in handlers.items():
             for sequence in tk_sequences(self.shortcuts[action]):
                 def invoke(event, handler=callback):
                     handler(event)
@@ -847,6 +856,9 @@ class App:
         self._shortcut_widgets = [widget for widget in self._shortcut_widgets if widget.winfo_exists()]
         for widget in self._shortcut_widgets:
             self.register_html_shortcuts(widget)
+        self._readonly_shortcut_widgets = [widget for widget in self._readonly_shortcut_widgets if widget.winfo_exists()]
+        for widget in self._readonly_shortcut_widgets:
+            self.register_readonly_shortcuts(widget)
         for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
             host = getattr(widget, '_html_host', None) if widget is not None else None
             if host is not None:
@@ -860,6 +872,16 @@ class App:
         for sequence in sequences:
             widget.bind(sequence, lambda event: (self.toggle_html(event), 'break')[1])
         widget._managed_html_shortcuts = sequences
+
+    def register_readonly_shortcuts(self, widget):
+        # Tk Text's class-level Ctrl+Tab binding runs before the root binding.
+        # Only register read-only viewing surfaces, never editable inputs.
+        if widget not in self._readonly_shortcut_widgets:
+            self._readonly_shortcut_widgets.append(widget)
+        sequences = tk_sequences(self.shortcuts['next_tab'])
+        for sequence in sequences:
+            widget.bind(sequence, lambda event: (self._next_tab_handler(event), 'break')[1])
+        widget._managed_next_tab_shortcuts = sequences
 
     def refresh_shortcut_labels(self, previous=None):
         previous = previous or DEFAULTS
@@ -1236,6 +1258,8 @@ class App:
         widget._reading_back = self.reading_back
         widget.bind('<BackSpace>', self.reading_back, add='+')
         widget.bind('<Escape>', self.reading_back, add='+')
+        if isinstance(widget, tk.Text):
+            self.register_readonly_shortcuts(widget)
 
     def preview_back(self, event=None):
         """Navigate up when the read-only preview (or a table cell) has focus."""
