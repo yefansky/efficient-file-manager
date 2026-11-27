@@ -22,7 +22,7 @@ class Service:
 @unittest.skipUnless(os.name == 'nt', 'Windows shell test')
 class WindowsIconTests(unittest.TestCase):
     def test_icon_has_standard_sizes_and_transparency(self):
-        with Image.open(Path(__file__).parent / 'assets' / 'app-v2.ico') as icon:
+        with Image.open(Path(__file__).parent / 'assets' / 'app-v3.ico') as icon:
             self.assertTrue({(16, 16), (24, 24), (32, 32), (48, 48),
                              (64, 64), (128, 128), (256, 256)} <= icon.ico.sizes())
             for size in ((16, 16), (32, 32), (256, 256)):

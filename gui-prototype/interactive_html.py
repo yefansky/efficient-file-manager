@@ -59,7 +59,7 @@ class InteractiveHtmlHost:
             env = os.environ.copy()
             env.update(TEMP=str(_TEMP), TMP=str(_TEMP), TMPDIR=str(_TEMP),
                        XDG_CACHE_HOME=str(_TEMP), XDG_CONFIG_HOME=str(_TEMP),
-                       PYTHONDONTWRITEBYTECODE='1')
+                       PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8')
             args = [sys.executable, str(Path(__file__).resolve()), '--worker',
                     str(int(self.parent.winfo_id())), str(self.path),
                     '1' if self.allow_network else '0', '1' if self.testing else '0']
@@ -107,6 +107,8 @@ class InteractiveHtmlHost:
                 if item.get('event') == 'ready':
                     self.child_hwnd = item.get('hwnd')
                     self.on_ready()
+                elif item.get('event') == 'embedded':
+                    self.child_hwnd = item.get('hwnd')
                 elif item.get('event') == 'error': self.on_error(item.get('message', '浏览器出错'))
                 elif item.get('event') == 'eval':
                     callback = self._callbacks.pop(item.get('id'), None)
@@ -202,6 +204,7 @@ def _worker(parent_hwnd, document, allow_network, testing):
     import secrets
     from urllib.parse import unquote, urlsplit
     from PySide6.QtCore import QObject, QTimer, QUrl, Signal
+    from PySide6.QtGui import QWindow
     from PySide6.QtWidgets import QApplication
     from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineUrlRequestInterceptor, QWebEngineScript
     from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -293,13 +296,39 @@ def _worker(parent_hwnd, document, allow_network, testing):
     view = QWebEngineView(); view.setAttribute(__import__('PySide6').QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
     page = Page(profile, view); view.setPage(page)
     page.featurePermissionRequested.connect(lambda origin, feature: page.setFeaturePermission(origin, feature, QWebEnginePage.PermissionPolicy.PermissionDeniedByUser))
-    hwnd = int(view.winId()); user32.SetParent(hwnd, parent_hwnd)
-    # Convert the Qt top-level native window to a true child before showing.
+    hwnd = int(view.winId())
+    foreign_parent = QWindow.fromWinId(parent_hwnd)
+    if foreign_parent is None: raise RuntimeError('无法创建预览窗口容器')
+    # Qt can restore its own top-level flags in QWidget.show(). Re-attach the
+    # actual native window after every show, not only after construction.
     get_long = user32.GetWindowLongPtrW if hasattr(user32, 'GetWindowLongPtrW') else user32.GetWindowLongW
     set_long = user32.SetWindowLongPtrW if hasattr(user32, 'SetWindowLongPtrW') else user32.SetWindowLongW
     get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]; get_long.restype = ctypes.c_ssize_t
     set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]; set_long.restype = ctypes.c_ssize_t
-    style = get_long(hwnd, -16); set_long(hwnd, -16, (style & ~0x80000000) | 0x40000000)
+    user32.GetParent.argtypes = [ctypes.c_void_p]; user32.GetParent.restype = ctypes.c_void_p
+    def show_embedded():
+        nonlocal hwnd
+        if not user32.IsWindow(parent_hwnd): raise RuntimeError('预览容器已关闭')
+        # Qt may transiently recreate a top-level window during show(). Keep it
+        # both off-screen and transparent, and use WA_ShowWithoutActivating,
+        # until Win32 confirms it is a child of the preview frame.
+        view.move(-32000, -32000)
+        view.setWindowOpacity(0.0)
+        view.show()
+        hwnd = int(view.winId())
+        view.windowHandle().setParent(foreign_parent)
+        style = get_long(hwnd, -16)
+        # Strip the top-level caption/frame/system buttons as well as WS_POPUP;
+        # otherwise Windows keeps a minimum decorated-window width and a border.
+        set_long(hwnd, -16, (style & ~0x80CF0000) | 0x40000000)
+        user32.SetParent(hwnd, parent_hwnd)
+        if user32.GetParent(hwnd) != parent_hwnd:
+            view.hide()
+            raise RuntimeError('无法将浏览器嵌入预览区域')
+        user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)  # frame-changed, no size/move/z/activate
+        view.setWindowOpacity(1.0)
+        resize()
+        emit({'event':'embedded', 'hwnd': hwnd})
     class RECT(ctypes.Structure): _fields_ = [('left',ctypes.c_long),('top',ctypes.c_long),('right',ctypes.c_long),('bottom',ctypes.c_long)]
     def resize():
         if not user32.IsWindow(parent_hwnd): app.quit(); return
@@ -354,7 +383,11 @@ def _worker(parent_hwnd, document, allow_network, testing):
         op = obj.get('op')
         if op == 'quit': app.quit()
         elif op == 'hide': view.hide()
-        elif op == 'show': resize(); view.show()
+        elif op == 'show':
+            try: show_embedded()
+            except Exception as exc:
+                view.hide()
+                emit({'event':'error', 'message':f'无法显示交互预览：{exc}'})
         elif op == 'resize': resize()
         elif op == 'focus': view.setFocus()
         elif op == 'zoom': view.setZoomFactor(max(.5, min(2., float(obj.get('value',100))/100)))
@@ -381,7 +414,7 @@ def _worker(parent_hwnd, document, allow_network, testing):
     threading.Thread(target=read_commands, daemon=True).start()
     from urllib.parse import quote
     page.load(QUrl(f'http://127.0.0.1:{port}/{token}/{quote(source.name)}'))
-    view.show(); resize()
+    show_embedded()
     try: app.exec()
     finally:
         view.close(); server.shutdown(); server.server_close()

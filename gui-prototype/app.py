@@ -593,7 +593,7 @@ class App:
         self.closed = False
         self.root = root; root.title('高效文件管理器'); root.geometry('1200x760'); root.minsize(760, 500); root.configure(bg=BG)
         # Resolve from the source tree, independent of the launcher's cwd.
-        icon_path = Path(__file__).resolve().parent / 'assets' / 'app-v2.ico'
+        icon_path = Path(__file__).resolve().parent / 'assets' / 'app-v3.ico'
         if icon_path.is_file():
             try:
                 root.iconbitmap(default=str(icon_path))
@@ -648,6 +648,10 @@ class App:
         # Text's class-level Shift+Tab binding returns break, so bind both keys
         # on the widget before that class binding can consume them.
         self.preview._workspace_switch = self.switch_pane
+        # Disabled Text consumes Backspace in its class bindings before the
+        # root sees it.  Preview focus is still file-browsing focus.
+        self.preview._reading_back = self.preview_back
+        self.preview.bind('<BackSpace>', self.preview_back)
         self.preview.bind('<Tab>', self.switch_pane)
         self.preview.bind('<Shift-Tab>', self.switch_pane)
         self.install_table_shortcuts(self.preview)
@@ -1134,6 +1138,16 @@ class App:
         widget.bind('<BackSpace>', self.reading_back, add='+')
         widget.bind('<Escape>', self.reading_back, add='+')
 
+    def preview_back(self, event=None):
+        """Navigate up when the read-only preview (or a table cell) has focus."""
+        if self.reading.winfo_manager() == 'pack' or not self.focus_mode:
+            return None
+        if event is not None and getattr(event, 'keysym', 'BackSpace') != 'BackSpace':
+            return None
+        self.active.up()
+        self.active.list.focus_set()
+        return 'break'
+
     def focus_search(self, event=None):
         if self.reading.winfo_manager() == 'pack':
             self.show_panels()
@@ -1212,6 +1226,10 @@ class App:
             for bar in self.preview._html_scrollbars: bar.pack_forget()
             self._tabular_view = TabularPreview(self.preview_frame, item.path,
                                                switch_to_list=lambda: self.active.list.focus_set())
+            # Treeview's class bindings may consume keys before the root, just
+            # as Text does. The search Entry is deliberately not bound here.
+            for table in (self._tabular_view.first, self._tabular_view.rest):
+                table.bind('<BackSpace>', self.preview_back, add='+')
             self._tabular_view.pack(fill='both', expand=True, padx=8, pady=5)
             self.apply_workspace_colors(self._tabular_view)
             if hasattr(self, 'zoom_controller'): self.zoom_controller.refresh()
@@ -1689,6 +1707,8 @@ class App:
         if action in ('return', 'return_backspace'):
             if widget is not self.preview:
                 self.reading_back()
+            elif action == 'return_backspace':
+                self.preview_back()
             else:
                 self.active.list.focus_set()
             return
