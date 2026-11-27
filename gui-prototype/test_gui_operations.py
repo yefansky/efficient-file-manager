@@ -143,7 +143,7 @@ class GuiOperationsTests(unittest.TestCase):
             pump(self.root,lambda:not self.app.operation_running and (self.right/folder.name/'嵌套'/'文件.txt').exists())
             confirm.assert_called_once(); error.assert_not_called()
             self.assertIn('相对链接', confirm.call_args.args[1])
-            self.assertIn('源盘空间不会自动释放', confirm.call_args.args[1])
+            self.assertIn('空间不会自动释放', confirm.call_args.args[1])
         self.assertFalse(folder.exists())
         self.assertEqual((self.right/folder.name/'嵌套'/'文件.txt').read_text(encoding='utf-8'),'nested')
 

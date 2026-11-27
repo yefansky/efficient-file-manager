@@ -98,7 +98,7 @@ class CrossVolumeSafetyQA(unittest.TestCase):
         self.assertEqual(source.read_bytes(), b'original')
         self.assertEqual(plan.destination.read_bytes(), b'original')
 
-    def test_nested_link_is_refused_and_external_data_untouched(self):
+    def test_nested_link_is_preserved_and_external_data_untouched(self):
         folder = self.source / 'links'
         folder.mkdir()
         outside = self.source / 'outside.txt'
@@ -107,12 +107,13 @@ class CrossVolumeSafetyQA(unittest.TestCase):
             os.symlink(outside, folder / 'link.txt')
         except OSError as exc:
             self.skipTest(f'Creating symbolic links is unavailable: {exc}')
+        original_link_target = os.readlink(folder / 'link.txt')
         plan = ops.plan_operation('move', folder, self.target)
-        with self.assertRaises(ops.OperationError):
-            ops.execute_operation(plan, confirmed=True)
-        self.assertTrue((folder / 'link.txt').is_symlink())
+        ops.execute_operation(plan, confirmed=True)
+        self.assertFalse(folder.exists())
+        self.assertTrue((plan.destination / 'link.txt').is_symlink())
+        self.assertEqual(os.readlink(plan.destination / 'link.txt'), original_link_target)
         self.assertEqual(outside.read_bytes(), b'external')
-        self.assertFalse(plan.destination.exists())
 
 
 if __name__ == '__main__':

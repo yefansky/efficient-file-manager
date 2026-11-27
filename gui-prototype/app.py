@@ -1620,9 +1620,11 @@ class App:
             return
         label = '复制' if kind == 'copy' else '移动（剪切迁移）'
         size_label = ('目录未扫描' if kind == 'move' else '目录大小需扫描') if plan.is_directory else f'{plan.size} 字节'
-        directory_move_note = '\n文件夹内的相对链接可能因位置改变而失效。' if kind == 'move' and plan.is_directory else ''
+        directory_move_note = ('\n符号链接保留原始目标：相对链接可能指向其他位置或失效；绝对链接仍指向原路径，悬空链接仍可能悬空。连接点及其他重解析点不支持。' if plan.is_directory else '')
         if kind == 'move':
-            directory_move_note += '\n跨盘移动先复制校验，再将源改名保留为完整备份；源盘空间不会自动释放。'
+            directory_move_note += '\n跨盘复制目前无法保证保留全部文件流和权限；源将保留为完整备份，空间不会自动释放。'
+        else:
+            directory_move_note += '\n复制目前无法保证保留备用数据流、权限或其他全部元数据，请保留源文件。'
         if not messagebox.askyesnocancel('确认' + label, f'{label}所选对象？\n\n源：{plan.source}\n目标：{plan.destination}\n大小：{size_label}\n\n不会覆盖已存在的文件。{directory_move_note}\n操作期间请勿通过其他程序重命名或替换源文件及源、目标目录；并发替换保护尚未完成。', parent=self.root, default='no'):
             self.status.set('操作已取消，文件未修改')
             return
@@ -1632,7 +1634,7 @@ class App:
             try:
                 result = execute_operation(plan, confirmed=True)
                 if isinstance(result, CrossVolumeMoveResult):
-                    text = f'目标已复制并校验：{result.destination}\n原源已保留为完整备份：{result.backup}\n源盘空间尚未释放，请核对后自行处理备份。'
+                    text = f'目标默认数据与受支持链接已复制并校验：{result.destination}\n目标可能缺失备用数据流、权限或其他元数据；原源已保留为完整备份：{result.backup}\n源盘空间尚未释放。确认所有数据和元数据安全前请勿删除备份。'
                     self.operation_results.put(('backup', text, pane, plan.source.parent, target, target_dir))
                 else:
                     self.operation_results.put((True, f'{label}完成：{result}', pane, plan.source.parent, target, target_dir))

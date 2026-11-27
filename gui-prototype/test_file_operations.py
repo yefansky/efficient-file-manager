@@ -150,15 +150,15 @@ class OperationsTests(unittest.TestCase):
         (self.right/self.left.name).mkdir()
         with self.assertRaises(ConflictError): plan_operation('copy', self.left, self.right)
 
-    def test_directory_link_is_rejected_without_publishing(self):
+    def test_directory_link_is_copied_without_following(self):
         try:
             os.symlink(self.right, self.left/'link', target_is_directory=True)
         except OSError as exc:
             self.skipTest(f'无法创建隔离符号链接：{exc}')
         plan = plan_operation('copy', self.left, self.right)
-        with self.assertRaisesRegex(OperationError, '重解析点|链接'):
-            execute_operation(plan, confirmed=True)
-        self.assertFalse(plan.destination.exists())
+        execute_operation(plan, confirmed=True)
+        self.assertTrue((plan.destination / 'link').is_symlink())
+        self.assertEqual(os.readlink(plan.destination / 'link'), os.readlink(self.left / 'link'))
 
     @unittest.skipUnless(os.name == 'nt', 'Windows no-replace directory rename')
     def test_directory_publish_conflict_preserves_existing_and_staging(self):
