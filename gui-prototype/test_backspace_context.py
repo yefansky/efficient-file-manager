@@ -64,7 +64,7 @@ class BackspaceContextTests(unittest.TestCase):
         self.assertEqual(pane.current_path, self.left)
         invoke_widget_binding(pane.search, '<Escape>', 'Escape')
         self.assertEqual(pane.query.get(), '')
-        invoke_widget_binding(pane.list, '<KeyPress>')
+        invoke_widget_binding(pane.list, '<BackSpace>')
         pump(self.root, lambda: pane.current_path == self.base)
         self.assertEqual(self.app.right.current_path, self.right)
 

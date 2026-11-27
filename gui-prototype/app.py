@@ -77,6 +77,55 @@ def configure_workspace_style(root, palette=None):
     style.configure('File.Horizontal.TScrollbar', background=p['control'], troughcolor=p['field'], bordercolor=p['surface'], arrowcolor=p['text'])
     return style
 
+
+class FlowRow(tk.Frame):
+    """Keep actions visible at narrow widths and larger text sizes."""
+    def __init__(self, parent, **kwargs):
+        super().__init__(parent, height=1, **kwargs)
+        self.pack_propagate(False)
+        self.items = []
+        self._layout_job = None
+        self.bind('<Configure>', self._schedule_layout, add='+')
+        self.bind('<Destroy>', self._cancel_layout, add='+')
+
+    def _cancel_layout(self, event):
+        if event.widget is self and self._layout_job is not None:
+            try: self.after_cancel(self._layout_job)
+            except tk.TclError: pass
+            self._layout_job = None
+
+    def add(self, widget):
+        self.items.append(widget)
+        widget.bind('<Configure>', self._schedule_layout, add='+')
+        self._schedule_layout()
+        return widget
+
+    def _schedule_layout(self, event=None):
+        if self._layout_job is None:
+            self._layout_job = self.after_idle(self._layout)
+
+    def _layout(self):
+        self._layout_job = None
+        if not self.winfo_exists() or not self.items:
+            return
+        available = self.winfo_width()
+        if available <= 1:
+            return
+        gap = 4
+        x = y = line_height = 0
+        for widget in self.items:
+            width = min(available, widget.winfo_reqwidth())
+            height = widget.winfo_reqheight()
+            if x and x + width > available:
+                y += line_height + gap
+                x = line_height = 0
+            widget.place(x=x, y=y, width=width, height=height)
+            x += width + gap
+            line_height = max(line_height, height)
+        required = y + line_height
+        if int(self.cget('height')) != required:
+            self.configure(height=required)
+
 # Stable, cached text icons; no per-file Windows shell icon extraction.
 ICON_BY_SUFFIX = {**dict.fromkeys(('.py','.rs','.js','.ts','.tsx','.jsx','.c','.cpp','.h','.cs','.java','.lua','.go','.sh','.ps1','.bat','.html','.css','.json','.toml','.yaml','.yml'), '‹›'), **dict.fromkeys(('.txt','.md','.log','.ini','.csv'), '▤'), **dict.fromkeys(('.png','.jpg','.jpeg','.gif','.webp','.bmp','.svg'), '▧'), **dict.fromkeys(('.mp3','.wav','.flac','.ogg','.mp4','.mkv','.mov'), '♪'), **dict.fromkeys(('.zip','.7z','.rar','.tar','.gz'), '▣'), **dict.fromkeys(('.pdf','.doc','.docx','.xls','.xlsx','.ppt','.pptx','.tab'), '▥')}
 
@@ -107,7 +156,9 @@ def choose_plugin(parent, names):
 
 class Pane(tk.Frame):
     def __init__(self, app, parent, side, start):
-        super().__init__(parent, bg=PANEL, highlightthickness=2, highlightbackground=PANEL)
+        super().__init__(parent, bg=PANEL, width=1, height=1, highlightthickness=2, highlightbackground=PANEL)
+        # The panes share available width instead of expanding to fit labels.
+        self.pack_propagate(False)
         self.app, self.side = app, side
         self.entries, self.matches, self.match_index = [], [], 0
         self.visible_indices = []
@@ -123,47 +174,54 @@ class Pane(tk.Frame):
         self.tab_states = [{'id': uuid.uuid4().hex, 'path': Path(start), 'selected': None, 'name': None, 'pinned': False}]
         self.tab_index = 0
         self.tab_switching = False
-        header = tk.Frame(self, bg=PANEL); header.pack(fill='x', padx=12, pady=(10, 4))
-        self.title = tk.Label(header, text=side + '  文件面板', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 10, 'bold')); self.title.pack(side='left')
-        tk.Button(header, text='↑ 上一级 (Alt+↑)', command=self.up, relief='flat', bg='#263b50', fg=FG).pack(side='right')
-        tk.Button(header, text='固定当前 (Ctrl+T)', command=self.new_tab, relief='flat', bg='#263b50', fg=FG).pack(side='right', padx=3)
-        tk.Button(header, text='关闭标签 (Ctrl+W)', command=self.close_tab, relief='flat', bg='#263b50', fg=FG).pack(side='right')
-        drive_row = tk.Frame(self, bg=PANEL); drive_row.pack(fill='x', padx=12, pady=(0, 4))
+        header = FlowRow(self, bg=PANEL); header.pack(fill='x', padx=8, pady=(7, 3))
+        self.title = header.add(tk.Label(header, text=side + '  文件面板', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 10, 'bold'), padx=4))
+        header.add(tk.Button(header, text='↑ 上级 (Alt+↑)', command=self.up, relief='flat', bg='#263b50', fg=FG))
+        tab_actions = tk.Menubutton(header, text='标签 ▾', relief='flat', bg='#263b50', fg=FG, takefocus=True)
+        tab_menu = tk.Menu(tab_actions, tearoff=False)
+        tab_menu.add_command(label='固定当前 (Ctrl+T)', command=self.new_tab)
+        tab_menu.add_command(label='关闭标签 (Ctrl+W)', command=self.close_tab)
+        tab_menu.configure(postcommand=lambda: [tab_menu.entryconfigure(i, label=self.app.shortcut_text(label)) for i, label in enumerate(('固定当前 (Ctrl+T)', '关闭标签 (Ctrl+W)'))])
+        tab_actions.configure(menu=tab_menu)
+        header.add(tab_actions)
+        drive_row = tk.Frame(self, bg=PANEL); drive_row.pack(fill='x', padx=8, pady=(0, 3))
         tk.Label(drive_row, text='盘符 (Alt+D)', bg=PANEL, fg=MUTED).pack(side='left')
-        self.drive = ttk.Combobox(drive_row, state='readonly', width=18, values=self.available_drives(), style='File.TCombobox')
+        self.drive = ttk.Combobox(drive_row, state='readonly', width=12, values=self.available_drives(), style='File.TCombobox')
         self.drive.pack(side='left', padx=6); self.drive.bind('<<ComboboxSelected>>', self.choose_drive)
         self.drive.bind('<FocusIn>', self.activate)
         self.tab_bar = ttk.Notebook(self, height=1, style='File.TNotebook')
-        self.tab_bar.pack(fill='x', padx=12)
+        self.tab_bar.pack(fill='x', padx=8)
         self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(Path(start)))
         self.tab_bar.bind('<<NotebookTabChanged>>', self.change_tab)
         self.path = tk.StringVar(value=str(start))
         self.path_entry = tk.Entry(self, textvariable=self.path, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat', font=('Microsoft YaHei UI', 10))
-        self.path_entry.pack(fill='x', padx=12, ipady=6); self.path_entry.bind('<Return>', lambda e: self.navigate(self.path.get()))
+        self.path_entry.pack(fill='x', padx=8, ipady=4); self.path_entry.bind('<Return>', lambda e: self.navigate(self.path.get()))
         self.path_entry.bind('<FocusIn>', self.activate)
         self.error_text = tk.StringVar(value='')
         tk.Label(self, textvariable=self.error_text, bg=PANEL, fg='#ffb4a9', anchor='w', wraplength=400).pack(fill='x', padx=12)
-        tk.Label(self, text='名称                                    类型', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=14, pady=(10,3))
-        area = tk.Frame(self, bg=PANEL); area.pack(fill='both', expand=True, padx=12)
+        area = tk.Frame(self, bg=PANEL); area.pack(fill='both', expand=True, padx=8)
         self.list = tk.Listbox(area, bg='#111e2d', fg=FG, selectbackground='#24596a', selectforeground='white', activestyle='none', relief='flat', font=('Microsoft YaHei UI', 10), exportselection=False)
         bar = ttk.Scrollbar(area, orient='vertical', command=self.list.yview, style='File.Vertical.TScrollbar'); self.list.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); self.list.pack(fill='both', expand=True)
         self.list.bind('<FocusIn>', self.activate); self.list.bind('<Button-1>', self.activate)
         self.list.bind('<Double-Button-1>', self.open_selected); self.list.bind('<Return>', self.open_selected)
+        # An explicit widget-level binding wins over generic KeyPress, the Tk
+        # class bindings and the root's read-view Backspace handler.
+        self.list.bind('<BackSpace>', self.on_list_backspace)
         self.list.bind('<KeyPress>', self.on_list_key)
         self.list.bind('<<ListboxSelect>>', self.selection_changed)
         self.list.bind('<ButtonRelease-1>', self.selection_changed)
         self.list.bind('<Button-3>', self.context_click)
-        bottom = tk.Frame(self, bg=PANEL); bottom.pack(fill='x', padx=12, pady=10)
-        tk.Label(bottom, text='定位 Ctrl+F · Esc 返回列表', bg=PANEL, fg=MUTED).pack(side='left')
+        bottom = tk.Frame(self, bg=PANEL); bottom.pack(side='bottom', fill='x', padx=8, pady=(3, 3), before=area)
+        self.count = tk.Label(drive_row, text='', fg=MUTED, bg=PANEL); self.count.pack(side='right')
+        search_row = tk.Frame(bottom, bg=PANEL); search_row.pack(fill='x')
         self.query = tk.StringVar(); self.query.trace_add('write', self.on_query)
-        self.search = tk.Entry(bottom, textvariable=self.query, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat')
-        self.search.pack(side='left', fill='x', expand=True, padx=7, ipady=4)
+        self.search = tk.Entry(search_row, textvariable=self.query, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat')
+        self.search.pack(side='left', fill='x', expand=True, padx=(0, 3), ipady=2)
         self.search.bind('<FocusIn>', self.activate)
         self.search.bind('<Escape>', self.clear_search); self.search.bind('<Return>', self.open_selected)
         self.search.bind('<Down>', lambda e: self.move_match(1)); self.search.bind('<Up>', lambda e: self.move_match(-1))
-        self.filter_button = tk.Button(bottom, text='过滤 (Ctrl+S)', command=self.toggle_filter, relief='flat', bg='#263b50', fg=FG)
-        self.filter_button.pack(side='left', padx=3)
-        self.count = tk.Label(bottom, text='', fg=MUTED, bg=PANEL, width=12); self.count.pack(side='right')
+        self.filter_button = tk.Button(search_row, text='过滤 (Ctrl+S)', command=self.toggle_filter, relief='flat', bg='#263b50', fg=FG)
+        self.filter_button.pack(side='right', before=self.search)
         self.navigate(start)
 
     def activate(self, event=None):
@@ -407,6 +465,14 @@ class Pane(tk.Frame):
                 self.app.open_file(item.path)
         return 'break'
 
+    def on_list_backspace(self, event):
+        # Lock/extended Windows state bits are not editing modifiers.  Do not
+        # turn an ordinary Backspace into a no-op when such bits are present.
+        if event.state & (0x1 | 0x4 | 0x8):
+            return 'break'
+        self.up()
+        return 'break'
+
     def on_list_key(self, event):
         if event.keysym == 'Escape':
             return self.clear_search(event)
@@ -592,6 +658,8 @@ class App:
         self.focus_mode = False
         self.closed = False
         self.root = root; root.title('高效文件管理器'); root.geometry('1200x760'); root.minsize(760, 500); root.configure(bg=BG)
+        self._workspace_zoom_factor = 1.0
+        root.bind('<Configure>', self._workspace_min_size, add='+')
         # Resolve from the source tree, independent of the launcher's cwd.
         icon_path = Path(__file__).resolve().parent / 'assets' / 'app-v3.ico'
         if icon_path.is_file():
@@ -605,29 +673,33 @@ class App:
         self.status = tk.StringVar(value='只读原型')
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.poll_job = root.after(30, self.poll_results)
-        top = tk.Frame(root, bg=BG); top.pack(fill='x', padx=12, pady=(8, 4))
+        top = FlowRow(root, bg=BG); top.pack(fill='x', padx=10, pady=(7, 4))
         self.toolbar = top
         self.comparison_status = tk.StringVar(value='比较：未选择')
         self.mode_button = tk.Button(top, text='单栏预览 (Ctrl+M)', command=self.mode_button_action, bg='#24596a', fg=FG, relief='flat', padx=9, pady=4)
-        self.mode_button.pack(side='left', padx=(0, 8))
+        top.add(self.mode_button)
         self.switch_button = tk.Button(top, text='切换栏 (Tab / F4)', command=self.switch_active_button, bg='#263b50', fg=FG, relief='flat', padx=9, pady=4)
-        self.switch_button.pack(side='left', padx=(0, 12))
-        tk.Label(top, text='高效文件管理器', bg=BG, fg=FG, font=('Microsoft YaHei UI', 12, 'bold')).pack(side='left')
-        tk.Button(top, text='设置 (F1)', command=self.open_settings, bg='#263b50', fg=FG, relief='flat').pack(side='right', padx=(8, 0))
+        top.add(self.switch_button)
+        top.add(tk.Button(top, text='设置 (F1)', command=self.open_settings, bg='#263b50', fg=FG, relief='flat', padx=8, pady=4))
         self.theme_var = tk.StringVar(value=self.theme_name)
+        top.add(tk.Label(top, text='配色 (Alt+H)', bg=BG, fg=MUTED, padx=4))
         self.theme_selector = ttk.Combobox(top, textvariable=self.theme_var, state='readonly', width=7,
                                            values=tuple(THEMES), style='File.TCombobox')
-        self.theme_selector.pack(side='right')
+        top.add(self.theme_selector)
         self.theme_selector.bind('<<ComboboxSelected>>', self.on_theme_chosen)
-        tk.Label(top, text='配色 (Alt+H)', bg=BG, fg=MUTED).pack(side='right', padx=(8, 6))
-        actions = tk.Frame(root, bg=BG); actions.pack(fill='x', padx=12, pady=(0, 4))
+        actions = FlowRow(root, bg=BG); actions.pack(fill='x', padx=10, pady=(0, 4))
         for label, action in [('复制至另一侧 F5', 'copy'), ('移动至另一侧 F6', 'move')]:
-            tk.Button(actions, text=label, command=lambda a=action: self.operate_active(a), bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
-        tk.Button(actions, text='比较第一项 Ctrl+Shift+1', command=self.compare_choose, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
-        tk.Button(actions, text='比较第二项 Ctrl+Shift+2', command=self.compare_second, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
-        tk.Button(actions, text='取消比较 Ctrl+Shift+0', command=self.compare_clear, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
-        tk.Button(actions, text='适配插件 (Ctrl+P)', command=self.run_plugin, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
-        self.body = tk.Frame(root, bg=BG); self.body.pack(fill='both', expand=True, padx=12, pady=4)
+            actions.add(tk.Button(actions, text=label, command=lambda a=action: self.operate_active(a), bg='#263b50', fg=FG, relief='flat', padx=7, pady=3))
+        compare_button = tk.Menubutton(actions, text='比较 ▾', bg='#263b50', fg=FG, relief='flat', padx=7, pady=3, takefocus=True)
+        compare_menu = tk.Menu(compare_button, tearoff=False)
+        compare_labels = ('比较第一项 Ctrl+Shift+1', '比较第二项 Ctrl+Shift+2', '取消比较 Ctrl+Shift+0')
+        for label, command in zip(compare_labels, (self.compare_choose, self.compare_second, self.compare_clear)):
+            compare_menu.add_command(label=label, command=command)
+        compare_menu.configure(postcommand=lambda: [compare_menu.entryconfigure(i, label=self.shortcut_text(label)) for i, label in enumerate(compare_labels)])
+        compare_button.configure(menu=compare_menu)
+        actions.add(compare_button)
+        actions.add(tk.Button(actions, text='适配插件 (Ctrl+P)', command=self.run_plugin, bg='#263b50', fg=FG, relief='flat', padx=7, pady=3))
+        self.body = tk.Frame(root, bg=BG); self.body.pack(fill='both', expand=True, padx=10, pady=3)
         self.panels = tk.Frame(self.body, bg=BG); self.panels.pack(fill='both', expand=True)
         self.left = Pane(self, self.panels, '左', left); self.right = Pane(self, self.panels, '右', right)
         if session_data:
@@ -636,7 +708,8 @@ class App:
         if startup_errors:
             self.status.set('；'.join(startup_errors))
         self.left.pack(side='left', fill='both', expand=True, padx=(0,5)); self.right.pack(side='left', fill='both', expand=True, padx=(5,0))
-        self.preview_frame = tk.Frame(self.panels, bg=PANEL)
+        self.preview_frame = tk.Frame(self.panels, bg=PANEL, width=1, height=1)
+        self.preview_frame.pack_propagate(False)
         self._tabular_view = None
         preview_header = tk.Frame(self.preview_frame, bg=PANEL); preview_header.pack(fill='x', padx=10, pady=7)
         self.preview_header_label = tk.Label(preview_header, text='预览 · Tab 切列表 · Alt+←/→ 选链接 · Enter 打开', bg=PANEL, fg=ACCENT, anchor='w'); self.preview_header_label.pack(side='left')
@@ -668,10 +741,12 @@ class App:
         self.notebook = ttk.Notebook(self.reading, style='File.TNotebook'); self.notebook.pack(fill='both', expand=True, padx=12, pady=(0,12))
         self.tabs = {}
         self.notebook.bind('<<NotebookTabChanged>>', self.html_tab_changed, add='+')
-        tk.Label(root, text='Ctrl+Tab 切换标签  ·  Shift+F10 右键菜单  ·  Ctrl+R 刷新  ·  Backspace / ← 上一级  ·  → 进入目录',
-                 anchor='w', bg='#0a1421', fg=MUTED, padx=18).pack(fill='x', side='bottom')
-        tk.Label(root, textvariable=self.status, anchor='w', bg='#0a1421', fg=MUTED, padx=18, pady=7).pack(fill='x', side='bottom')
-        tk.Label(root, textvariable=self.comparison_status, anchor='w', bg='#0a1421', fg=ACCENT, padx=18).pack(fill='x', side='bottom')
+        help_row = FlowRow(root, bg='#0a1421'); help_row.pack(fill='x', side='bottom')
+        for hint in ('Ctrl+Tab 标签', 'Shift+F10 右键', 'Ctrl+R 刷新', 'Ctrl+Shift+0 取消比较'):
+            help_row.add(tk.Label(help_row, text=self.shortcut_text(hint), bg='#0a1421', fg=MUTED, padx=4))
+        status_row = tk.Frame(root, bg='#0a1421'); status_row.pack(fill='x', side='bottom')
+        tk.Label(status_row, textvariable=self.comparison_status, anchor='e', bg='#0a1421', fg=ACCENT, padx=8).pack(side='right')
+        tk.Label(status_row, textvariable=self.status, anchor='w', bg='#0a1421', fg=MUTED, padx=10).pack(side='left', fill='x', expand=True)
         self.set_active(self.left); self.left.list.focus_set()
         self.apply_theme(self.theme_name, persist=False)
         if self.appearance_error:
@@ -802,6 +877,7 @@ class App:
             except tk.TclError:
                 pass
             for child in widget.winfo_children(): visit(child)
+            if isinstance(widget, FlowRow): widget._schedule_layout()
         visit(self.root)
         self.refresh_html_fixed_hints()
 
@@ -1401,7 +1477,20 @@ class App:
             result.extend(child for child in frame.winfo_children() if isinstance(child, tk.Text))
         return result
 
+    def _workspace_min_size(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
+        factor = self._workspace_zoom_factor
+        # Narrow windows wrap toolbar actions onto additional lines.
+        narrow = self.root.winfo_width() < 1000
+        screen_limit = max(500, self.root.winfo_screenheight() - 80)
+        minimum_height = min(screen_limit, 540 + max(0, round((factor - 1) * (620 if narrow else 260))))
+        if tuple(map(int, self.root.minsize())) != (760, minimum_height):
+            self.root.minsize(760, minimum_height)
+
     def refresh_zoom_images(self, factor):
+        self._workspace_zoom_factor = factor
+        self._workspace_min_size()
         # A live browser applies zoom in place, without reloading the page.
         for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
             host = getattr(widget, '_html_host', None) if widget is not None else None
