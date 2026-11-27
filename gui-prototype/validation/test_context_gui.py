@@ -28,11 +28,11 @@ class ContextProbe(unittest.TestCase):
             try:
                 with self.assertRaises(ValueError): app.context_snapshot()
                 pump(root,lambda:app.left.current_path is not None and app.right.current_path is not None)
-                app.set_active(app.left);app.left.list.selection_set(0); old=app.context_snapshot()
+                app.set_active(app.left);app.left.list.selection_set(1); old=app.context_snapshot()
                 expected_left={'active_side':'left','source_dir':str(left),'target_dir':str(right),'selected_paths':[str(left/'左文件.txt')]}
                 self.assertEqual(old,expected_left)
                 result=plugin(old,expected_left);self.assertEqual(result.returncode,0,result.stderr);self.assertIn(b'context_lua_assertions=true',result.stdout)
-                app.set_active(app.right);app.right.list.selection_set(0); new=app.context_snapshot()
+                app.set_active(app.right);app.right.list.selection_set(1); new=app.context_snapshot()
                 expected_right={'active_side':'right','source_dir':str(right),'target_dir':str(left),'selected_paths':[str(right/'右文件.txt')]}
                 self.assertEqual(new,expected_right);self.assertEqual(old,expected_left)
                 result=plugin(new,expected_right);self.assertEqual(result.returncode,0,result.stderr)

@@ -1,6 +1,8 @@
 """Read-only file access and navigation for the GUI experiment."""
 from dataclasses import dataclass
 from pathlib import Path
+from functools import lru_cache
+from pypinyin import Style, lazy_pinyin
 
 MAX_PREVIEW_BYTES = 2 * 1024 * 1024
 
@@ -21,11 +23,26 @@ def list_directory(path):
     return folder, sorted(entries, key=lambda x: (not x.is_dir, x.name.casefold()))
 
 
+@lru_cache(maxsize=50000)
+def _pinyin_forms(name):
+    # Context-sensitive readings support ordinary full pinyin and initials.
+    full = lazy_pinyin(name, style=Style.NORMAL, errors='default')
+    initials = lazy_pinyin(name, style=Style.FIRST_LETTER, errors='default')
+    return ''.join(full).casefold(), ''.join(initials).casefold()
+
+
 def locate(entries, query):
     needle = query.casefold()
     if not needle:
         return []
-    return [i for i, item in enumerate(entries) if needle in item.name.casefold()]
+    use_pinyin = needle.isascii() and any(c.isalpha() for c in needle)
+    matches = []
+    for i, item in enumerate(entries):
+        if needle in item.name.casefold():
+            matches.append(i)
+        elif use_pinyin and any(needle in form for form in _pinyin_forms(item.name)):
+            matches.append(i)
+    return matches
 
 
 def read_preview(path):

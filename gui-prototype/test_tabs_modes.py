@@ -63,10 +63,10 @@ class TabsModesTests(unittest.TestCase):
 
     def test_two_sides_preserve_path_and_selection(self):
         left, right = self.app.left, self.app.right
-        left.list.selection_set(0)
+        left.list.selection_set(1)
         left.new_tab(self.other)
         pump(self.root, lambda: left.tab_index == 1 and left.current_path == self.other)
-        left.list.selection_set(0)
+        left.list.selection_set(1)
         self.select_tab(left, 0, self.left)
         self.assertEqual(left.selected().name, '甲.py')
         self.select_tab(left, 1, self.other)
@@ -111,7 +111,7 @@ class TabsModesTests(unittest.TestCase):
     def test_mode_switch_keeps_context_and_preview(self):
         left = self.app.left
         self.app.set_active(left)
-        left.list.selection_set(0)
+        left.list.selection_set(1)
         self.app.toggle_focus_mode()
         self.assertTrue(self.app.focus_mode)
         self.app.update_preview(left)
@@ -132,7 +132,7 @@ class TabsModesTests(unittest.TestCase):
         self.assertNotEqual(entry_icon(Entry('x.png', self.base/'x.png', False)), entry_icon(Entry('x.zip', self.base/'x.zip', False)))
         hits = []
         with patch.object(self.app, 'show_context_menu', side_effect=lambda owner,item,event: hits.append((owner,item))):
-            with patch.object(pane.list, 'nearest', return_value=0), patch.object(pane.list, 'bbox', return_value=(0, 0, 100, 20)):
+            with patch.object(pane.list, 'nearest', return_value=1), patch.object(pane.list, 'bbox', return_value=(0, 0, 100, 20)):
                 pane.context_click(SimpleNamespace(y=5))
                 self.assertIs(hits[-1][0], pane)
                 self.assertEqual(hits[-1][1].name, '甲.py')

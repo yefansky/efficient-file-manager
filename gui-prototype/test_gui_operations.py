@@ -32,7 +32,7 @@ class GuiOperationsTests(unittest.TestCase):
         self.source = self.left/'中文 测试.txt'; self.source.write_text('user-data',encoding='utf-8')
         self.root=tk.Tk(); self.root.withdraw(); self.app=App(self.root,self.left,self.right,LocalService())
         pump(self.root, lambda:self.app.left.current_path is not None and self.app.right.current_path is not None)
-        self.app.left.list.selection_set(0); self.app.set_active(self.app.left)
+        self.app.left.list.selection_set(1); self.app.set_active(self.app.left)
     def tearDown(self):
         if self.app.operation_running:
             with patch('app.messagebox.showerror'):
@@ -96,7 +96,7 @@ class GuiOperationsTests(unittest.TestCase):
         self.app.left.navigate(self.left)
         pump(self.root,lambda:not self.app.left.nav_pending and any(e.name==folder.name for e in self.app.left.entries))
         index=next(i for i,e in enumerate(self.app.left.entries) if e.name==folder.name)
-        self.app.left.list.selection_clear(0,'end'); self.app.left.list.selection_set(index)
+        self.app.left.list.selection_clear(0,'end'); self.app.left.list.selection_set(index + 1)
         self.app.set_active(self.app.left)
         return folder
 

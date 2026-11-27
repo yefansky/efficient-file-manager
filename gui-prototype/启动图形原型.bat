@@ -26,6 +26,10 @@ python -c "import tkinter" >nul 2>nul || (
   echo 当前 Python 缺少 Tkinter，无法启动图形界面。
   goto fail
 )
+python -c "import pypinyin, markdown_it" >nul 2>nul || (
+  echo 缺少 Python 依赖 pypinyin 或 markdown-it-py，请先在 G 盘配置。
+  goto fail
+)
 if not exist "%TEMP%" mkdir "%TEMP%" || goto fail
 if not exist "%CARGO_TARGET_DIR%" mkdir "%CARGO_TARGET_DIR%" || goto fail
 echo 正在离线构建 Yazi 文件服务，请稍候……

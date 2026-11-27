@@ -29,7 +29,7 @@ class PluginGuiTests(unittest.TestCase):
  def tearDown(self):
   self.env.stop();self.app.close();self.temp.cleanup()
  def test_cancel_select_modes_and_errors(self):
-  app=self.app; app.set_active(app.left); app.left.list.selection_set(0)
+  app=self.app; app.set_active(app.left); app.left.list.selection_set(1)
   mock=MagicMock();mock.discover.return_value=['test-plugin'];mock.run.return_value='done'
   with patch('app.PluginRunner',return_value=mock),patch('app.choose_plugin',return_value=None):
    app.run_plugin();self.assertEqual(mock.run.call_count,0)
@@ -37,7 +37,7 @@ class PluginGuiTests(unittest.TestCase):
    app.run_plugin();pump(self.root,lambda:not app.plugin_running)
    ctx=mock.run.call_args.args[1];self.assertEqual(ctx.active_side,'left');self.assertEqual(ctx.mode,'dual')
    self.assertEqual(ctx.active_tab_id,app.left.tab_states[app.left.tab_index]['id']);self.assertEqual(ctx.target_tab_id,app.right.tab_states[app.right.tab_index]['id'])
-  app.set_active(app.right);app.right.list.selection_set(0);app.toggle_focus_mode();mock.run.reset_mock()
+  app.set_active(app.right);app.right.list.selection_set(1);app.toggle_focus_mode();mock.run.reset_mock()
   with patch('app.PluginRunner',return_value=mock),patch('app.choose_plugin',return_value='test-plugin'):
    app.run_plugin();pump(self.root,lambda:not app.plugin_running)
    ctx=mock.run.call_args.args[1];self.assertEqual(ctx.active_side,'right');self.assertEqual(ctx.mode,'focus')

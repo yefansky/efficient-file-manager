@@ -85,7 +85,7 @@ class PrototypeTests(unittest.TestCase):
         root,app=self.make_app()
         try:
             self.loaded(root,app); pane=app.left
-            i=next(i for i,e in enumerate(pane.entries) if e.name=='目录'); pane.list.selection_set(i); pane.open_selected()
+            i=next(i for i,e in enumerate(pane.entries) if e.name=='目录'); pane.list.selection_set(i + 1); pane.open_selected()
             pump(root,lambda:pane.current_path==(self.left/'目录').resolve()); self.assertEqual(app.right.current_path,self.right.resolve())
             pane.up(); pump(root,lambda:pane.current_path==self.left.resolve()); app.open_file(self.left/'missing.txt')
             self.assertIn('无法阅读',app.status.get()); self.assertEqual(len(app.notebook.tabs()),0)

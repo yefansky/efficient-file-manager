@@ -15,6 +15,7 @@ from context_menu import ContextMenu, ComparisonSelection, ExternalToolError
 from plugin_context.contract import PluginContext
 from plugin_context.runner import PluginRunner, PluginError
 from session_store import SessionStore, SessionError
+from markdown_preview import markdown_segments, render_markdown
 
 BG = '#101a2a'
 PANEL = '#18273a'
@@ -55,6 +56,10 @@ class Pane(tk.Frame):
         super().__init__(parent, bg=PANEL, highlightthickness=2, highlightbackground=PANEL)
         self.app, self.side = app, side
         self.entries, self.matches, self.match_index = [], [], 0
+        self.visible_indices = []
+        self.filter_active = False
+        self.search_generation = 0
+        self.search_pending = False
         self.current_path = None
         self.path_error = None
         self.nav_generation = 0
@@ -93,13 +98,15 @@ class Pane(tk.Frame):
         self.list.bind('<ButtonRelease-1>', self.selection_changed)
         self.list.bind('<Button-3>', self.context_click)
         bottom = tk.Frame(self, bg=PANEL); bottom.pack(fill='x', padx=12, pady=10)
-        tk.Label(bottom, text='定位', bg=PANEL, fg=MUTED).pack(side='left')
+        tk.Label(bottom, text='定位（拼音/首字母）', bg=PANEL, fg=MUTED).pack(side='left')
         self.query = tk.StringVar(); self.query.trace_add('write', self.on_query)
         self.search = tk.Entry(bottom, textvariable=self.query, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat')
         self.search.pack(side='left', fill='x', expand=True, padx=7, ipady=4)
         self.search.bind('<FocusIn>', self.activate)
         self.search.bind('<Escape>', self.clear_search); self.search.bind('<Return>', self.open_selected)
         self.search.bind('<Down>', lambda e: self.move_match(1)); self.search.bind('<Up>', lambda e: self.move_match(-1))
+        self.filter_button = tk.Button(bottom, text='过滤 (Ctrl+S)', command=self.toggle_filter, relief='flat', bg='#263b50', fg=FG)
+        self.filter_button.pack(side='left', padx=3)
         self.count = tk.Label(bottom, text='', fg=MUTED, bg=PANEL, width=12); self.count.pack(side='right')
         self.navigate(start)
 
@@ -131,17 +138,19 @@ class Pane(tk.Frame):
         resolved, entries = result
         self.path_error = None
         self.error_text.set('')
-        self.current_path = resolved; self.path.set(str(resolved)); self.entries = entries; self.list.delete(0, 'end')
+        self.current_path = resolved; self.path.set(str(resolved)); self.entries = entries
         self.tab_states[self.tab_index]['path'] = resolved
         self.tab_bar.tab(self.tab_index, text=self.tab_states[self.tab_index].get('name') or self.tab_label(resolved))
-        for item in entries:
-            self.list.insert('end', f'{entry_icon(item)}  {item.name}')
+        self.filter_active = False
+        self.filter_button.config(text='过滤 (Ctrl+S)')
+        self.visible_indices = list(range(len(entries)))
+        self.render_entries()
         self.query.set('')
         saved = self.tab_states[self.tab_index].get('selected')
         if saved is not None:
             for index, entry in enumerate(self.entries):
                 if str(entry.path) == saved:
-                    self.list.selection_set(index); self.list.activate(index); self.list.see(index); break
+                    self.list.selection_set(index + 1); self.list.activate(index + 1); self.list.see(index + 1); break
         self.app.status.set(f'{self.side}侧：{resolved} · {len(entries)} 项（Yazi）')
         self.selection_changed()
         self.app.schedule_session_save()
@@ -204,6 +213,7 @@ class Pane(tk.Frame):
         self.current_path = None
         self.path_error = None
         self.entries = []
+        self.visible_indices = []
         self.list.delete(0, 'end')
         self.query.set('')
         self.path.set(str(self.tab_states[index]['path']))
@@ -223,13 +233,17 @@ class Pane(tk.Frame):
 
     def context_click(self, event):
         self.activate()
+        if self.search_pending:
+            self.app.status.set('搜索仍在进行，请稍候')
+            return 'break'
         index = self.list.nearest(event.y)
-        bounds = self.list.bbox(index) if self.entries else None
+        bounds = self.list.bbox(index) if self.list.size() else None
         item = None
         if bounds and bounds[1] <= event.y < bounds[1] + bounds[3]:
             if not self.list.selection_includes(index):
                 self.list.selection_clear(0, 'end'); self.list.selection_set(index); self.list.activate(index)
-            item = self.entries[index]
+            if index > 0 and index - 1 < len(self.visible_indices):
+                item = self.entries[self.visible_indices[index - 1]]
         if hasattr(self.app, 'show_context_menu'):
             self.app.show_context_menu(self, item, event)
         return 'break'
@@ -239,13 +253,24 @@ class Pane(tk.Frame):
             self.app.update_preview(self)
 
     def up(self):
-        self.navigate(self.current_path.parent if self.current_path else Path(self.path.get()).parent)
+        current = self.current_path
+        if current is None or self.nav_pending:
+            return
+        parent = current.parent
+        if parent == current:
+            return
+        self.tab_states[self.tab_index]['selected'] = str(current)
+        self.navigate(parent)
 
     def selected(self):
         selection = self.list.curselection()
-        return self.entries[selection[0]] if selection and selection[0] < len(self.entries) else None
+        index = selection[0] - 1 if selection else -1
+        return self.entries[self.visible_indices[index]] if not self.search_pending and 0 <= index < len(self.visible_indices) else None
 
     def open_selected(self, event=None):
+        if self.list.curselection() == (0,):
+            self.up()
+            return 'break'
         item = self.selected()
         if item:
             if item.is_dir:
@@ -257,14 +282,65 @@ class Pane(tk.Frame):
     def on_list_key(self, event):
         if event.keysym == 'Escape':
             return self.clear_search(event)
+        if not (event.state & (0x1 | 0x4 | 0x8 | 0x20000)):
+            if event.keysym in ('BackSpace', 'Left'):
+                self.up()
+                return 'break'
+            if event.keysym == 'Right':
+                if self.list.curselection() == (0,):
+                    self.up()
+                    return 'break'
+                item = self.selected()
+                if item and item.is_dir:
+                    self.navigate(item.path)
+                return 'break'
         if event.char and event.char.isprintable() and not (event.state & 0x4):
             # Transfer ordinary typing to a real text input; Tk owns text input/IME.
             self.search.focus_set(); self.search.insert('end', event.char)
             return 'break'
 
     def on_query(self, *_):
-        self.matches = locate(self.entries, self.query.get()); self.match_index = 0
+        self.search_generation += 1
+        generation = self.search_generation
+        query = self.query.get()
+        self.search_pending = False
+        if len(self.entries) < 1000 or not query:
+            self.finish_search(generation, locate(self.entries, query))
+            return
+        self.search_pending = True
+        self.list.selection_clear(0, 'end')
+        self.count.config(text='搜索中…')
+        entries = tuple(self.entries)
+        def work():
+            self.app.search_results.put((self, generation, locate(entries, query)))
+        threading.Thread(target=work, daemon=True, name=f'search-{self.side}-{generation}').start()
+
+    def finish_search(self, generation, matches):
+        if generation != self.search_generation:
+            return
+        self.search_pending = False
+        self.matches = matches
+        self.match_index = 0
+        if self.filter_active:
+            self.visible_indices = list(matches) if self.query.get() else list(range(len(self.entries)))
+            self.render_entries()
         self.highlight_match()
+
+    def render_entries(self):
+        self.list.delete(0, 'end')
+        self.list.insert('end', '↰  ..  上一级')
+        for index in self.visible_indices:
+            item = self.entries[index]
+            self.list.insert('end', f'{entry_icon(item)}  {item.name}')
+
+    def toggle_filter(self, event=None):
+        self.filter_active = not self.filter_active
+        self.filter_button.config(text=('显示全部 (Ctrl+S)' if self.filter_active else '过滤 (Ctrl+S)'))
+        if not self.search_pending:
+            self.visible_indices = list(self.matches) if self.filter_active and self.query.get() else list(range(len(self.entries)))
+            self.render_entries()
+            self.highlight_match()
+        return 'break'
 
     def highlight_match(self):
         query = self.query.get()
@@ -274,7 +350,9 @@ class Pane(tk.Frame):
         self.list.selection_clear(0, 'end')
         if self.matches:
             index = self.matches[self.match_index]
-            self.list.selection_set(index); self.list.activate(index); self.list.see(index)
+            if index in self.visible_indices:
+                row = self.visible_indices.index(index) + 1
+                self.list.selection_set(row); self.list.activate(row); self.list.see(row)
 
     def move_match(self, delta):
         if self.matches:
@@ -289,6 +367,7 @@ class App:
         executable = os.environ.get('YAZI_GUI_BRIDGE', '')
         self.service = service or YaziDirectoryService(executable)
         self.results = queue.Queue()
+        self.search_results = queue.Queue()
         self.operation_results = queue.Queue()
         self.operation_running = False
         self.comparison = ComparisonSelection()
@@ -342,7 +421,7 @@ class App:
             self.status.set('；'.join(startup_errors))
         self.left.pack(side='left', fill='both', expand=True, padx=(0,5)); self.right.pack(side='left', fill='both', expand=True, padx=(5,0))
         self.preview_frame = tk.Frame(self.panels, bg=PANEL)
-        tk.Label(self.preview_frame, text='预览 · 只读文本（非完整 Yazi 预览）', bg=PANEL, fg=ACCENT, anchor='w').pack(fill='x', padx=10, pady=7)
+        tk.Label(self.preview_frame, text='预览 · 只读文本 / Markdown', bg=PANEL, fg=ACCENT, anchor='w').pack(fill='x', padx=10, pady=7)
         self.preview = tk.Text(self.preview_frame, wrap='none', bg='#111e2d', fg=FG, state='disabled')
         preview_y = ttk.Scrollbar(self.preview_frame, orient='vertical', command=self.preview.yview)
         preview_x = ttk.Scrollbar(self.preview_frame, orient='horizontal', command=self.preview.xview)
@@ -373,6 +452,7 @@ class App:
         root.bind('<Control-Shift-at>', lambda e: self.compare_second())
         root.bind('<Control-r>', lambda e: self.refresh_pane(self.active))
         root.bind('<Control-p>', lambda e: self.run_plugin())
+        root.bind('<Control-s>', self.filter_shortcut)
 
     def submit_navigation(self, pane, generation, path):
         def work():
@@ -394,11 +474,17 @@ class App:
             pane.finish_navigation(generation, result, error)
         while True:
             try:
-                generation, value = self.preview_results.get_nowait()
+                pane, generation, matches = self.search_results.get_nowait()
+            except queue.Empty:
+                break
+            pane.finish_search(generation, matches)
+        while True:
+            try:
+                generation, value, segments = self.preview_results.get_nowait()
             except queue.Empty:
                 break
             if generation == self.preview_generation and self.focus_mode:
-                self.set_preview(value)
+                self.set_preview(value, segments)
         while True:
             try:
                 ok, text, source_pane, source_dir, target_pane, target_dir = self.operation_results.get_nowait()
@@ -519,9 +605,13 @@ class App:
         self.active.drive.focus_set()
         return 'break'
 
-    def set_preview(self, value):
+    def set_preview(self, value, segments=None):
         self.preview.config(state='normal'); self.preview.delete('1.0', 'end')
-        self.preview.insert('1.0', value); self.preview.config(state='disabled')
+        self.preview.configure(wrap='word' if segments is not None else 'none')
+        self.preview.insert('1.0', value)
+        if segments is not None:
+            render_markdown(self.preview, segments)
+        self.preview.config(state='disabled')
 
     def update_preview(self, pane):
         if not self.focus_mode or pane is not self.active or not hasattr(self, 'preview'):
@@ -539,10 +629,13 @@ class App:
         def work():
             try:
                 text, encoding = read_preview(item.path)
-                value = f'{item.path}  ·  {encoding}  ·  只读\n\n{text}'
+                is_markdown = item.path.suffix.casefold() in ('.md', '.markdown')
+                segments = markdown_segments(text) if is_markdown else None
+                value = f'{item.path}  ·  {encoding}  ·  只读\n\n' + ('' if is_markdown else text)
             except (OSError, ValueError) as exc:
                 value = f'无法预览：{exc}'
-            self.preview_results.put((generation, value))
+                segments = None
+            self.preview_results.put((generation, value, segments))
         threading.Thread(target=work, daemon=True, name=f'preview-{generation}').start()
 
     def context_snapshot(self):
@@ -563,6 +656,10 @@ class App:
         if pane.current_path is not None and not pane.nav_pending:
             pane.navigate(pane.current_path)
         return 'break'
+
+    def filter_shortcut(self, event):
+        if event.widget in (self.active.list, self.active.search):
+            return self.active.toggle_filter()
 
     def run_plugin(self):
         if self.plugin_running:
@@ -722,7 +819,12 @@ class App:
         tk.Label(frame, text=f'{path}   ·   {encoding}   ·   只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
         text = tk.Text(frame, wrap='none', bg='#111e2d', fg=FG, insertbackground=FG, relief='flat', font=('Consolas', 11))
         bar = ttk.Scrollbar(frame, orient='vertical', command=text.yview); text.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); text.pack(fill='both', expand=True)
-        text.insert('1.0', content); text.configure(state='disabled')
+        if path.suffix.casefold() in ('.md', '.markdown'):
+            text.configure(wrap='word')
+            render_markdown(text, markdown_segments(content))
+        else:
+            text.insert('1.0', content)
+        text.configure(state='disabled')
         self.notebook.add(frame, text=path.name); self.tabs[key] = frame; self.notebook.select(frame)
         self.status.set(f'只读打开：{path}'); self.show_reading()
 
