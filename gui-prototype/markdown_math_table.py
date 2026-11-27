@@ -236,7 +236,7 @@ def extract_table(tokens, start: int):
     raise RichMarkdownError('表格未结束')
 
 
-def insert_table(text_widget: tk.Text, rows, max_width: int = 640):
+def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None):
     """Embed readable cells in Text; a horizontal scrollbar handles wide tables.
 
     The returned outer frame is parented to text_widget and must not be destroyed
@@ -250,13 +250,15 @@ def insert_table(text_widget: tk.Text, rows, max_width: int = 640):
     if len(rows) * columns > 400: raise RichMarkdownError('表格单元格超过 400，暂不渲染')
     if any(not isinstance(cell, str) or len(cell) > MAX_CELL_CHARS for row in rows for cell in row):
         raise RichMarkdownError('表格单元格不合法')
-    outer = tk.Frame(text_widget, bg='#18273a')
-    canvas = tk.Canvas(outer, bg='#18273a', highlightthickness=0, width=max_width, height=40)
-    scroll = ttk.Scrollbar(outer, orient='horizontal', command=canvas.xview)
+    from themes import THEMES, DEFAULT_THEME
+    p = palette or THEMES[DEFAULT_THEME]
+    outer = tk.Frame(text_widget, bg=p['surface'])
+    canvas = tk.Canvas(outer, bg=p['surface'], highlightthickness=0, width=max_width, height=40)
+    scroll = ttk.Scrollbar(outer, orient='horizontal', command=canvas.xview, style='File.Horizontal.TScrollbar')
     canvas.configure(xscrollcommand=scroll.set)
     canvas.pack(side='top', fill='x', expand=True)
     scroll.pack(side='bottom', fill='x')
-    grid = tk.Frame(canvas, bg='#42566a')
+    grid = tk.Frame(canvas, bg=p['border'])
     canvas.create_window(0, 0, anchor='nw', window=grid)
     font = tkfont.Font(root=text_widget, family='Microsoft YaHei UI', size=10)
     widths = []
@@ -267,7 +269,7 @@ def insert_table(text_widget: tk.Text, rows, max_width: int = 640):
         for c in range(columns):
             value = row[c] if c < len(row) else ''
             label = tk.Label(grid, text=value, font=('Microsoft YaHei UI', 10, 'bold' if r == 0 else 'normal'),
-                             bg='#263b50' if r == 0 else '#18273a', fg='#e6edf7',
+                             bg=p['control'] if r == 0 else p['surface'], fg=p['text'],
                              anchor='nw', justify='left', padx=8, pady=5, wraplength=widths[c]-16)
             label.grid(row=r, column=c, sticky='nsew', padx=1, pady=1)
             grid.columnconfigure(c, minsize=widths[c])

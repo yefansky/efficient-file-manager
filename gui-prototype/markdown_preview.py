@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from markdown_it import MarkdownIt
-from PIL import Image, ImageTk, UnidentifiedImageError
+from PIL import Image, ImageTk, ImageOps, UnidentifiedImageError
 from markdown_math_table import extract_table, insert_table, RichMarkdownError
 
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
@@ -171,7 +171,8 @@ def prepare_markdown(source, document_path=None, cancelled=None):
                 if error or not png: raise ValueError(error or '公式结果为空')
                 with Image.open(io.BytesIO(png)) as obj:
                     obj.thumbnail((1100, 800)); image = obj.convert('RGBA').copy()
-            prepared.append({'kind':'image', 'image':image, 'block':kind in ('__mermaid__','__formula_block__')})
+            prepared.append({'kind':'image', 'image':image, 'block':kind in ('__mermaid__','__formula_block__'),
+                             'role':'formula' if kind in ('__formula_inline__','__formula_block__') else 'graphic'})
         except Exception as exc:
             label = {'__image__':'图片', '__mermaid__':'Mermaid', '__formula_inline__':'公式', '__formula_block__':'公式'}[kind]
             original = f'{tags[2]}（{tags[1]}）' if kind == '__image__' else text
@@ -193,26 +194,31 @@ def text_while_loading(source):
     return output
 
 
-def render_markdown(widget, segments):
+def render_markdown(widget, segments, palette=None):
     """Apply prepared blocks to Tk on its owning thread."""
     for window in getattr(widget, '_rich_windows', []):
         if window.winfo_exists(): window.destroy()
     widget._rich_windows = []
     widget._rich_images = []
+    from themes import THEMES, DEFAULT_THEME
+    p = palette or THEMES[DEFAULT_THEME]
     for level, size in enumerate((21, 18, 16, 14, 13, 12), 1):
-        widget.tag_configure(f'h{level}', font=('Microsoft YaHei UI', size, 'bold'), foreground='#50c9bb', spacing1=8)
+        widget.tag_configure(f'h{level}', font=('Microsoft YaHei UI', size, 'bold'), foreground=p['text'], spacing1=8)
     widget.tag_configure('strong', font=('Microsoft YaHei UI', 10, 'bold'))
     widget.tag_configure('em', font=('Microsoft YaHei UI', 10, 'italic'))
-    widget.tag_configure('code', font=('Consolas', 10), foreground='#f4d49b')
-    widget.tag_configure('codeblock', font=('Consolas', 10), background='#203249', lmargin1=12, lmargin2=12)
-    widget.tag_configure('quote', foreground='#9bacbf', lmargin1=16, lmargin2=16)
-    widget.tag_configure('link', foreground='#8acbff', underline=True)
+    widget.tag_configure('code', font=('Consolas', 10), foreground=p['code'])
+    widget.tag_configure('codeblock', font=('Consolas', 10), background=p['codeblock'], lmargin1=12, lmargin2=12)
+    widget.tag_configure('quote', foreground=p['muted'], lmargin1=16, lmargin2=16)
+    widget.tag_configure('link', foreground=p['link'], underline=True)
     width = widget.winfo_width()
     content_width = max(240, min(1100, width - 32)) if width > 1 else 640
     for block in segments:
         if isinstance(block, dict) and block['kind'] == 'image':
             if block.get('block'): widget.insert('end', '\n')
             image = block['image']
+            if block.get('role') == 'formula':
+                mask = image.convert('L').point(lambda value: max(0, min(255, (value - 33) * 255 // 192)))
+                image = ImageOps.colorize(mask, black=p['field'], white=p['text'])
             if image.width > content_width:
                 image = image.copy()
                 image.thumbnail((content_width, 1600))
@@ -221,7 +227,7 @@ def render_markdown(widget, segments):
             widget.image_create('end', image=photo, padx=3, pady=3)
             if block.get('block'): widget.insert('end', '\n')
         elif isinstance(block, dict) and block['kind'] == 'table':
-            try: widget._rich_windows.append(insert_table(widget, block['rows'], max_width=content_width))
+            try: widget._rich_windows.append(insert_table(widget, block['rows'], max_width=content_width, palette=p))
             except (ValueError, RichMarkdownError) as exc:
                 widget.insert('end', f'[表格无法渲染：{exc}]\n', ('code',))
                 for row in block['rows']: widget.insert('end', ' | '.join(row) + '\n')

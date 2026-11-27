@@ -16,6 +16,7 @@ from plugin_context.contract import PluginContext
 from plugin_context.runner import PluginRunner, PluginError
 from session_store import SessionStore, SessionError
 from markdown_preview import markdown_segments, prepare_markdown, text_while_loading, render_markdown
+from themes import THEMES, DEFAULT_THEME, BASE_ROLES, load_preference, save_preference
 
 BG = '#101a2a'
 PANEL = '#18273a'
@@ -23,27 +24,36 @@ FG = '#e6edf7'
 MUTED = '#9bacbf'
 ACCENT = '#50c9bb'
 
-def configure_workspace_style(root):
+def configure_workspace_style(root, palette=None):
     """One compact visual language for directory and reading tabs."""
     style = ttk.Style(root)
-    style.theme_use('clam')
-    style.configure('File.TNotebook', background=BG, borderwidth=0, tabmargins=(2, 4, 2, 0))
-    style.configure('File.TNotebook.Tab', background='#26394c', foreground='#c4d2df',
+    if style.theme_use() != 'clam':
+        style.theme_use('clam')
+    p = palette or THEMES[DEFAULT_THEME]
+    style.configure('File.TNotebook', background=p['page'], borderwidth=0, tabmargins=(2, 4, 2, 0))
+    style.configure('File.TNotebook.Tab', background=p['tab'], foreground=p['tab_text'],
                     padding=(14, 7), borderwidth=1, relief='solid', font=('Microsoft YaHei UI', 10))
     style.map('File.TNotebook.Tab',
-              background=[('selected', PANEL), ('active', '#324b5d')],
-              foreground=[('selected', '#ffffff'), ('active', '#ffffff')],
-              bordercolor=[('selected', ACCENT), ('!selected', '#43566a')],
-              lightcolor=[('selected', ACCENT), ('!selected', '#43566a')],
-              darkcolor=[('selected', PANEL), ('!selected', '#43566a')],
+              background=[('selected', p['surface']), ('active', p['hover'])],
+              foreground=[('selected', p['text']), ('active', p['text'])],
+              bordercolor=[('selected', p['accent']), ('!selected', p['border'])],
+              lightcolor=[('selected', p['accent']), ('!selected', p['border'])],
+              darkcolor=[('selected', p['surface']), ('!selected', p['border'])],
               font=[('selected', ('Microsoft YaHei UI', 10, 'bold'))])
+    style.configure('File.TCombobox', fieldbackground=p['field'], background=p['control'],
+                    foreground=p['text'], arrowcolor=p['text'], bordercolor=p['border'])
+    style.map('File.TCombobox', fieldbackground=[('readonly', p['field'])],
+              foreground=[('readonly', p['text'])], selectbackground=[('readonly', p['field'])],
+              selectforeground=[('readonly', p['text'])])
+    style.configure('File.Vertical.TScrollbar', background=p['control'], troughcolor=p['field'], bordercolor=p['surface'], arrowcolor=p['text'])
+    style.configure('File.Horizontal.TScrollbar', background=p['control'], troughcolor=p['field'], bordercolor=p['surface'], arrowcolor=p['text'])
     return style
 
 # Stable, cached text icons; no per-file Windows shell icon extraction.
-ICON_BY_SUFFIX = {**dict.fromkeys(('.py','.rs','.js','.ts','.tsx','.jsx','.c','.cpp','.h','.cs','.java','.lua','.go','.sh','.ps1','.bat','.html','.css','.json','.toml','.yaml','.yml'), '◇ 代码'), **dict.fromkeys(('.txt','.md','.log','.ini','.csv'), '▤ 文本'), **dict.fromkeys(('.png','.jpg','.jpeg','.gif','.webp','.bmp','.svg'), '▧ 图片'), **dict.fromkeys(('.mp3','.wav','.flac','.ogg','.mp4','.mkv','.mov'), '♪ 媒体'), **dict.fromkeys(('.zip','.7z','.rar','.tar','.gz'), '▣ 压缩'), **dict.fromkeys(('.pdf','.doc','.docx','.xls','.xlsx','.ppt','.pptx'), '▥ 文档')}
+ICON_BY_SUFFIX = {**dict.fromkeys(('.py','.rs','.js','.ts','.tsx','.jsx','.c','.cpp','.h','.cs','.java','.lua','.go','.sh','.ps1','.bat','.html','.css','.json','.toml','.yaml','.yml'), '‹›'), **dict.fromkeys(('.txt','.md','.log','.ini','.csv'), '▤'), **dict.fromkeys(('.png','.jpg','.jpeg','.gif','.webp','.bmp','.svg'), '▧'), **dict.fromkeys(('.mp3','.wav','.flac','.ogg','.mp4','.mkv','.mov'), '♪'), **dict.fromkeys(('.zip','.7z','.rar','.tar','.gz'), '▣'), **dict.fromkeys(('.pdf','.doc','.docx','.xls','.xlsx','.ppt','.pptx'), '▥')}
 
 def entry_icon(item):
-    return '▸ 文件夹' if item.is_dir else ICON_BY_SUFFIX.get(item.path.suffix.casefold(), '▫ 文件')
+    return '📁' if item.is_dir else ICON_BY_SUFFIX.get(item.path.suffix.casefold(), '▫')
 
 class PluginChooser(simpledialog.Dialog):
     def __init__(self, parent, names):
@@ -90,7 +100,7 @@ class Pane(tk.Frame):
         tk.Button(header, text='关闭标签 (Ctrl+W)', command=self.close_tab, relief='flat', bg='#263b50', fg=FG).pack(side='right')
         drive_row = tk.Frame(self, bg=PANEL); drive_row.pack(fill='x', padx=12, pady=(0, 4))
         tk.Label(drive_row, text='盘符 (Alt+D)', bg=PANEL, fg=MUTED).pack(side='left')
-        self.drive = ttk.Combobox(drive_row, state='readonly', width=25, values=self.available_drives())
+        self.drive = ttk.Combobox(drive_row, state='readonly', width=18, values=self.available_drives(), style='File.TCombobox')
         self.drive.pack(side='left', padx=6); self.drive.bind('<<ComboboxSelected>>', self.choose_drive)
         self.drive.bind('<FocusIn>', self.activate)
         self.tab_bar = ttk.Notebook(self, height=1, style='File.TNotebook')
@@ -106,7 +116,7 @@ class Pane(tk.Frame):
         tk.Label(self, text='名称                                    类型', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=14, pady=(10,3))
         area = tk.Frame(self, bg=PANEL); area.pack(fill='both', expand=True, padx=12)
         self.list = tk.Listbox(area, bg='#111e2d', fg=FG, selectbackground='#24596a', selectforeground='white', activestyle='none', relief='flat', font=('Microsoft YaHei UI', 10), exportselection=False)
-        bar = ttk.Scrollbar(area, orient='vertical', command=self.list.yview); self.list.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); self.list.pack(fill='both', expand=True)
+        bar = ttk.Scrollbar(area, orient='vertical', command=self.list.yview, style='File.Vertical.TScrollbar'); self.list.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); self.list.pack(fill='both', expand=True)
         self.list.bind('<FocusIn>', self.activate); self.list.bind('<Button-1>', self.activate)
         self.list.bind('<Double-Button-1>', self.open_selected); self.list.bind('<Return>', self.open_selected)
         self.list.bind('<KeyPress>', self.on_list_key)
@@ -114,7 +124,7 @@ class Pane(tk.Frame):
         self.list.bind('<ButtonRelease-1>', self.selection_changed)
         self.list.bind('<Button-3>', self.context_click)
         bottom = tk.Frame(self, bg=PANEL); bottom.pack(fill='x', padx=12, pady=10)
-        tk.Label(bottom, text='定位（拼音/首字母）', bg=PANEL, fg=MUTED).pack(side='left')
+        tk.Label(bottom, text='定位 Ctrl+F', bg=PANEL, fg=MUTED).pack(side='left')
         self.query = tk.StringVar(); self.query.trace_add('write', self.on_query)
         self.search = tk.Entry(bottom, textvariable=self.query, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat')
         self.search.pack(side='left', fill='x', expand=True, padx=7, ipady=4)
@@ -198,6 +208,7 @@ class Pane(tk.Frame):
         return 'break'
 
     def close_tab(self, event=None):
+        self.activate()
         if len(self.tab_states) == 1:
             self.app.status.set('每侧至少保留一个标签'); return 'break'
         if self.tab_states[self.tab_index].get('pinned'):
@@ -269,6 +280,7 @@ class Pane(tk.Frame):
             self.app.update_preview(self)
 
     def up(self):
+        self.activate()
         current = self.current_path
         if current is None or self.nav_pending:
             return
@@ -393,6 +405,10 @@ class App:
         self.session_job = None
         self.session_warning_job = None
         self.session_error = None
+        self.appearance_error = None
+        self.appearance_path = None
+        self.theme_name = DEFAULT_THEME
+        self.palette = THEMES[self.theme_name]
         session_data = None
         session_path = os.environ.get('YAZI_GUI_SESSION')
         if session_path:
@@ -401,6 +417,13 @@ class App:
                 store.acquire()
                 session_data = store.load()
                 self.session_store = store
+                self.appearance_path = Path(session_path).with_name('appearance.json')
+                try:
+                    self.theme_name = load_preference(self.appearance_path)
+                    self.palette = THEMES[self.theme_name]
+                except (OSError, ValueError) as exc:
+                    self.appearance_path = None
+                    self.appearance_error = f'配色记录无法读取，未覆盖：{exc}'
             except (OSError, SessionError) as exc:
                 if 'store' in locals(): store.close()
                 self.session_error = f'标签记录未启用，原记录不会覆盖：{exc}'
@@ -410,25 +433,31 @@ class App:
         self.focus_mode = False
         self.closed = False
         self.root = root; root.title('私有文件管理器 · 图形原型'); root.geometry('1200x760'); root.minsize(760, 500); root.configure(bg=BG)
-        configure_workspace_style(root)
+        configure_workspace_style(root, self.palette)
         self.status = tk.StringVar(value='只读原型')
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.poll_job = root.after(30, self.poll_results)
-        top = tk.Frame(root, bg=BG); top.pack(fill='x', padx=18, pady=(10, 6))
+        top = tk.Frame(root, bg=BG); top.pack(fill='x', padx=12, pady=(8, 4))
         self.toolbar = top
         self.comparison_status = tk.StringVar(value='比较：未选择')
         self.mode_button = tk.Button(top, text='单栏预览 (Ctrl+M)', command=self.mode_button_action, bg='#24596a', fg=FG, relief='flat', padx=9, pady=4)
         self.mode_button.pack(side='left', padx=(0, 8))
-        tk.Button(top, text='切换栏 (Tab)', command=self.switch_active_button, bg='#263b50', fg=FG, relief='flat', padx=9, pady=4).pack(side='left', padx=(0, 12))
-        tk.Label(top, text='文件工作台', bg=BG, fg=FG, font=('Microsoft YaHei UI', 17, 'bold')).pack(side='left')
-        actions = tk.Frame(root, bg=BG); actions.pack(fill='x', padx=18, pady=(0, 5))
-        for label, action in [('复制到另一侧 (F5)', 'copy'), ('移动到另一侧 (F6)', 'move')]:
+        tk.Button(top, text='切换栏 (Tab / F4)', command=self.switch_active_button, bg='#263b50', fg=FG, relief='flat', padx=9, pady=4).pack(side='left', padx=(0, 12))
+        tk.Label(top, text='文件工作台', bg=BG, fg=FG, font=('Microsoft YaHei UI', 12, 'bold')).pack(side='left')
+        self.theme_var = tk.StringVar(value=self.theme_name)
+        self.theme_selector = ttk.Combobox(top, textvariable=self.theme_var, state='readonly', width=7,
+                                           values=tuple(THEMES), style='File.TCombobox')
+        self.theme_selector.pack(side='right')
+        self.theme_selector.bind('<<ComboboxSelected>>', self.on_theme_chosen)
+        tk.Label(top, text='配色 (Alt+H)', bg=BG, fg=MUTED).pack(side='right', padx=(8, 6))
+        actions = tk.Frame(root, bg=BG); actions.pack(fill='x', padx=12, pady=(0, 4))
+        for label, action in [('复制至另一侧 F5', 'copy'), ('移动至另一侧 F6', 'move')]:
             tk.Button(actions, text=label, command=lambda a=action: self.operate_active(a), bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
-        tk.Button(actions, text='比较第一项 (Ctrl+Shift+1)', command=self.compare_choose, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
-        tk.Button(actions, text='比较第二项 (Ctrl+Shift+2)', command=self.compare_second, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
+        tk.Button(actions, text='比较第一项 Ctrl+Shift+1', command=self.compare_choose, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
+        tk.Button(actions, text='比较第二项 Ctrl+Shift+2', command=self.compare_second, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
         tk.Button(actions, text='取消比较', command=self.compare_clear, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
         tk.Button(actions, text='适配插件 (Ctrl+P)', command=self.run_plugin, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
-        self.body = tk.Frame(root, bg=BG); self.body.pack(fill='both', expand=True, padx=18, pady=8)
+        self.body = tk.Frame(root, bg=BG); self.body.pack(fill='both', expand=True, padx=12, pady=4)
         self.panels = tk.Frame(self.body, bg=BG); self.panels.pack(fill='both', expand=True)
         self.left = Pane(self, self.panels, '左', left); self.right = Pane(self, self.panels, '右', right)
         if session_data:
@@ -440,23 +469,29 @@ class App:
         self.preview_frame = tk.Frame(self.panels, bg=PANEL)
         tk.Label(self.preview_frame, text='预览 · 只读文本 / Markdown', bg=PANEL, fg=ACCENT, anchor='w').pack(fill='x', padx=10, pady=7)
         self.preview = tk.Text(self.preview_frame, wrap='none', bg='#111e2d', fg=FG, state='disabled')
-        preview_y = ttk.Scrollbar(self.preview_frame, orient='vertical', command=self.preview.yview)
-        preview_x = ttk.Scrollbar(self.preview_frame, orient='horizontal', command=self.preview.xview)
+        preview_y = ttk.Scrollbar(self.preview_frame, orient='vertical', command=self.preview.yview, style='File.Vertical.TScrollbar')
+        preview_x = ttk.Scrollbar(self.preview_frame, orient='horizontal', command=self.preview.xview, style='File.Horizontal.TScrollbar')
         self.preview.configure(yscrollcommand=preview_y.set, xscrollcommand=preview_x.set)
         preview_y.pack(side='right', fill='y'); preview_x.pack(side='bottom', fill='x'); self.preview.pack(fill='both', expand=True, padx=8, pady=5)
         self.reading = tk.Frame(self.body, bg=PANEL)
-        tk.Label(self.reading, text='阅读工作区  ·  只读，不保存', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 12, 'bold')).pack(anchor='w', padx=14, pady=12)
+        reading_header = tk.Frame(self.reading, bg=PANEL); reading_header.pack(fill='x', padx=12, pady=(8, 4))
+        tk.Label(reading_header, text='阅读工作区 · 只读', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 11, 'bold')).pack(side='left')
+        tk.Button(reading_header, text='关闭文件 (Ctrl+W)', command=self.close_current_tab, bg='#263b50', fg=FG, relief='flat').pack(side='right')
         self.notebook = ttk.Notebook(self.reading, style='File.TNotebook'); self.notebook.pack(fill='both', expand=True, padx=12, pady=(0,12))
         self.tabs = {}
         tk.Label(root, textvariable=self.status, anchor='w', bg='#0a1421', fg=MUTED, padx=18, pady=7).pack(fill='x', side='bottom')
         tk.Label(root, textvariable=self.comparison_status, anchor='w', bg='#0a1421', fg=ACCENT, padx=18).pack(fill='x', side='bottom')
         self.set_active(self.left); self.left.list.focus_set()
+        self.apply_theme(self.theme_name, persist=False)
+        if self.appearance_error:
+            self.status.set(self.appearance_error)
         if self.session_error:
             self.session_warning_job = self.root.after(100, self.show_session_warning)
         root.bind('<Tab>', self.switch_pane)
+        root.bind('<F4>', self.switch_pane_shortcut)
         root.bind('<Control-m>', lambda e: self.mode_button_action())
-        root.bind('<Control-t>', lambda e: self.active.new_tab())
-        root.bind('<Control-w>', lambda e: self.active.close_tab())
+        root.bind('<Control-t>', self.new_directory_tab)
+        root.bind('<Control-w>', self.close_current_tab)
         root.bind('<Control-Tab>', self.next_tab)
         root.bind('<Alt-d>', self.focus_drives)
         root.bind('<Alt-Up>', lambda e: (self.active.up(), 'break')[1])
@@ -470,6 +505,8 @@ class App:
         root.bind('<Control-r>', lambda e: self.refresh_pane(self.active))
         root.bind('<Control-p>', lambda e: self.run_plugin())
         root.bind('<Control-s>', self.filter_shortcut)
+        root.bind('<Alt-h>', self.focus_theme_selector)
+        root.bind('<Control-f>', self.focus_search)
 
     def submit_navigation(self, pane, generation, path):
         def work():
@@ -510,7 +547,11 @@ class App:
             if self.tabs.get(key) is frame and widget.winfo_exists():
                 widget.config(state='normal'); widget.delete('1.0', 'end')
                 widget.insert('end', value)
-                if segments is not None: render_markdown(widget, segments)
+                widget._markdown_blocks = segments
+                widget._markdown_prefix = value
+                if segments is not None:
+                    render_markdown(widget, segments, self.palette)
+                    self.apply_workspace_colors(widget)
                 widget.config(state='disabled')
         while True:
             try:
@@ -557,6 +598,8 @@ class App:
         self.closed = True
         self.root.after_cancel(self.poll_job)
         self.service.close()
+        # Complete Tk's deferred theme/layout notifications before teardown.
+        self.root.update_idletasks()
         self.root.destroy()
 
     def show_session_warning(self):
@@ -630,8 +673,40 @@ class App:
         return 'break'
 
     def next_tab(self, event=None):
+        if self.reading.winfo_manager() == 'pack':
+            tabs = self.notebook.tabs()
+            if tabs:
+                self.notebook.select((self.notebook.index(self.notebook.select()) + 1) % len(tabs))
+            return 'break'
         pane = self.active
         pane.tab_bar.select((pane.tab_index + 1) % len(pane.tab_states))
+        return 'break'
+
+    def new_directory_tab(self, event=None):
+        if self.reading.winfo_manager() == 'pack':
+            self.show_panels()
+        return self.active.new_tab()
+
+    def close_current_tab(self, event=None):
+        if self.reading.winfo_manager() != 'pack':
+            return self.active.close_tab()
+        selected = self.notebook.select()
+        if not selected:
+            return 'break'
+        for key, frame in list(self.tabs.items()):
+            if str(frame) == selected:
+                del self.tabs[key]
+                self.notebook.forget(frame)
+                frame.destroy()
+                break
+        if not self.notebook.tabs():
+            self.show_panels()
+        return 'break'
+
+    def focus_search(self, event=None):
+        if self.reading.winfo_manager() == 'pack':
+            self.show_panels()
+        self.active.search.focus_set()
         return 'break'
 
     def focus_drives(self, event=None):
@@ -642,8 +717,11 @@ class App:
         self.preview.config(state='normal'); self.preview.delete('1.0', 'end')
         self.preview.configure(wrap='word' if segments is not None else 'none')
         self.preview.insert('1.0', value)
+        self.preview._markdown_blocks = segments
+        self.preview._markdown_prefix = value
         if segments is not None:
-            render_markdown(self.preview, segments)
+            render_markdown(self.preview, segments, self.palette)
+            self.apply_workspace_colors(self.preview)
         self.preview.config(state='disabled')
 
     def update_preview(self, pane):
@@ -694,6 +772,78 @@ class App:
         if pane.current_path is not None and not pane.nav_pending:
             pane.navigate(pane.current_path)
         return 'break'
+
+    def focus_theme_selector(self, event=None):
+        self.theme_selector.focus_set()
+        return 'break'
+
+    def on_theme_chosen(self, event=None):
+        self.apply_theme(self.theme_var.get(), persist=True)
+        return 'break'
+
+    def apply_workspace_colors(self, widget):
+        """Map a widget's original semantic roles without changing its state."""
+        if not hasattr(widget, '_file_theme_roles'):
+            roles = {}
+            try:
+                keys = widget.keys()
+                for key in ('background', 'foreground', 'activebackground', 'activeforeground',
+                            'insertbackground', 'selectbackground', 'selectforeground',
+                            'highlightbackground', 'highlightcolor', 'troughcolor'):
+                    if key not in keys:
+                        continue
+                    value = str(widget.cget(key)).lower()
+                    role = BASE_ROLES.get(value)
+                    if key == 'selectforeground' and value == 'white': role = 'on_selected'
+                    if role: roles[key] = role
+            except tk.TclError:
+                roles = {}
+            widget._file_theme_roles = roles
+        if widget._file_theme_roles:
+            try:
+                widget.configure(**{key:self.palette[role] for key, role in widget._file_theme_roles.items()})
+            except tk.TclError:
+                pass
+        for child in widget.winfo_children():
+            self.apply_workspace_colors(child)
+
+    def apply_theme(self, name, persist=False):
+        if name not in THEMES:
+            raise ValueError('未知配色')
+        self.theme_name, self.palette = name, THEMES[name]
+        self.root._workspace_palette = self.palette
+        self.theme_var.set(name)
+        configure_workspace_style(self.root, self.palette)
+        self.root.option_add('*TCombobox*Listbox.background', self.palette['field'])
+        self.root.option_add('*TCombobox*Listbox.foreground', self.palette['text'])
+        self.root.option_add('*TCombobox*Listbox.selectBackground', self.palette['selected'])
+        self.root.option_add('*TCombobox*Listbox.selectForeground', self.palette['on_selected'])
+        self.apply_workspace_colors(self.root)
+        if hasattr(self, 'active'): self.set_active(self.active)
+        for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
+            if widget is None or getattr(widget, '_markdown_blocks', None) is None:
+                continue
+            position = widget.yview()[0]
+            widget.config(state='normal'); widget.delete('1.0', 'end')
+            widget.insert('end', widget._markdown_prefix)
+            render_markdown(widget, widget._markdown_blocks, self.palette)
+            self.apply_workspace_colors(widget)
+            widget.config(state='disabled'); widget.yview_moveto(position)
+        if persist and self.appearance_path is not None:
+            try:
+                save_preference(self.appearance_path, name)
+            except (OSError, ValueError) as exc:
+                self.status.set(f'配色已切换，但保存失败：{exc}')
+        elif persist and self.session_store is None:
+            self.status.set('配色已切换；标签存储不可用，本次配色不会保存')
+        elif persist and self.appearance_path is None:
+            self.status.set('配色已切换；原配色记录异常，本次未覆盖')
+
+    def _reading_text_widgets(self):
+        result = []
+        for frame in getattr(self, 'tabs', {}).values():
+            result.extend(child for child in frame.winfo_children() if isinstance(child, tk.Text))
+        return result
 
     def filter_shortcut(self, event):
         if event.widget in (self.active.list, self.active.search):
@@ -829,7 +979,10 @@ class App:
     def set_active(self, pane):
         self.active = pane
         for current in (getattr(self, 'left', None), getattr(self, 'right', None)):
-            if current: current.config(highlightbackground=ACCENT if current is pane else PANEL)
+            if current:
+                current.config(highlightbackground=self.palette['accent'] if current is pane else self.palette['surface'])
+                current.title.config(text=f'{current.side}侧 · 来源' if current is pane else f'{current.side}侧 · 目标',
+                                     fg=self.palette['accent'] if current is pane else self.palette['muted'])
 
     def switch_active_button(self):
         other = self.right if self.active is self.left else self.left
@@ -845,6 +998,11 @@ class App:
         if self.panels.winfo_ismapped() and event.widget in (self.left.list, self.right.list):
             return self.switch_active_button()
 
+    def switch_pane_shortcut(self, event=None):
+        if self.panels.winfo_manager() == 'pack':
+            return self.switch_active_button()
+        return 'break'
+
     def open_file(self, path):
         key = str(path)
         if key in self.tabs:
@@ -859,26 +1017,29 @@ class App:
         frame = tk.Frame(self.notebook, bg=PANEL)
         tk.Label(frame, text=f'{path}   ·   {encoding}   ·   只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
         text = tk.Text(frame, wrap='none', bg='#111e2d', fg=FG, insertbackground=FG, relief='flat', font=('Consolas', 11))
-        bar = ttk.Scrollbar(frame, orient='vertical', command=text.yview); text.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); text.pack(fill='both', expand=True)
+        bar = ttk.Scrollbar(frame, orient='vertical', command=text.yview, style='File.Vertical.TScrollbar'); text.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); text.pack(fill='both', expand=True)
         text.insert('1.0', content)
         text.configure(state='disabled')
         self.notebook.add(frame, text=path.name); self.tabs[key] = frame; self.notebook.select(frame)
+        self.apply_workspace_colors(frame)
         self.status.set(f'只读打开：{path}'); self.show_reading()
 
     def open_markdown(self, path, key):
         frame = tk.Frame(self.notebook, bg=PANEL)
         tk.Label(frame, text=f'{path}   ·   Markdown 只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
         widget = tk.Text(frame, wrap='word', bg='#111e2d', fg=FG, relief='flat', font=('Microsoft YaHei UI', 10))
-        bar = ttk.Scrollbar(frame, orient='vertical', command=widget.yview)
+        bar = ttk.Scrollbar(frame, orient='vertical', command=widget.yview, style='File.Vertical.TScrollbar')
         widget.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); widget.pack(fill='both', expand=True)
         widget.insert('1.0', '正在读取 Markdown…'); widget.config(state='disabled')
         self.notebook.add(frame, text=path.name); self.tabs[key] = frame; self.notebook.select(frame)
+        self.apply_workspace_colors(frame)
         self.show_reading()
         def work():
             try:
                 source, encoding = read_preview(path)
                 self.reading_results.put((key, frame, widget, '', text_while_loading(source)))
-                blocks = prepare_markdown(source, document_path=path, cancelled=lambda: self.closed)
+                blocks = prepare_markdown(source, document_path=path,
+                                          cancelled=lambda: self.closed or self.tabs.get(key) is not frame)
                 self.reading_results.put((key, frame, widget, '', blocks))
             except Exception as exc:
                 self.reading_results.put((key, frame, widget, f'无法阅读 {path.name}：{exc}', None))

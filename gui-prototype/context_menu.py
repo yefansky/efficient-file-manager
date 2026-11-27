@@ -131,7 +131,12 @@ class ContextMenu:
         # Path instance and type are bound now, not looked up from current focus.
         frozen = Path(path) if path is not None else None
         directory = bool(is_dir)
-        menu = tk.Menu(self.parent, tearoff=False)
+        palette = getattr(self.parent, '_workspace_palette', None)
+        colors = {} if palette is None else {
+            'background': palette['surface'], 'foreground': palette['text'],
+            'activebackground': palette['selected'], 'activeforeground': palette['on_selected'],
+        }
+        menu = tk.Menu(self.parent, tearoff=False, **colors)
         def add(label, callback, enabled=True):
             menu.add_command(label=label, command=callback, state='normal' if enabled else 'disabled')
         if frozen is not None:
