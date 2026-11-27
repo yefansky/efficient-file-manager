@@ -90,7 +90,9 @@ class Tables(unittest.TestCase):
   root=tk.Tk();root.withdraw()
   try:
    text=tk.Text(root)
-   with self.assertRaises(RichMarkdownError):insert_table(text,[['x']*10 for _ in range(41)])
+   # Long tables are paginated; the safety bound is 20,000 cells, not 400.
+   self.assertIsNotNone(insert_table(text,[['x']*10 for _ in range(41)]))
+   with self.assertRaises(RichMarkdownError):insert_table(text,[['x']*10 for _ in range(2001)])
   finally:root.destroy()
  def test_explicit_limits(self):
   root=tk.Tk();root.withdraw()

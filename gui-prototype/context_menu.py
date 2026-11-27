@@ -189,6 +189,24 @@ def reveal_in_explorer(path, *, popen=None):
         raise ExternalToolError(f'无法打开 Windows 资源管理器：{exc}') from exc
 
 
+def open_external(path, *, choose_application=False, startfile=None):
+    """Use the Windows shell's file association or its Open With dialog.
+
+    The path is passed directly to ShellExecute through os.startfile, never
+    interpolated into a command line; Unicode and shell metacharacters remain
+    part of the filename.
+    """
+    path = _existing(path)
+    if not path.is_file():
+        raise ExternalToolError('外部程序打开只支持文件')
+    if os.name != 'nt' and startfile is None:
+        raise ExternalToolError('外部程序打开仅支持 Windows')
+    try:
+        return (startfile or os.startfile)(str(path), 'openas' if choose_application else 'open')
+    except OSError as exc:
+        raise ExternalToolError(f'无法通过外部程序打开：{exc}') from exc
+
+
 def show_properties(path):
     path = _existing(path)
     if os.name != 'nt':
@@ -273,6 +291,9 @@ class ContextMenu:
             add('打开 / 进入  Enter', lambda: self._callback(action, frozen), action in self.callbacks)
             add('复制到另一侧  F5', lambda: self._callback('copy', frozen), 'copy' in self.callbacks)
             add('剪切迁移到另一侧  F6', lambda: self._callback('move', frozen), not directory and 'move' in self.callbacks)
+            if not directory:
+                add('用默认外部程序打开', lambda: self._notice(lambda: open_external(frozen)))
+                add('选择外部程序打开…', lambda: self._notice(lambda: open_external(frozen, choose_application=True)))
             menu.add_separator()
             def choose():
                 value = self.comparison.select_first(frozen)

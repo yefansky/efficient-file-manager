@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlsplit
 from markdown_it import MarkdownIt
 from PIL import Image, ImageTk, ImageOps, UnidentifiedImageError
 from markdown_math_table import extract_table, insert_table, RichMarkdownError, _open_link
+from readonly_text import bind_selectable_link
 from code_highlight import prepare_highlight, apply_highlight, MAX_HIGHLIGHT_SPANS, MAX_HIGHLIGHT_CHARS
 
 FENCE_EXTENSIONS = {'python':'.py', 'py':'.py', 'cpp':'.cpp', 'c++':'.cpp', 'c':'.c',
@@ -334,7 +335,7 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
             link_by_id[identity] = tag
             link_targets.append((tag, href, document))
             widget._body_link_tags.append(tag)
-            widget.tag_bind(tag, '<Button-1>', lambda event, url=href, path=document: _open_link(url, path, widget, widget))
+            bind_selectable_link(widget, tag, lambda url=href, path=document: _open_link(url, path, widget, widget))
         return link_by_id[identity]
     width = widget.winfo_width()
     content_width = max(240, min(1100, width - 32)) if width > 1 else 640

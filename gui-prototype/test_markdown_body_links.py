@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from markdown_preview import prepare_markdown, render_markdown
+from readonly_text import bind_selectable_link
+from types import SimpleNamespace
 
 
 def invoke(widget, binding):
@@ -37,8 +39,23 @@ class BodyLinkTests(unittest.TestCase):
             invoke(self.widget, self.widget.bind('<Alt-Right>'))
             invoke(self.widget, self.widget.bind('<Return>'))
             self.assertEqual(opened.call_args.args[0], targets[1][1])
-            invoke(self.widget, self.widget.tk.call(self.widget._w, 'tag', 'bind', targets[2][0], '<Button-1>'))
+            invoke(self.widget, self.widget.tk.call(self.widget._w, 'tag', 'bind', targets[2][0], '<ButtonPress-1>'))
+            invoke(self.widget, self.widget.tk.call(self.widget._w, 'tag', 'bind', targets[2][0], '<ButtonRelease-1>'))
             self.assertEqual(opened.call_args.args[0], targets[2][1])
+
+    def test_link_click_opens_but_drag_does_not(self):
+        handlers = {}
+        class Surface:
+            def tag_bind(self, tag, sequence, callback):
+                handlers[sequence] = callback
+        with patch('webbrowser.open') as opened:
+            bind_selectable_link(Surface(), 'link', lambda: opened('https://example.test'))
+            handlers['<ButtonPress-1>'](SimpleNamespace(x=10, y=10))
+            handlers['<ButtonRelease-1>'](SimpleNamespace(x=35, y=10))
+            opened.assert_not_called()
+            handlers['<ButtonPress-1>'](SimpleNamespace(x=10, y=10))
+            handlers['<ButtonRelease-1>'](SimpleNamespace(x=11, y=10))
+            opened.assert_called_once_with('https://example.test')
 
     def test_replacement_and_incremental_order(self):
         old = prepare_markdown('[旧](https://old.test)\n\n' + ('文字\n\n' * 250))

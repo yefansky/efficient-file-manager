@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import tkinter as tk
 
 from context_menu import (ComparisonSelection, ContextMenu, ExternalToolError,
-                          launch_svn, launch_git, local_status, reveal_in_explorer,
+                          launch_svn, launch_git, local_status, reveal_in_explorer, open_external,
                           SVN_ACTIONS, GIT_ACTIONS, CONFIRM_ACTIONS, SVN_NETWORK_ACTIONS)
 
 class ContextMenuTests(unittest.TestCase):
@@ -120,6 +120,37 @@ class ContextMenuTests(unittest.TestCase):
     def test_reveal_uses_single_object_argument(self):
         capture = Mock(); reveal_in_explorer(self.left, popen=capture)
         capture.assert_called_once_with(['explorer.exe', '/select,' + str(self.left)], shell=False)
+    def test_external_open_uses_shell_verbs_and_exact_path(self):
+        launch = Mock()
+        open_external(self.right, startfile=launch)
+        launch.assert_called_once_with(str(self.right), 'open')
+        launch.reset_mock()
+        open_external(self.right, choose_application=True, startfile=launch)
+        launch.assert_called_once_with(str(self.right), 'openas')
+        with self.assertRaises(ExternalToolError): open_external(self.folder, startfile=launch)
+        with self.assertRaises(ExternalToolError): open_external(self.root/'不存在.txt', startfile=launch)
+        launch.side_effect = OSError('association error')
+        with self.assertRaises(ExternalToolError): open_external(self.left, startfile=launch)
+    def test_external_menu_uses_frozen_file_only(self):
+        root = tk.Tk(); root.withdraw()
+        try:
+            context = ContextMenu(root, {})
+            filemenu = context.create(self.right, False)
+            labels = [filemenu.entrycget(i, 'label') if filemenu.type(i) == 'command' else ''
+                      for i in range(filemenu.index('end') + 1)]
+            with patch('context_menu.open_external') as launch:
+                filemenu.invoke(labels.index('用默认外部程序打开'))
+                launch.assert_called_once_with(self.right)
+                launch.reset_mock()
+                filemenu.invoke(labels.index('选择外部程序打开…'))
+                launch.assert_called_once_with(self.right, choose_application=True)
+            directory = context.create(self.folder, True)
+            dirlabels = [directory.entrycget(i, 'label') if directory.type(i) == 'command' else ''
+                         for i in range(directory.index('end') + 1)]
+            self.assertNotIn('用默认外部程序打开', dirlabels)
+            self.assertNotIn('选择外部程序打开…', dirlabels)
+        finally:
+            root.destroy()
     def test_menu_file_directory_blank_and_frozen_target(self):
         root = tk.Tk(); root.withdraw()
         try:

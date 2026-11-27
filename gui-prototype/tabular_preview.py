@@ -107,6 +107,7 @@ class TabularPreview(tk.Frame):
         self.path = Path(path); self.closed = False; self.generation = 0
         self.results = queue.Queue(); self.offsets = array('Q'); self.filtered = None
         self.columns = []; self.signature = None; self.row_start = 0; self.col_start = 1; self.indexing = True
+        self._selected_cell = None
         self.search_job = None; self.poll_job = None; self.render_generation = 0
         self.window_requests = queue.Queue(maxsize=1)
         header = tk.Frame(self); header.pack(fill='x')
@@ -115,7 +116,7 @@ class TabularPreview(tk.Frame):
         self.entry.pack(side='left', fill='x', expand=True, padx=4); self.entry.config(state='disabled')
         tk.Button(header, text='清除 (Esc)', command=self.clear_filter).pack(side='left')
         self.entry.bind('<Escape>', self.clear_filter)
-        tk.Label(header, text='滚轮 / ↑↓ 行 · ←→ 列 · PgUp/PgDn 翻页').pack(side='left', padx=4)
+        tk.Label(header, text='点击单元格 · Ctrl+C 复制 · 滚轮 / ↑↓ 行 · ←→ 列 · PgUp/PgDn 翻页').pack(side='left', padx=4)
         region = tk.Frame(self); region.pack(fill='both', expand=True)
         self.first = ttk.Treeview(region, show='headings', selectmode='browse', height=18)
         self.rest = ttk.Treeview(region, show='headings', selectmode='browse', height=18)
@@ -130,6 +131,10 @@ class TabularPreview(tk.Frame):
         tk.Label(self, textvariable=self.status, anchor='w').pack(fill='x')
         self.query.trace_add('write', self._schedule_filter)
         for widget in (self.first, self.rest):
+            widget.bind('<Button-1>', self._select_cell, add='+')
+            widget.bind('<Control-c>', self._copy_cell)
+            widget.bind('<Control-C>', self._copy_cell)
+            widget.bind('<Button-3>', self._cell_menu)
             widget.bind('<MouseWheel>', self._wheel)
             widget.bind('<Prior>', lambda e: self._move(-self._page_step()))
             widget.bind('<Next>', lambda e: self._move(self._page_step()))
@@ -230,6 +235,7 @@ class TabularPreview(tk.Frame):
 
     def _refresh(self):
         if not self.columns or not self.signature: return
+        self._selected_cell = None
         count = len(self.filtered) if self.filtered is not None else len(self.offsets)
         # Even unusually large records can shorten the loaded window; allow
         # scrolling to every row instead of hiding the last VISIBLE_ROWS rows.
@@ -249,6 +255,7 @@ class TabularPreview(tk.Frame):
         self.status.set('正在读取可见行…')
 
     def _display_rows(self, rows, clipped):
+        self._selected_cell = None
         count = len(self.filtered) if self.filtered is not None else len(self.offsets)
         visible = self.columns[self.col_start:self.col_start + VISIBLE_COLUMNS]
         self.first.delete(*self.first.get_children()); self.rest.delete(*self.rest.get_children())
@@ -297,6 +304,10 @@ class TabularPreview(tk.Frame):
         """Both frozen ID and data panes highlight the same visible row."""
         selected = source.selection()
         if not selected: return
+        if self._selected_cell is not None:
+            owner, item, _ = self._selected_cell
+            if source is owner and selected[0] != item:
+                self._selected_cell = None
         try:
             index = source.index(selected[0]); items = target.get_children()
             if index < len(items) and target.selection() != (items[index],):
@@ -304,6 +315,61 @@ class TabularPreview(tk.Frame):
         except tk.TclError:
             # A queued selection event may arrive as rows are replaced.
             pass
+
+    def _select_cell(self, event):
+        """Track only an already-loaded cell; never read the underlying file."""
+        tree = event.widget
+        if tree.identify_region(event.x, event.y) != 'cell':
+            self._selected_cell = None
+            return
+        item, column = tree.identify_row(event.y), tree.identify_column(event.x)
+        if not item or not column.startswith('#'):
+            self._selected_cell = None
+            return
+        try:
+            index = int(column[1:]) - 1
+            values = tree.item(item, 'values')
+            if not 0 <= index < len(values):
+                self._selected_cell = None
+                return
+        except (ValueError, tk.TclError):
+            self._selected_cell = None
+            return
+        self._selected_cell = (tree, item, index)
+        tree.focus_set()
+        self.status.set('已选择单元格 · Ctrl+C 复制（仅复制当前显示内容）')
+
+    def _copy_cell(self, event=None):
+        cell = self._selected_cell
+        if cell is None:
+            self.status.set('请先点击要复制的单元格')
+            return 'break'
+        tree, item, index = cell
+        try:
+            values = tree.item(item, 'values')
+            if index >= len(values): raise tk.TclError('cell no longer exists')
+            value = str(values[index])
+            self.clipboard_clear()
+            self.clipboard_append(value)
+            self.status.set('已复制单元格（仅复制当前显示内容）')
+        except tk.TclError:
+            self._selected_cell = None
+            self.status.set('单元格已变化，请重新选择')
+        return 'break'
+
+    def _cell_menu(self, event):
+        self._select_cell(event)
+        if self._selected_cell is None: return 'break'
+        tree, item, _ = self._selected_cell
+        tree.selection_set(item)
+        menu = tk.Menu(self, tearoff=False)
+        menu.add_command(label='复制单元格 (Ctrl+C)', command=self._copy_cell)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+            menu.destroy()
+        return 'break'
 
     def _wheel(self, event):
         return self._move(-max(1, abs(event.delta) // 120) * (3 if event.delta > 0 else -3))

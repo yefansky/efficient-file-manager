@@ -12,6 +12,7 @@ import threading
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, font as tkfont
+from readonly_text import bind_selectable_link, install_readonly_selection
 
 # The worker process and browser use only this task-specific G: temporary root.
 _DEFAULT_CACHE = Path(r'G:\private_brain\私人文件夹\mission\2026-11-26-我的私有文件管理器\tasks\2026-11-27-图形原型实施与验证\测试临时\vfs\tmp')
@@ -396,7 +397,7 @@ def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None,
                 tags = tuple(t for t in tags if not t.startswith('href@'))
                 if href:
                     unique = f'link_target_{len(targets)}'; targets.append(href)
-                    label.tag_bind(unique, '<Button-1>', lambda event, url=href: _open_link(url, document_path, label, text_widget))
+                    bind_selectable_link(label, unique, lambda url=href: _open_link(url, document_path, label, text_widget))
                     tags += (unique,)
                 label.insert('end', fragment, tags + ('alignment',))
             if targets:
@@ -436,10 +437,37 @@ def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None,
             label._zoom_original_lines = int(label.cget('height'))
             label._zoom_geometry = lambda: update_geometry()
             label.configure(state='disabled')
+            install_readonly_selection(label, p)
         else:
             label = tk.Label(grid, text=value, font=('Microsoft YaHei UI', 10, 'bold' if r == 0 else 'normal'),
                              bg=p['control'] if r == 0 else p['surface'], fg=p['text'],
                              anchor=anchor, justify=align, padx=8, pady=5, wraplength=widths[c]-16)
+            # Keep ordinary cells lightweight. Only the cell the user touches
+            # gains a Text overlay, so large tables do not allocate hundreds
+            # of full Text widgets merely to make their contents selectable.
+            def activate_cell(event, cell=label, content=value, justification=align):
+                editor = getattr(cell, '_selection_text', None)
+                if editor is None:
+                    editor = tk.Text(cell, font=cell.cget('font'), bg=cell.cget('bg'), fg=cell.cget('fg'),
+                                     padx=8, pady=5, borderwidth=0, highlightthickness=0, wrap='word')
+                    editor.insert('1.0', content)
+                    editor.tag_configure('alignment', justify=justification)
+                    editor.tag_add('alignment', '1.0', 'end')
+                    editor.configure(state='disabled')
+                    install_readonly_selection(editor, p)
+                    editor.place(x=0, y=0, relwidth=1, relheight=1)
+                    cell._selection_text = editor
+                editor.focus_set()
+                editor.event_generate('<ButtonPress-1>', x=event.x, y=event.y, when='now')
+                return 'break'
+            def forward_selection(event, sequence, cell=label):
+                editor = getattr(cell, '_selection_text', None)
+                if editor is not None:
+                    editor.event_generate(sequence, x=event.x, y=event.y, when='now')
+                return 'break'
+            label.bind('<ButtonPress-1>', activate_cell)
+            label.bind('<B1-Motion>', lambda event: forward_selection(event, '<B1-Motion>'))
+            label.bind('<ButtonRelease-1>', lambda event: forward_selection(event, '<ButtonRelease-1>'))
         label.grid(row=r, column=c, sticky='nsew', padx=1, pady=1)
         grid.columnconfigure(c, minsize=widths[c])
     def update_geometry():

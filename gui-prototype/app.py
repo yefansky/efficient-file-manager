@@ -17,6 +17,7 @@ from plugin_context.contract import PluginContext
 from plugin_context.runner import PluginRunner, PluginError
 from session_store import SessionStore, SessionError, SessionLocked
 from markdown_preview import markdown_segments, prepare_markdown, text_while_loading, render_markdown
+from readonly_text import install_readonly_selection
 from code_highlight import prepare_highlight, apply_highlight
 from html_preview import render_html_preview
 from interactive_html import InteractiveHtmlHost
@@ -708,7 +709,7 @@ class App:
         self.preview_frame.pack_propagate(False)
         self._tabular_view = None
         preview_header = tk.Frame(self.preview_frame, bg=PANEL); preview_header.pack(fill='x', padx=10, pady=7)
-        self.preview_header_label = tk.Label(preview_header, text='预览 · Tab 切列表 · Alt+←/→ 选链接 · Enter 打开', bg=PANEL, fg=ACCENT, anchor='w'); self.preview_header_label.pack(side='left')
+        self.preview_header_label = tk.Label(preview_header, text='预览 · Ctrl+C 复制 · Tab 切栏 · Alt+←/→ 选链接', bg=PANEL, fg=ACCENT, anchor='w'); self.preview_header_label.pack(side='left')
         self.html_preview_button = tk.Button(preview_header, text='显示源码 (Ctrl+Shift+H)', command=self.toggle_html, bg='#263b50', fg=FG, relief='flat')
         self.html_network_button = tk.Button(preview_header, text='联网关闭 (Alt+N)', command=self.toggle_html_network, bg='#263b50', fg=FG, relief='flat')
         self.html_navigation_buttons = [tk.Button(preview_header, text=label, command=lambda a=action: self.html_navigation(a), bg='#263b50', fg=FG, relief='flat')
@@ -876,6 +877,8 @@ class App:
     def register_readonly_shortcuts(self, widget):
         # Tk Text's class-level Ctrl+Tab binding runs before the root binding.
         # Only register read-only viewing surfaces, never editable inputs.
+        if isinstance(widget, tk.Text):
+            install_readonly_selection(widget, self.palette)
         if widget not in self._readonly_shortcut_widgets:
             self._readonly_shortcut_widgets.append(widget)
         sequences = tk_sequences(self.shortcuts['next_tab'])
@@ -1328,7 +1331,7 @@ class App:
         self.html_preview_button.pack_forget()
         self.html_network_button.pack_forget()
         for button in self.html_navigation_buttons: button.pack_forget()
-        self.preview_header_label.config(text='预览 · Tab 切列表 · Alt+←/→ 选链接 · Enter 打开')
+        self.preview_header_label.config(text='预览 · Ctrl+C 复制 · Tab 切栏 · Alt+←/→ 选链接')
         if self.preview_job:
             self.root.after_cancel(self.preview_job)
             self.preview_job = None

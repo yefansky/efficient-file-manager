@@ -98,7 +98,8 @@ class TableResources(unittest.TestCase):
                 invoke(links, links.bind('<Right>'))
                 invoke(links, links.bind('<Return>'))
                 self.assertEqual(opened.call_args.args[0], 'https://b.test')
-                invoke(links, links.tk.call(links._w, 'tag', 'bind', 'link_target_0', '<Button-1>'))
+                invoke(links, links.tk.call(links._w, 'tag', 'bind', 'link_target_0', '<ButtonPress-1>'))
+                invoke(links, links.tk.call(links._w, 'tag', 'bind', 'link_target_0', '<ButtonRelease-1>'))
                 self.assertEqual(opened.call_args.args[0], 'https://a.test')
         finally:
             root.update_idletasks(); root.destroy()
