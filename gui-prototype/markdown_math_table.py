@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import threading
 from pathlib import Path
 import tkinter as tk
@@ -231,12 +232,21 @@ def extract_table(tokens, start: int, *, rich=False):
             for child in token.children or []:
                 if child.type in ('strong_open', 'em_open', 'link_open', 's_open'):
                     marks.append({'strong_open':'strong','em_open':'em','link_open':'link','s_open':'strike'}[child.type])
+                    if child.type == 'link_open': marks.append('href@' + (child.attrGet('href') or ''))
                 elif child.type in ('strong_close', 'em_close', 'link_close', 's_close'):
+                    if child.type == 'link_close' and marks and marks[-1].startswith('href@'): marks.pop()
                     if marks: marks.pop()
                 elif child.type in ('text', 'code_inline', 'html_inline'):
-                    cell_format.append((child.content, tuple(marks) + (('code',) if child.type == 'code_inline' else ())))
+                    if child.type == 'text':
+                        start = 0
+                        for match in re.finditer(r'(?<!\\)\$(?!\$)([^\n$]{1,512}?)(?<!\\)\$', child.content):
+                            if match.start() > start: cell_format.append((child.content[start:match.start()], tuple(marks)))
+                            cell_format.append((match.group(0), tuple(marks) + ('formula@' + match.group(1),)))
+                            start = match.end()
+                        if start < len(child.content): cell_format.append((child.content[start:], tuple(marks)))
+                    else: cell_format.append((child.content, tuple(marks) + (('code',) if child.type == 'code_inline' else ())))
                 elif child.type in ('softbreak', 'hardbreak'): cell_format.append(('\n', tuple(marks)))
-                elif child.type == 'image': cell_format.append(('[图片：' + (child.content or '未命名') + ']', tuple(marks)))
+                elif child.type == 'image': cell_format.append(('[图片：' + (child.content or '未命名') + ']', tuple(marks) + ('image@' + (child.attrGet('src') or ''),)))
         elif token.type in ('th_close', 'td_close'):
             value = ''.join(cell or [])
             if len(value) > MAX_CELL_CHARS: raise RichMarkdownError('表格单元格过长')
@@ -253,7 +263,50 @@ def extract_table(tokens, start: int, *, rich=False):
     raise RichMarkdownError('表格未结束')
 
 
-def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None, formatting=None, alignments=None):
+def _open_link(target, document_path, parent, document_widget=None):
+    """Open only explicit user-activated web links or safe local document types."""
+    from urllib.parse import urlsplit, unquote
+    from tkinter import messagebox
+    import webbrowser
+    try:
+        parsed = urlsplit(target)
+        if parsed.scheme.lower() in ('http', 'https') and parsed.netloc:
+            webbrowser.open(target); return
+        if parsed.scheme or parsed.netloc or target.startswith(('//', '\\\\')):
+            raise ValueError('不支持此链接协议或网络路径')
+        if not parsed.path and parsed.fragment and document_widget is not None:
+            import unicodedata
+            def slug(value):
+                value = value.strip().casefold()
+                value = ''.join(ch for ch in value if not unicodedata.category(ch).startswith('P') or ch in '-_')
+                return re.sub(r'\s+', '-', value)
+            wanted = slug(unquote(parsed.fragment))
+            for level in range(1, 7):
+                ranges = document_widget.tag_ranges(f'h{level}')
+                for i in range(0, len(ranges), 2):
+                    if slug(document_widget.get(ranges[i], ranges[i+1])) == wanted:
+                        document_widget.see(ranges[i]); return
+            raise ValueError('未找到对应的标题锚点')
+        if not parsed.path or document_path is None:
+            raise ValueError('链接缺少本地文档路径')
+        path = Path(os.path.abspath(Path(document_path).parent / unquote(parsed.path)))
+        if str(path).startswith(('\\\\', '//')) or path.suffix.lower() not in ('.md', '.markdown', '.txt', '.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp'):
+            raise ValueError('仅允许打开本机文档或图片')
+        if os.name == 'nt':
+            import ctypes
+            if ctypes.windll.kernel32.GetDriveTypeW(path.anchor) == 4: raise ValueError('不打开网络盘链接')
+        for component in (path, *path.parents):
+            if component.is_symlink() or (hasattr(os.path, 'isjunction') and os.path.isjunction(component)):
+                raise ValueError('链接路径包含链接或重解析点')
+        path = path.resolve(strict=True)
+        if os.name == 'nt':
+            os.startfile(str(path))
+        else: webbrowser.open(path.as_uri())
+    except (OSError, ValueError) as exc:
+        messagebox.showwarning('无法打开链接', str(exc), parent=parent)
+
+
+def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None, formatting=None, alignments=None, document_path=None, incremental=False, cancelled=None):
     """Embed readable cells in Text; a horizontal scrollbar handles wide tables.
 
     The returned outer frame is parented to text_widget and must not be destroyed
@@ -281,40 +334,103 @@ def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None,
     widths = []
     for col in range(columns):
         width = max((font.measure(line) for row in rows if col < len(row) for line in row[col].split('\n')), default=0)
+        if formatting:
+            for parts in (row[col] for row in formatting if col < len(row)):
+                for part in parts:
+                    if isinstance(part, dict) and part.get('kind') == 'image':
+                        width = max(width, min(280, part['image'].width))
         widths.append(max(70, min(320, width + 20)))
-    for r, row in enumerate(rows):
-        for c in range(columns):
-            value = row[c] if c < len(row) else ''
-            align = (alignments[c] if alignments and c < len(alignments) else 'left')
-            align = align if align in ('left', 'center', 'right') else 'left'
-            anchor = {'left':'nw','center':'n','right':'ne'}[align]
-            fragments = formatting[r][c] if formatting and r < len(formatting) and c < len(formatting[r]) else []
-            if fragments and any(tags for _, tags in fragments):
-                import math
-                lines = sum(max(1, math.ceil(font.measure(line) / max(1, widths[c]-16))) for line in value.split('\n'))
-                label = tk.Text(grid, font=('Microsoft YaHei UI', 10, 'bold' if r == 0 else 'normal'),
-                                bg=p['control'] if r == 0 else p['surface'], fg=p['text'],
-                                width=1, height=max(1, lines), padx=8, pady=5,
-                                borderwidth=0, highlightthickness=0, wrap='word', cursor='arrow')
-                label.tag_configure('strong', font=('Microsoft YaHei UI', 10, 'bold'))
-                label.tag_configure('em', font=('Microsoft YaHei UI', 10, 'italic'))
-                label.tag_configure('strike', overstrike=True)
-                label.tag_configure('code', font=('Consolas', 10), foreground=p['code'])
-                label.tag_configure('link', foreground=p['link'], underline=True)
-                label.tag_configure('alignment', justify=align)
-                for fragment, tags in fragments: label.insert('end', fragment, tuple(tags) + ('alignment',))
-                label.configure(state='disabled')
+    def add_cell(r, c):
+        row = rows[r]
+        value = row[c] if c < len(row) else ''
+        align = (alignments[c] if alignments and c < len(alignments) else 'left')
+        align = align if align in ('left', 'center', 'right') else 'left'
+        anchor = {'left':'nw','center':'n','right':'ne'}[align]
+        fragments = formatting[r][c] if formatting and r < len(formatting) and c < len(formatting[r]) else []
+        if fragments and any(isinstance(part, dict) or part[1] for part in fragments):
+            import math
+            lines = sum(max(1, math.ceil(font.measure(line) / max(1, widths[c]-16))) for line in value.split('\n'))
+            label = tk.Text(grid, font=('Microsoft YaHei UI', 10, 'bold' if r == 0 else 'normal'),
+                            bg=p['control'] if r == 0 else p['surface'], fg=p['text'],
+                            width=1, height=max(1, lines), padx=8, pady=5,
+                            borderwidth=0, highlightthickness=0, wrap='word', cursor='arrow')
+            label.tag_configure('strong', font=('Microsoft YaHei UI', 10, 'bold'))
+            label.tag_configure('em', font=('Microsoft YaHei UI', 10, 'italic'))
+            label.tag_configure('strike', overstrike=True)
+            label.tag_configure('code', font=('Consolas', 10), foreground=p['code'])
+            label.tag_configure('link', foreground=p['link'], underline=True)
+            label.tag_configure('alignment', justify=align)
+            label._rich_images = []
+            targets = []
+            for part in fragments:
+                if isinstance(part, dict):
+                    from PIL import ImageTk, ImageOps
+                    image = part['image']
+                    if part.get('role') == 'formula':
+                        mask = image.convert('L').point(lambda value: max(0, min(255, (value - 33) * 255 // 192)))
+                        image = ImageOps.colorize(mask, black=p['control'] if r == 0 else p['surface'], white=p['text'])
+                    image = image.copy(); image.thumbnail((max(40, widths[c]-20), 180))
+                    photo = ImageTk.PhotoImage(image, master=label); label._rich_images.append(photo)
+                    label.image_create('end', image=photo, padx=2, pady=2)
+                    # Tk text heights are lines, not pixels.
+                    label.configure(height=max(int(label.cget('height')), (image.height + 18) // 19))
+                    continue
+                fragment, tags = part
+                href = next((t[5:] for t in tags if t.startswith('href@')), None)
+                tags = tuple(t for t in tags if not t.startswith('href@'))
+                if href:
+                    unique = f'link_target_{len(targets)}'; targets.append(href)
+                    label.tag_bind(unique, '<Button-1>', lambda event, url=href: _open_link(url, document_path, label, text_widget))
+                    tags += (unique,)
+                label.insert('end', fragment, tags + ('alignment',))
+            if targets:
+                label.configure(takefocus=True)
+                selected = [0]
+                def select_link(event=None, delta=0):
+                    selected[0] = (selected[0] + delta) % len(targets)
+                    for idx in range(len(targets)):
+                        label.tag_configure(f'link_target_{idx}', background=p['selected'] if idx == selected[0] else '')
+                    return 'break'
+                label.bind('<FocusIn>', select_link)
+                label.bind('<Left>', lambda event: select_link(event, -1))
+                label.bind('<Right>', lambda event: select_link(event, 1))
+                label.bind('<Return>', lambda event: _open_link(targets[selected[0]], document_path, label, text_widget))
             else:
-                label = tk.Label(grid, text=value, font=('Microsoft YaHei UI', 10, 'bold' if r == 0 else 'normal'),
-                                 bg=p['control'] if r == 0 else p['surface'], fg=p['text'],
-                                 anchor=anchor, justify=align, padx=8, pady=5, wraplength=widths[c]-16)
-            label.grid(row=r, column=c, sticky='nsew', padx=1, pady=1)
-            grid.columnconfigure(c, minsize=widths[c])
-    grid.update_idletasks()
-    width, height = grid.winfo_reqwidth(), grid.winfo_reqheight()
-    canvas.configure(scrollregion=(0, 0, width, height), width=min(max_width, width), height=height)
+                label.configure(takefocus=False)
+            label.configure(state='disabled')
+        else:
+            label = tk.Label(grid, text=value, font=('Microsoft YaHei UI', 10, 'bold' if r == 0 else 'normal'),
+                             bg=p['control'] if r == 0 else p['surface'], fg=p['text'],
+                             anchor=anchor, justify=align, padx=8, pady=5, wraplength=widths[c]-16)
+        label.grid(row=r, column=c, sticky='nsew', padx=1, pady=1)
+        grid.columnconfigure(c, minsize=widths[c])
+    def update_geometry():
+        grid.update_idletasks()
+        width, height = grid.winfo_reqwidth(), grid.winfo_reqheight()
+        canvas.configure(scrollregion=(0, 0, width, height), width=min(max_width, width), height=height)
+
     text_widget.window_create('end', window=outer)
     text_widget.insert('end', '\n')
+    positions = [(r, c) for r in range(len(rows)) for c in range(columns)]
+    pending = [None]
+    def cancel_pending(event):
+        if event.widget is outer and pending[0] is not None:
+            try: outer.after_cancel(pending[0])
+            except tk.TclError: pass
+            pending[0] = None
+    outer.bind('<Destroy>', cancel_pending, add='+')
+    def batch(start=0):
+        pending[0] = None
+        if not outer.winfo_exists() or (cancelled and cancelled()): return
+        end = min(start + 8, len(positions))
+        for r, c in positions[start:end]: add_cell(r, c)
+        update_geometry()
+        if end < len(positions): pending[0] = outer.after(1, lambda: batch(end))
+    if incremental:
+        batch()
+    else:
+        for r, c in positions: add_cell(r, c)
+        update_geometry()
     return outer
 
 

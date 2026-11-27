@@ -4,6 +4,7 @@ import ctypes
 import sys
 import queue
 import threading
+import time
 import uuid
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
@@ -481,6 +482,8 @@ class App:
         self.results = queue.Queue()
         self.search_results = queue.Queue()
         self.vcs_results = queue.Queue()
+        self._vcs_workers = set()
+        self._vcs_workers_lock = threading.Lock()
         self.operation_results = queue.Queue()
         self.operation_running = False
         self.comparison = ComparisonSelection()
@@ -606,9 +609,16 @@ class App:
     def submit_vcs_status(self, pane, generation, path):
         def cancelled(): return self.closed or pane.nav_generation != generation
         def work():
-            status = scan_directory(path, cancelled)
-            if not cancelled(): self.vcs_results.put((pane, generation, path, status))
-        threading.Thread(target=work, daemon=True, name=f'vcs-{pane.side}-{generation}').start()
+            try:
+                status = scan_directory(path, cancelled)
+                if not cancelled(): self.vcs_results.put((pane, generation, path, status))
+            finally:
+                with self._vcs_workers_lock:
+                    self._vcs_workers.discard(threading.current_thread())
+        worker = threading.Thread(target=work, daemon=True, name=f'vcs-{pane.side}-{generation}')
+        with self._vcs_workers_lock:
+            self._vcs_workers.add(worker)
+        worker.start()
 
     def poll_results(self):
         if self.closed:
@@ -649,13 +659,15 @@ class App:
                     self.status.set(value)
                     if not self.tabs: self.show_panels()
                     continue
+                self.invalidate_markdown_render(widget)
                 widget.config(state='normal'); widget.delete('1.0', 'end')
                 widget.insert('end', value)
                 widget._markdown_blocks = segments
                 widget._markdown_prefix = value
                 widget._code_spans = spans
                 if segments is not None:
-                    render_markdown(widget, segments, self.palette)
+                    self.render_markdown_incrementally(widget, segments,
+                        lambda key=key, frame=frame: self.tabs.get(key) is not frame)
                     self.apply_workspace_colors(widget)
                 elif spans:
                     apply_highlight(widget, spans, self.palette)
@@ -708,6 +720,13 @@ class App:
             self.preview_job = None
         self.root.after_cancel(self.poll_job)
         self.service.close()
+        # Cancellation kills each state subprocess; wait for its handles to be
+        # released before callers tear down the directories just displayed.
+        with self._vcs_workers_lock:
+            workers = tuple(self._vcs_workers)
+        deadline = time.monotonic() + 4
+        for worker in workers:
+            worker.join(timeout=max(0, deadline - time.monotonic()))
         # Complete Tk's deferred theme/layout notifications before teardown.
         self.root.update_idletasks()
         self.root.destroy()
@@ -851,6 +870,7 @@ class App:
         return 'break'
 
     def set_preview(self, value, segments=None, spans=None):
+        self.invalidate_markdown_render(self.preview)
         self.preview.config(state='normal'); self.preview.delete('1.0', 'end')
         self.preview.configure(wrap='word' if segments is not None else 'none')
         self.preview.insert('1.0', value)
@@ -858,11 +878,24 @@ class App:
         self.preview._markdown_prefix = value
         self.preview._code_spans = spans
         if segments is not None:
-            render_markdown(self.preview, segments, self.palette)
+            generation = self.preview_generation
+            self.render_markdown_incrementally(self.preview, segments,
+                lambda: generation != self.preview_generation or not self.focus_mode)
             self.apply_workspace_colors(self.preview)
         elif spans:
             apply_highlight(self.preview, spans, self.palette)
         self.preview.config(state='disabled')
+
+    @staticmethod
+    def invalidate_markdown_render(widget):
+        widget._markdown_render_epoch = getattr(widget, '_markdown_render_epoch', 0) + 1
+
+    def render_markdown_incrementally(self, widget, segments, is_stale=lambda: False):
+        epoch = getattr(widget, '_markdown_render_epoch', 0)
+        def cancelled():
+            return (self.closed or getattr(widget, '_markdown_render_epoch', 0) != epoch
+                    or is_stale() or not widget.winfo_exists())
+        render_markdown(widget, segments, self.palette, incremental=True, cancelled=cancelled)
 
     def update_preview(self, pane):
         if not self.focus_mode or pane is not self.active or not hasattr(self, 'preview'):
@@ -922,7 +955,7 @@ class App:
                                                 cancelled=cancelled)
                     table_cells = sum(sum(len(row) for row in block.get('rows', ()))
                                       for block in segments if isinstance(block, dict) and block.get('kind') == 'table')
-                    if len(segments) > 500 or table_cells > 100:
+                    if len(segments) > 500 or table_cells > 400:
                         self.preview_results.put((generation, value + '[文档格式较复杂，预览显示原文；打开文件可阅读完整渲染]\n\n' + text, None, None))
                         return
                     spans = None
@@ -1019,9 +1052,10 @@ class App:
                     apply_highlight(widget, widget._code_spans, self.palette)
                 continue
             position = widget.yview()[0]
+            self.invalidate_markdown_render(widget)
             widget.config(state='normal'); widget.delete('1.0', 'end')
             widget.insert('end', widget._markdown_prefix)
-            render_markdown(widget, widget._markdown_blocks, self.palette)
+            self.render_markdown_incrementally(widget, widget._markdown_blocks)
             self.apply_workspace_colors(widget)
             widget.config(state='disabled'); widget.yview_moveto(position)
         if persist and self.appearance_path is not None:
@@ -1253,7 +1287,7 @@ class App:
                 if cancelled(): return
                 cells = sum(sum(len(row) for row in block.get('rows', ()))
                             for block in blocks if isinstance(block, dict) and block.get('kind') == 'table')
-                if len(blocks) > 500 or cells > 100:
+                if len(blocks) > 500 or cells > 400:
                     self.reading_results.put((key, frame, widget, fallback, None, None)); return
                 self.reading_results.put((key, frame, widget, '', blocks, None))
             except Exception as exc:

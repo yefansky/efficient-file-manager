@@ -88,6 +88,24 @@ def pump(root, predicate, timeout=8):
 
 
 class StatusUI(unittest.TestCase):
+    def test_close_waits_for_cancelled_status_worker(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['PROTOTYPE_TEST_ROOT']) as tmp:
+            base = Path(tmp); left = base/'left'; right = base/'right'
+            left.mkdir(); right.mkdir()
+            started, finished = threading.Event(), threading.Event()
+            def scan(path, cancelled=lambda: False):
+                started.set()
+                while not cancelled(): time.sleep(.01)
+                time.sleep(.1)  # model the subprocess releasing its handles
+                finished.set()
+                return {}
+            root = tk.Tk(); root.withdraw()
+            with patch('app.scan_directory', side_effect=scan):
+                app = App(root, left, right, SlowService())
+                pump(root, started.is_set)
+                app.close()
+                self.assertTrue(finished.is_set(), '关闭窗口前未等待状态子进程释放')
+
     def test_status_repaint_preserves_selection_and_survives_filter(self):
         tmp = tempfile.TemporaryDirectory(dir=os.environ['PROTOTYPE_TEST_ROOT'])
         base = Path(tmp.name); left=base/'left'; right=base/'right'

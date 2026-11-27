@@ -161,12 +161,26 @@ def prepare_markdown(source, document_path=None, cancelled=None):
     """Prepare on a worker thread; network images never fetched."""
     prepared, rich_count, diagram_count, syntax_count, syntax_chars = [], 0, 0, 0, 0
     segments = markdown_segments(source, document_path)
-    formula_items = [(text, tags[0] == '__formula_block__') for text, tags in segments
-                     if tags and tags[0] in ('__formula_inline__', '__formula_block__')][:MAX_RICH_ITEMS]
-    formulas = iter(())
+    formula_items, budget_used = [], 0
+    for text, tags in segments:
+        if tags and tags[0] in ('__formula_inline__', '__formula_block__', '__image__', '__mermaid__'):
+            budget_used += 1
+            if budget_used <= MAX_RICH_ITEMS and tags[0] in ('__formula_inline__', '__formula_block__'):
+                formula_items.append((text, tags[0] == '__formula_block__'))
+        elif tags and tags[0] == '__table__' and len(tags) > 1:
+            for row in json.loads(tags[1]).get('cells', []):
+                for cell in row:
+                    for _, marks in cell:
+                        special = next((mark for mark in marks if mark.startswith(('formula@', 'image@'))), None)
+                        if special:
+                            budget_used += 1
+                            if budget_used <= MAX_RICH_ITEMS and special.startswith('formula@'):
+                                formula_items.append((special[8:], False))
+    formula_items = list(dict.fromkeys(formula_items))[:MAX_RICH_ITEMS]
+    formulas = {}
     if formula_items and not (cancelled and cancelled()):
         from markdown_math_table import render_formulas_png
-        formulas = iter(render_formulas_png(formula_items, cancelled=cancelled))
+        formulas = dict(zip(formula_items, render_formulas_png(formula_items, cancelled=cancelled)))
     for text, tags in segments:
         if cancelled and cancelled():
             return prepared
@@ -181,7 +195,29 @@ def prepare_markdown(source, document_path=None, cancelled=None):
             prepared.append((text, tags)); continue
         if kind == '__table__':
             metadata = json.loads(tags[1]) if len(tags) > 1 else {}
-            prepared.append({'kind':'table', 'rows':json.loads(text), **metadata}); continue
+            for row in metadata.get('cells', []):
+                for cell in row:
+                    for index, (content, marks) in enumerate(cell):
+                        if cancelled and cancelled(): return prepared
+                        special = next((mark for mark in marks if mark.startswith(('image@', 'formula@'))), None)
+                        if not special: continue
+                        rich_count += 1
+                        if rich_count > MAX_RICH_ITEMS:
+                            cell[index] = (f'{content} [富内容超过 {MAX_RICH_ITEMS} 项]', ('code',)); continue
+                        try:
+                            if special.startswith('image@'):
+                                image = _load_local_image(special[6:], document_path)
+                                role = 'graphic'
+                            else:
+                                png, error = formulas.get((special[8:], False), (None, '公式数量超过限制'))
+                                if error or not png: raise ValueError(error or '公式结果为空')
+                                with Image.open(io.BytesIO(png)) as obj: image = obj.convert('RGBA').copy()
+                                role = 'formula'
+                            image.thumbnail((280, 180))
+                            cell[index] = {'kind':'image', 'role':role, 'image':image, 'alt':content}
+                        except Exception as exc:
+                            cell[index] = (f'{content} [无法渲染：{exc}]', ('code',))
+            prepared.append({'kind':'table', 'rows':json.loads(text), 'document_path':document_path, **metadata}); continue
         rich_count += 1
         if rich_count > MAX_RICH_ITEMS:
             original = tags[2] + '：' + tags[1] if kind == '__image__' else text
@@ -196,7 +232,7 @@ def prepare_markdown(source, document_path=None, cancelled=None):
                 with Image.open(io.BytesIO(_render_diagram(text, cancelled=cancelled))) as obj:
                     obj.thumbnail((1100, 1600)); image = obj.convert('RGBA').copy()
             else:
-                png, error = next(formulas, (None, '公式数量超过限制'))
+                png, error = formulas.get((text, kind == '__formula_block__'), (None, '公式数量超过限制'))
                 if error or not png: raise ValueError(error or '公式结果为空')
                 with Image.open(io.BytesIO(png)) as obj:
                     obj.thumbnail((1100, 800)); image = obj.convert('RGBA').copy()
@@ -223,7 +259,7 @@ def text_while_loading(source):
     return output
 
 
-def render_markdown(widget, segments, palette=None):
+def render_markdown(widget, segments, palette=None, *, incremental=False, cancelled=None):
     """Apply prepared blocks to Tk on its owning thread."""
     for window in getattr(widget, '_rich_windows', []):
         if window.winfo_exists(): window.destroy()
@@ -263,7 +299,9 @@ def render_markdown(widget, segments, palette=None):
             if block.get('block'): widget.insert('end', '\n')
         elif isinstance(block, dict) and block['kind'] == 'table':
             try: widget._rich_windows.append(insert_table(widget, block['rows'], max_width=content_width, palette=p,
-                                                          formatting=block.get('cells'), alignments=block.get('alignments')))
+                                                          formatting=block.get('cells'), alignments=block.get('alignments'),
+                                                          document_path=block.get('document_path'), incremental=incremental,
+                                                          cancelled=cancelled))
             except (ValueError, RichMarkdownError) as exc:
                 widget.insert('end', f'[表格无法渲染：{exc}]\n', ('code',))
                 for row in block['rows']: widget.insert('end', ' | '.join(row) + '\n')

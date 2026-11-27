@@ -23,7 +23,7 @@ class MarkdownTableDetailTests(unittest.TestCase):
         self.assertEqual(table['rows'][2], ['a|b', '', '删除'])
         self.assertIn(['粗体', ['strong']], table['cells'][1][0])
         self.assertIn(['code', ['code']], table['cells'][1][1])
-        self.assertIn(['链接', ['link']], table['cells'][1][2])
+        self.assertIn(['链接', ['link', 'href@https://example.org']], table['cells'][1][2])
         render_markdown(self.widget, blocks); self.root.update_idletasks()
         def descendants(widget):
             for child in widget.winfo_children():

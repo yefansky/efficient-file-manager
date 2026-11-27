@@ -22,7 +22,9 @@ def _run(args, cwd, cancelled):
         if cancelled(): return None
         env = os.environ.copy()
         env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1')
-        child = subprocess.Popen(args, cwd=str(cwd), stdin=subprocess.DEVNULL,
+        # Git uses -C and SVN receives an absolute target, so the subprocess
+        # must not hold the browsed directory as its Windows working directory.
+        child = subprocess.Popen(args, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
                                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         chunks, size, too_large = [], [0], threading.Event()
@@ -128,7 +130,7 @@ def _git(path, cancelled):
 
 def scan_directory(path, cancelled=lambda: False):
     """Map immediate entry names to verified statuses; absent means unknown."""
-    path = Path(path)
+    path = Path(path).absolute()
     if cancelled(): return {}
     # SVN may coexist with Git; prefer actual SVN entries, then fill remaining.
     svn = _svn(path, cancelled)
