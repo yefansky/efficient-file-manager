@@ -39,6 +39,21 @@ if not exist "%YAZI_GUI_BRIDGE%" (
   echo 构建完成但未找到 Yazi 文件服务。
   goto fail
 )
+set "YAZI_GUI_PLUGIN_CONFIG=%BASE%\plugin-config"
+set "YAZI_GUI_PLUGIN_RUNTIME=%BASE%\plugin-runtime"
+if not exist "%YAZI_GUI_PLUGIN_CONFIG%\plugins" mkdir "%YAZI_GUI_PLUGIN_CONFIG%\plugins" || goto fail
+if not exist "%YAZI_GUI_PLUGIN_RUNTIME%" mkdir "%YAZI_GUI_PLUGIN_RUNTIME%" || goto fail
+echo 正在离线构建适配插件运行器，请稍候……
+"%TOOL%\cargo.exe" build --offline --locked --manifest-path "gui-prototype\plugin_context\Cargo.toml" --bin plugin_runner
+if errorlevel 1 (
+  echo 插件运行器构建失败，不会运行旧版本。
+  goto fail
+)
+set "YAZI_GUI_PLUGIN_RUNNER=%CARGO_TARGET_DIR%\debug\plugin_runner.exe"
+if not exist "%YAZI_GUI_PLUGIN_RUNNER%" (
+  echo 构建完成但未找到插件运行器。
+  goto fail
+)
 if "%YAZI_GUI_BUILD_ONLY%"=="1" (
   echo Yazi 文件服务构建成功。
   exit /b 0

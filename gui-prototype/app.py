@@ -1,19 +1,53 @@
 """A deliberately read-only Windows file manager vertical slice."""
 import os
+import ctypes
 import sys
 import queue
 import threading
+import uuid
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, messagebox, simpledialog
 from pathlib import Path
 from core import locate, read_preview
 from yazi_service import YaziDirectoryService
+from file_operations import plan_operation, execute_operation, OperationError
+from context_menu import ContextMenu, ComparisonSelection, ExternalToolError
+from plugin_context.contract import PluginContext
+from plugin_context.runner import PluginRunner, PluginError
 
 BG = '#101a2a'
 PANEL = '#18273a'
 FG = '#e6edf7'
 MUTED = '#9bacbf'
 ACCENT = '#50c9bb'
+
+# Stable, cached text icons; no per-file Windows shell icon extraction.
+ICON_BY_SUFFIX = {**dict.fromkeys(('.py','.rs','.js','.ts','.tsx','.jsx','.c','.cpp','.h','.cs','.java','.lua','.go','.sh','.ps1','.bat','.html','.css','.json','.toml','.yaml','.yml'), '◇ 代码'), **dict.fromkeys(('.txt','.md','.log','.ini','.csv'), '▤ 文本'), **dict.fromkeys(('.png','.jpg','.jpeg','.gif','.webp','.bmp','.svg'), '▧ 图片'), **dict.fromkeys(('.mp3','.wav','.flac','.ogg','.mp4','.mkv','.mov'), '♪ 媒体'), **dict.fromkeys(('.zip','.7z','.rar','.tar','.gz'), '▣ 压缩'), **dict.fromkeys(('.pdf','.doc','.docx','.xls','.xlsx','.ppt','.pptx'), '▥ 文档')}
+
+def entry_icon(item):
+    return '▸ 文件夹' if item.is_dir else ICON_BY_SUFFIX.get(item.path.suffix.casefold(), '▫ 文件')
+
+class PluginChooser(simpledialog.Dialog):
+    def __init__(self, parent, names):
+        self.names = names
+        super().__init__(parent, '选择适配插件')
+
+    def body(self, parent):
+        tk.Label(parent, text='适配插件以当前用户权限运行，并非沙箱。').pack(anchor='w')
+        self.listbox = tk.Listbox(parent, exportselection=False, height=min(10, len(self.names)))
+        self.listbox.pack(fill='both', expand=True)
+        for name in self.names:
+            self.listbox.insert('end', name)
+        self.listbox.selection_set(0)
+        self.listbox.bind('<Double-Button-1>', lambda event: self.ok())
+        return self.listbox
+
+    def apply(self):
+        selected = self.listbox.curselection()
+        self.result = self.names[selected[0]] if selected else None
+
+def choose_plugin(parent, names):
+    return PluginChooser(parent, names).result
 
 class Pane(tk.Frame):
     def __init__(self, app, parent, side, start):
@@ -24,9 +58,23 @@ class Pane(tk.Frame):
         self.path_error = None
         self.nav_generation = 0
         self.nav_pending = False
+        self.tab_states = [{'id': uuid.uuid4().hex, 'path': Path(start), 'selected': None}]
+        self.tab_index = 0
+        self.tab_switching = False
         header = tk.Frame(self, bg=PANEL); header.pack(fill='x', padx=12, pady=(10, 4))
         self.title = tk.Label(header, text=side + '  文件面板', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 10, 'bold')); self.title.pack(side='left')
-        tk.Button(header, text='↑ 上一级', command=self.up, relief='flat', bg='#263b50', fg=FG).pack(side='right')
+        tk.Button(header, text='↑ 上一级 (Alt+↑)', command=self.up, relief='flat', bg='#263b50', fg=FG).pack(side='right')
+        tk.Button(header, text='新标签 (Ctrl+T)', command=self.new_tab, relief='flat', bg='#263b50', fg=FG).pack(side='right', padx=3)
+        tk.Button(header, text='关闭标签 (Ctrl+W)', command=self.close_tab, relief='flat', bg='#263b50', fg=FG).pack(side='right')
+        drive_row = tk.Frame(self, bg=PANEL); drive_row.pack(fill='x', padx=12, pady=(0, 4))
+        tk.Label(drive_row, text='盘符 (Alt+D)', bg=PANEL, fg=MUTED).pack(side='left')
+        self.drive = ttk.Combobox(drive_row, state='readonly', width=25, values=self.available_drives())
+        self.drive.pack(side='left', padx=6); self.drive.bind('<<ComboboxSelected>>', self.choose_drive)
+        self.drive.bind('<FocusIn>', self.activate)
+        self.tab_bar = ttk.Notebook(self, height=1)
+        self.tab_bar.pack(fill='x', padx=12)
+        self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(Path(start)))
+        self.tab_bar.bind('<<NotebookTabChanged>>', self.change_tab)
         self.path = tk.StringVar(value=str(start))
         self.path_entry = tk.Entry(self, textvariable=self.path, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat', font=('Microsoft YaHei UI', 10))
         self.path_entry.pack(fill='x', padx=12, ipady=6); self.path_entry.bind('<Return>', lambda e: self.navigate(self.path.get()))
@@ -40,6 +88,9 @@ class Pane(tk.Frame):
         self.list.bind('<FocusIn>', self.activate); self.list.bind('<Button-1>', self.activate)
         self.list.bind('<Double-Button-1>', self.open_selected); self.list.bind('<Return>', self.open_selected)
         self.list.bind('<KeyPress>', self.on_list_key)
+        self.list.bind('<<ListboxSelect>>', self.selection_changed)
+        self.list.bind('<ButtonRelease-1>', self.selection_changed)
+        self.list.bind('<Button-3>', self.context_click)
         bottom = tk.Frame(self, bg=PANEL); bottom.pack(fill='x', padx=12, pady=10)
         tk.Label(bottom, text='定位', bg=PANEL, fg=MUTED).pack(side='left')
         self.query = tk.StringVar(); self.query.trace_add('write', self.on_query)
@@ -80,9 +131,106 @@ class Pane(tk.Frame):
         self.path_error = None
         self.error_text.set('')
         self.current_path = resolved; self.path.set(str(resolved)); self.entries = entries; self.list.delete(0, 'end')
+        self.tab_states[self.tab_index]['path'] = resolved
+        self.tab_bar.tab(self.tab_index, text=self.tab_label(resolved))
         for item in entries:
-            self.list.insert('end', ('▸  ' if item.is_dir else '    ') + item.name)
-        self.query.set(''); self.app.status.set(f'{self.side}侧：{resolved} · {len(entries)} 项（Yazi）')
+            self.list.insert('end', f'{entry_icon(item)}  {item.name}')
+        self.query.set('')
+        saved = self.tab_states[self.tab_index].get('selected')
+        if saved is not None:
+            for index, entry in enumerate(self.entries):
+                if str(entry.path) == saved:
+                    self.list.selection_set(index); self.list.activate(index); self.list.see(index); break
+        self.app.status.set(f'{self.side}侧：{resolved} · {len(entries)} 项（Yazi）')
+        self.selection_changed()
+
+    @staticmethod
+    def available_drives():
+        if os.name != 'nt':
+            return ('/',)
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        return tuple(f'{chr(65 + i)}:\\' for i in range(26) if mask & (1 << i))
+
+    @staticmethod
+    def tab_label(path):
+        return path.name or str(path)
+
+    def save_tab(self):
+        state = self.tab_states[self.tab_index]
+        if self.current_path is not None:
+            state['path'] = self.current_path
+        selected = self.selected()
+        state['selected'] = str(selected.path) if selected else None
+
+    def new_tab(self, path=None):
+        path = Path(path or self.current_path or self.path.get())
+        self.tab_states.append({'id': uuid.uuid4().hex, 'path': path, 'selected': None})
+        self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(path))
+        self.tab_bar.select(len(self.tab_states) - 1)
+        self.activate()
+        return 'break'
+
+    def close_tab(self, event=None):
+        if len(self.tab_states) == 1:
+            self.app.status.set('每侧至少保留一个标签'); return 'break'
+        index = self.tab_index
+        self.tab_switching = True
+        self.nav_generation += 1
+        self.tab_bar.forget(index)
+        del self.tab_states[index]
+        self.tab_index = min(index, len(self.tab_states) - 1)
+        self.tab_bar.select(self.tab_index)
+        self.tab_switching = False
+        self.load_tab(self.tab_index)
+        return 'break'
+
+    def change_tab(self, event=None):
+        if self.tab_switching or not self.tab_bar.select(): return
+        index = self.tab_bar.index(self.tab_bar.select())
+        if index == self.tab_index: return
+        self.save_tab()
+        self.tab_index = index
+        self.load_tab(index)
+        self.activate()
+
+    def load_tab(self, index):
+        self.nav_generation += 1
+        self.current_path = None
+        self.path_error = None
+        self.entries = []
+        self.list.delete(0, 'end')
+        self.query.set('')
+        self.path.set(str(self.tab_states[index]['path']))
+        self.navigate(self.tab_states[index]['path'])
+        self.selection_changed()
+
+    def choose_drive(self, event=None):
+        selected_drive = self.drive.get()
+        if not selected_drive: return
+        self.activate()
+        for index, state in enumerate(self.tab_states):
+            if Path(state['path']).anchor.casefold() == selected_drive.casefold():
+                self.tab_bar.select(index)
+                if index == self.tab_index: self.list.focus_set()
+                return
+        self.new_tab(selected_drive)
+
+    def context_click(self, event):
+        self.activate()
+        index = self.list.nearest(event.y)
+        bounds = self.list.bbox(index) if self.entries else None
+        item = None
+        if bounds and bounds[1] <= event.y < bounds[1] + bounds[3]:
+            if not self.list.selection_includes(index):
+                self.list.selection_clear(0, 'end'); self.list.selection_set(index); self.list.activate(index)
+            item = self.entries[index]
+        if hasattr(self.app, 'show_context_menu'):
+            self.app.show_context_menu(self, item, event)
+        return 'break'
+
+    def selection_changed(self, event=None):
+        if hasattr(self.app, 'update_preview'):
+            self.app.update_preview(self)
 
     def up(self):
         self.navigate(self.current_path.parent if self.current_path else Path(self.path.get()).parent)
@@ -135,14 +283,33 @@ class App:
         executable = os.environ.get('YAZI_GUI_BRIDGE', '')
         self.service = service or YaziDirectoryService(executable)
         self.results = queue.Queue()
+        self.operation_results = queue.Queue()
+        self.operation_running = False
+        self.comparison = ComparisonSelection()
+        self.plugin_results = queue.Queue()
+        self.plugin_running = False
+        self.preview_results = queue.Queue()
+        self.preview_generation = 0
+        self.focus_mode = False
         self.closed = False
         self.root = root; root.title('私有文件管理器 · 图形原型'); root.geometry('1200x760'); root.minsize(760, 500); root.configure(bg=BG)
         self.status = tk.StringVar(value='只读原型')
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.poll_job = root.after(30, self.poll_results)
-        top = tk.Frame(root, bg=BG); top.pack(fill='x', padx=18, pady=(16, 8))
+        top = tk.Frame(root, bg=BG); top.pack(fill='x', padx=18, pady=(10, 6))
+        self.toolbar = top
+        self.comparison_status = tk.StringVar(value='比较：未选择')
+        self.mode_button = tk.Button(top, text='单栏预览 (Ctrl+M)', command=self.toggle_focus_mode, bg='#24596a', fg=FG, relief='flat', padx=9, pady=4)
+        self.mode_button.pack(side='left', padx=(0, 8))
+        tk.Button(top, text='切换栏 (Tab)', command=self.switch_active_button, bg='#263b50', fg=FG, relief='flat', padx=9, pady=4).pack(side='left', padx=(0, 12))
         tk.Label(top, text='文件工作台', bg=BG, fg=FG, font=('Microsoft YaHei UI', 17, 'bold')).pack(side='left')
-        tk.Label(top, text='图形原型  /  只读', bg=BG, fg=MUTED, font=('Microsoft YaHei UI', 10)).pack(side='left', padx=14)
+        actions = tk.Frame(root, bg=BG); actions.pack(fill='x', padx=18, pady=(0, 5))
+        for label, action in [('复制到另一侧 (F5)', 'copy'), ('移动到另一侧 (F6)', 'move')]:
+            tk.Button(actions, text=label, command=lambda a=action: self.operate_active(a), bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
+        tk.Button(actions, text='比较第一项 (Ctrl+Shift+1)', command=self.compare_choose, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
+        tk.Button(actions, text='比较第二项 (Ctrl+Shift+2)', command=self.compare_second, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
+        tk.Button(actions, text='取消比较', command=self.compare_clear, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
+        tk.Button(actions, text='适配插件 (Ctrl+P)', command=self.run_plugin, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
         tk.Button(top, text='返回双栏', command=self.show_panels, bg='#263b50', fg=FG, relief='flat', padx=12, pady=5).pack(side='right')
         self.body = tk.Frame(root, bg=BG); self.body.pack(fill='both', expand=True, padx=18, pady=8)
         self.panels = tk.Frame(self.body, bg=BG); self.panels.pack(fill='both', expand=True)
@@ -151,13 +318,36 @@ class App:
         if startup_errors:
             self.status.set('；'.join(startup_errors))
         self.left.pack(side='left', fill='both', expand=True, padx=(0,5)); self.right.pack(side='left', fill='both', expand=True, padx=(5,0))
+        self.preview_frame = tk.Frame(self.panels, bg=PANEL)
+        tk.Label(self.preview_frame, text='预览 · 只读文本（非完整 Yazi 预览）', bg=PANEL, fg=ACCENT, anchor='w').pack(fill='x', padx=10, pady=7)
+        self.preview = tk.Text(self.preview_frame, wrap='none', bg='#111e2d', fg=FG, state='disabled')
+        preview_y = ttk.Scrollbar(self.preview_frame, orient='vertical', command=self.preview.yview)
+        preview_x = ttk.Scrollbar(self.preview_frame, orient='horizontal', command=self.preview.xview)
+        self.preview.configure(yscrollcommand=preview_y.set, xscrollcommand=preview_x.set)
+        preview_y.pack(side='right', fill='y'); preview_x.pack(side='bottom', fill='x'); self.preview.pack(fill='both', expand=True, padx=8, pady=5)
         self.reading = tk.Frame(self.body, bg=PANEL)
         tk.Label(self.reading, text='阅读工作区  ·  只读，不保存', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 12, 'bold')).pack(anchor='w', padx=14, pady=12)
         self.notebook = ttk.Notebook(self.reading); self.notebook.pack(fill='both', expand=True, padx=12, pady=(0,12))
         self.tabs = {}
         tk.Label(root, textvariable=self.status, anchor='w', bg='#0a1421', fg=MUTED, padx=18, pady=7).pack(fill='x', side='bottom')
+        tk.Label(root, textvariable=self.comparison_status, anchor='w', bg='#0a1421', fg=ACCENT, padx=18).pack(fill='x', side='bottom')
         self.set_active(self.left); self.left.list.focus_set()
         root.bind('<Tab>', self.switch_pane)
+        root.bind('<Control-m>', lambda e: self.toggle_focus_mode())
+        root.bind('<Control-t>', lambda e: self.active.new_tab())
+        root.bind('<Control-w>', lambda e: self.active.close_tab())
+        root.bind('<Control-Tab>', self.next_tab)
+        root.bind('<Alt-d>', self.focus_drives)
+        root.bind('<Alt-Up>', lambda e: (self.active.up(), 'break')[1])
+        root.bind('<F5>', lambda e: self.operate_active('copy', require_list=True))
+        root.bind('<F6>', lambda e: self.operate_active('move', require_list=True))
+        root.bind('<Shift-F10>', self.keyboard_context_menu)
+        root.bind('<Control-Shift-KeyPress-1>', lambda e: self.compare_choose())
+        root.bind('<Control-Shift-KeyPress-2>', lambda e: self.compare_second())
+        root.bind('<Control-Shift-exclam>', lambda e: self.compare_choose())
+        root.bind('<Control-Shift-at>', lambda e: self.compare_second())
+        root.bind('<Control-r>', lambda e: self.refresh_pane(self.active))
+        root.bind('<Control-p>', lambda e: self.run_plugin())
 
     def submit_navigation(self, pane, generation, path):
         def work():
@@ -177,13 +367,99 @@ class App:
             except queue.Empty:
                 break
             pane.finish_navigation(generation, result, error)
+        while True:
+            try:
+                generation, value = self.preview_results.get_nowait()
+            except queue.Empty:
+                break
+            if generation == self.preview_generation and self.focus_mode:
+                self.set_preview(value)
+        while True:
+            try:
+                ok, text, source_pane, source_dir, target_pane, target_dir = self.operation_results.get_nowait()
+            except queue.Empty:
+                break
+            self.operation_running = False
+            self.status.set(text)
+            if not ok:
+                messagebox.showerror('文件操作失败', text, parent=self.root)
+            else:
+                if source_pane.current_path == source_dir and not source_pane.nav_pending:
+                    source_pane.navigate(source_dir)
+                if target_pane.current_path == target_dir and not target_pane.nav_pending:
+                    target_pane.navigate(target_dir)
+        while True:
+            try:
+                ok, text = self.plugin_results.get_nowait()
+            except queue.Empty:
+                break
+            self.plugin_running = False
+            self.status.set(text)
+            if not ok:
+                messagebox.showerror('插件执行失败', text, parent=self.root)
         self.poll_job = self.root.after(30, self.poll_results)
 
     def close(self):
+        if self.operation_running or self.plugin_running:
+            messagebox.showwarning('任务进行中', '请等待文件操作或插件完成后再关闭窗口。', parent=self.root)
+            return
         self.closed = True
         self.root.after_cancel(self.poll_job)
         self.service.close()
         self.root.destroy()
+
+    def toggle_focus_mode(self):
+        if self.reading.winfo_ismapped():
+            self.reading.pack_forget(); self.panels.pack(fill='both', expand=True)
+        self.focus_mode = not self.focus_mode
+        self.left.pack_forget(); self.right.pack_forget(); self.preview_frame.pack_forget()
+        if self.focus_mode:
+            self.active.pack(side='left', fill='both', expand=True, padx=(0, 5))
+            self.preview_frame.pack(side='left', fill='both', expand=True, padx=(5, 0))
+            self.mode_button.config(text='返回双栏 (Ctrl+M)')
+            self.update_preview(self.active)
+        else:
+            self.preview_generation += 1
+            self.left.pack(side='left', fill='both', expand=True, padx=(0, 5))
+            self.right.pack(side='left', fill='both', expand=True, padx=(5, 0))
+            self.mode_button.config(text='单栏预览 (Ctrl+M)')
+        self.active.list.focus_set()
+        return 'break'
+
+    def next_tab(self, event=None):
+        pane = self.active
+        pane.tab_bar.select((pane.tab_index + 1) % len(pane.tab_states))
+        return 'break'
+
+    def focus_drives(self, event=None):
+        self.active.drive.focus_set()
+        return 'break'
+
+    def set_preview(self, value):
+        self.preview.config(state='normal'); self.preview.delete('1.0', 'end')
+        self.preview.insert('1.0', value); self.preview.config(state='disabled')
+
+    def update_preview(self, pane):
+        if not self.focus_mode or pane is not self.active or not hasattr(self, 'preview'):
+            return
+        self.preview_generation += 1
+        generation = self.preview_generation
+        item = pane.selected()
+        if item is None:
+            self.set_preview('选择文件查看预览；目录按 Enter 进入。')
+            return
+        if item.is_dir:
+            self.set_preview(f'目录：{item.path}\n按 Enter 进入。')
+            return
+        self.set_preview('正在读取预览…')
+        def work():
+            try:
+                text, encoding = read_preview(item.path)
+                value = f'{item.path}  ·  {encoding}  ·  只读\n\n{text}'
+            except (OSError, ValueError) as exc:
+                value = f'无法预览：{exc}'
+            self.preview_results.put((generation, value))
+        threading.Thread(target=work, daemon=True, name=f'preview-{generation}').start()
 
     def context_snapshot(self):
         """Freeze the current, fully loaded source and target for controlled probes."""
@@ -199,15 +475,155 @@ class App:
             'selected_paths': [str(selected.path)] if selected else [],
         }
 
+    def refresh_pane(self, pane):
+        if pane.current_path is not None and not pane.nav_pending:
+            pane.navigate(pane.current_path)
+        return 'break'
+
+    def run_plugin(self):
+        if self.plugin_running:
+            messagebox.showwarning('适配插件', '请等待当前插件完成。', parent=self.root)
+            return 'break'
+        try:
+            snapshot = self.context_snapshot()
+            target = self.right if self.active is self.left else self.left
+            snapshot.update(active_tab_id=self.active.tab_states[self.active.tab_index]['id'],
+                            target_tab_id=target.tab_states[target.tab_index]['id'],
+                            mode='focus' if self.focus_mode else 'dual')
+            context = PluginContext.from_snapshot(snapshot)
+            exe = os.environ.get('YAZI_GUI_PLUGIN_RUNNER', '')
+            config = os.environ.get('YAZI_GUI_PLUGIN_CONFIG', '')
+            runtime = os.environ.get('YAZI_GUI_PLUGIN_RUNTIME', '')
+            if not all((exe, config, runtime)):
+                raise PluginError('插件运行器未配置，请使用双击启动入口')
+            runner = PluginRunner(exe, config, runtime)
+            names = runner.discover()
+            if not names:
+                raise PluginError(f'未发现声明 gui-context-v1 的适配插件。插件目录：{config}')
+            name = choose_plugin(self.root, names)
+            if not name:
+                return 'break'
+            if name not in names:
+                raise PluginError('插件名称不在可用列表中')
+        except (ValueError, OSError, PluginError) as exc:
+            messagebox.showerror('适配插件', str(exc), parent=self.root)
+            return 'break'
+        self.status.set(f'正在运行适配插件：{name}')
+        self.plugin_running = True
+        def work():
+            try:
+                result = runner.run(name, context)
+                self.plugin_results.put((True, f'插件 {name} 完成：{result}'))
+            except Exception as exc:
+                self.plugin_results.put((False, f'插件 {name} 失败：{exc}'))
+        threading.Thread(target=work, daemon=True, name='gui-plugin').start()
+        return 'break'
+
+    def operate_active(self, kind, require_list=False):
+        if self.reading.winfo_ismapped() or (require_list and self.root.focus_get() not in (self.left.list, self.right.list)):
+            self.status.set('请先聚焦文件列表，再执行跨栏操作')
+            return 'break'
+        pane = self.active
+        item = pane.selected()
+        if item is None:
+            messagebox.showinfo('文件操作', '请先选择源文件。', parent=self.root)
+        else:
+            self.start_operation(kind, pane, item.path)
+        return 'break'
+
+    def start_operation(self, kind, pane, source, target_dir=None):
+        if self.operation_running:
+            messagebox.showwarning('文件操作', '请等待当前文件操作完成。', parent=self.root)
+            return
+        target = self.right if pane is self.left else self.left
+        if pane.nav_pending or target.nav_pending or pane.path_error or target.path_error or target.current_path is None:
+            messagebox.showerror('文件操作', '请等待两侧目录成功加载后再操作。', parent=self.root)
+            return
+        # A menu invocation may already have frozen the target directory.
+        target_dir = Path(target_dir) if target_dir is not None else target.current_path
+        try:
+            plan = plan_operation(kind, source, target_dir)
+        except OperationError as exc:
+            messagebox.showerror('无法准备文件操作', str(exc), parent=self.root)
+            return
+        label = '复制' if kind == 'copy' else '移动（剪切迁移）'
+        if not messagebox.askyesno('确认' + label, f'{label}文件？\n\n源：{plan.source}\n目标：{plan.destination}\n大小：{plan.size} 字节\n\n不会覆盖已存在的文件。操作期间请勿通过其他程序重命名或替换源文件及源、目标目录；并发替换保护尚未完成。', parent=self.root, default='no'):
+            self.status.set('操作已取消，文件未修改')
+            return
+        self.status.set(f'正在{label}：{plan.source} → {plan.destination}')
+        self.operation_running = True
+        def work():
+            try:
+                result = execute_operation(plan, confirmed=True)
+                self.operation_results.put((True, f'{label}完成：{result}', pane, plan.source.parent, target, target_dir))
+            except Exception as exc:
+                self.operation_results.put((False, f'{label}失败：{exc}', pane, plan.source.parent, target, target_dir))
+        threading.Thread(target=work, daemon=True, name='file-operation').start()
+
+    def show_context_menu(self, pane, item, event):
+        target = self.right if pane is self.left else self.left
+        frozen_target = target.current_path
+        callbacks = {
+            'open': self.open_file,
+            'enter': lambda path: pane.navigate(path),
+            'refresh': lambda: self.refresh_pane(pane),
+            'comparison_changed': lambda path: self.comparison_status.set(f'比较第一项：{path}' if path else '比较：未选择'),
+        }
+        if frozen_target is not None and not target.nav_pending and not target.path_error:
+            callbacks.update(copy=lambda path: self.start_operation('copy', pane, path, frozen_target), move=lambda path: self.start_operation('move', pane, path, frozen_target))
+        ContextMenu(self.root, callbacks, self.comparison).show(event.x_root, event.y_root, item.path if item else None, item.is_dir if item else False)
+
+    def keyboard_context_menu(self, event=None):
+        pane = self.active
+        class Position: pass
+        pos = Position()
+        pos.x_root = pane.list.winfo_rootx() + 20
+        pos.y_root = pane.list.winfo_rooty() + 20
+        self.show_context_menu(pane, pane.selected(), pos)
+        return 'break'
+
+    def compare_choose(self):
+        item = self.active.selected()
+        try:
+            if item is None: raise ExternalToolError('请先选择文件或文件夹')
+            self.comparison.select_first(item.path)
+            self.comparison_status.set(f'比较第一项：{item.path}')
+        except ExternalToolError as exc:
+            messagebox.showerror('比较', str(exc), parent=self.root)
+        return 'break'
+
+    def compare_clear(self):
+        self.comparison.clear()
+        self.comparison_status.set('比较：未选择')
+        return 'break'
+
+    def compare_second(self):
+        item = self.active.selected()
+        try:
+            if item is None: raise ExternalToolError('请先选择比较的第二项')
+            self.comparison.compare(item.path)
+        except ExternalToolError as exc:
+            messagebox.showerror('比较', str(exc), parent=self.root)
+        return 'break'
+
     def set_active(self, pane):
         self.active = pane
         for current in (getattr(self, 'left', None), getattr(self, 'right', None)):
             if current: current.config(highlightbackground=ACCENT if current is pane else PANEL)
 
+    def switch_active_button(self):
+        other = self.right if self.active is self.left else self.left
+        if self.focus_mode:
+            self.active.pack_forget()
+            other.pack(side='left', fill='both', expand=True, padx=(0, 5), before=self.preview_frame)
+        self.set_active(other)
+        other.list.focus_set()
+        if self.focus_mode: self.update_preview(other)
+        return 'break'
+
     def switch_pane(self, event):
         if self.panels.winfo_ismapped() and event.widget in (self.left.list, self.right.list):
-            other = self.right if self.active is self.left else self.left
-            other.list.focus_set(); self.set_active(other); return 'break'
+            return self.switch_active_button()
 
     def open_file(self, path):
         key = str(path)
@@ -229,7 +645,10 @@ class App:
         self.panels.pack_forget(); self.reading.pack(fill='both', expand=True)
 
     def show_panels(self):
-        self.reading.pack_forget(); self.panels.pack(fill='both', expand=True); self.active.list.focus_set()
+        self.reading.pack_forget(); self.panels.pack(fill='both', expand=True)
+        if self.focus_mode:
+            self.toggle_focus_mode()
+        self.active.list.focus_set()
 
 if __name__ == '__main__':
     start = Path.cwd()
