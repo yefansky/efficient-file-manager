@@ -130,6 +130,17 @@ class PreviewResponsivenessTests(unittest.TestCase):
             running[0] = False
             if timer[0]: self.root.after_cancel(timer[0])
 
+    def test_large_markdown_preview_renders_beyond_former_limit(self):
+        source = '# Large document\n\n' + ('ordinary line\n' * 7000) + '\nEND_OF_LONG_DOCUMENT\n'
+        self.assertGreater(len(source), 65536)
+        (self.left / 'slow.md').write_text(source, encoding='utf-8')
+        self.app.set_active(self.app.left)
+        self.app.toggle_focus_mode()
+        self.select('slow.md')
+        pump(self.root, lambda: 'END_OF_LONG_DOCUMENT' in self.app.preview.get('1.0', 'end'), timeout=12)
+        self.assertTrue(self.app.preview.tag_ranges('h1'))
+        self.assertNotIn('原文显示', self.app.preview.get('1.0', '3.0'))
+
     def test_directory_preview_and_fast_file_switch(self):
         self.app.set_active(self.app.left)
         self.app.toggle_focus_mode()

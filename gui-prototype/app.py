@@ -18,8 +18,11 @@ from plugin_context.runner import PluginRunner, PluginError
 from session_store import SessionStore, SessionError
 from markdown_preview import markdown_segments, prepare_markdown, text_while_loading, render_markdown
 from code_highlight import prepare_highlight, apply_highlight
+from html_preview import render_html_preview
+from zoom import ZoomController
 from themes import THEMES, DEFAULT_THEME, BASE_ROLES, load_preference, save_preference
 from vcs_status import scan_directory, STATUS_ICONS
+from shortcut_settings import DEFAULTS, ShortcutDialog, ShortcutError, ShortcutStore, display_shortcuts, relabel_shortcuts, tk_sequences
 
 BG = '#101a2a'
 PANEL = '#18273a'
@@ -27,10 +30,15 @@ FG = '#e6edf7'
 MUTED = '#9bacbf'
 ACCENT = '#50c9bb'
 
-# Rich text is displayed in small, cancellable Tk batches. This limit permits
-# ordinary documents with many inline spans while keeping pathological markup
-# bounded; longer or denser input remains readable as plain text.
-MAX_MARKDOWN_SEGMENTS = 1500
+# Rich rendering uses bounded background parsing and cancellable Tk batches.
+# The text reader still enforces its separate 2 MiB file-size limit.
+MAX_MARKDOWN_SEGMENTS = 12000
+MAX_MARKDOWN_CHARS = 512 * 1024
+MARKDOWN_SKELETON_CHARS = 65536
+
+def markdown_plain_fallback(source, notice):
+    """Preserve extreme documents while sharing the cancellable Tk scheduler."""
+    return [(notice, ())] + [(source[i:i + 2048], ()) for i in range(0, len(source), 2048)]
 
 def configure_workspace_style(root, palette=None):
     """One compact visual language for directory and reading tabs."""
@@ -134,7 +142,7 @@ class Pane(tk.Frame):
         self.list.bind('<ButtonRelease-1>', self.selection_changed)
         self.list.bind('<Button-3>', self.context_click)
         bottom = tk.Frame(self, bg=PANEL); bottom.pack(fill='x', padx=12, pady=10)
-        tk.Label(bottom, text='定位 Ctrl+F', bg=PANEL, fg=MUTED).pack(side='left')
+        tk.Label(bottom, text='定位 Ctrl+F · Esc 返回列表', bg=PANEL, fg=MUTED).pack(side='left')
         self.query = tk.StringVar(); self.query.trace_add('write', self.on_query)
         self.search = tk.Entry(bottom, textvariable=self.query, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat')
         self.search.pack(side='left', fill='x', expand=True, padx=7, ipady=4)
@@ -215,7 +223,7 @@ class Pane(tk.Frame):
         self.tab_states[self.tab_index]['path'] = resolved
         self.tab_bar.tab(self.tab_index, text=self.state_label(self.tab_states[self.tab_index]))
         self.filter_active = False
-        self.filter_button.config(text='过滤 (Ctrl+S)')
+        self.filter_button.config(text=self.app.shortcut_text('过滤 (Ctrl+S)'))
         self.visible_indices = list(range(len(entries)))
         self.render_entries()
         self.app.submit_vcs_status(self, generation, resolved)
@@ -472,7 +480,7 @@ class Pane(tk.Frame):
 
     def toggle_filter(self, event=None):
         self.filter_active = not self.filter_active
-        self.filter_button.config(text=('显示全部 (Ctrl+S)' if self.filter_active else '过滤 (Ctrl+S)'))
+        self.filter_button.config(text=self.app.shortcut_text('显示全部 (Ctrl+S)' if self.filter_active else '过滤 (Ctrl+S)'))
         if not self.search_pending:
             self.visible_indices = list(self.matches) if self.filter_active and self.query.get() else list(range(len(self.entries)))
             self.render_entries()
@@ -497,7 +505,22 @@ class Pane(tk.Frame):
         return 'break'
 
     def clear_search(self, event=None):
-        self.query.set(''); self.list.focus_set(); return 'break'
+        # Clearing the query invalidates outstanding async search results. When
+        # filtering was active, restore the complete list and its selection
+        # before returning focus; Backspace will then navigate to the parent.
+        selected = self.selected()
+        self.query.set('')
+        self.filter_active = False
+        self.filter_button.config(text=self.app.shortcut_text('过滤 (Ctrl+S)'))
+        if selected is not None:
+            for row, index in enumerate(self.visible_indices, 1):
+                if self.entries[index].path == selected.path:
+                    self.list.selection_clear(0, 'end')
+                    self.list.selection_set(row); self.list.activate(row); self.list.see(row)
+                    break
+        self.list.focus_set()
+        self.app.status.set('已退出定位，Backspace 返回上一级')
+        return 'break'
 
 class App:
     def __init__(self, root, left, right, service=None):
@@ -520,6 +543,9 @@ class App:
         self.appearance_error = None
         self.appearance_path = None
         self.theme_name = DEFAULT_THEME
+        self.shortcuts = dict(DEFAULTS)
+        self.shortcut_store = None
+        self.shortcut_error = None
         self.palette = THEMES[self.theme_name]
         session_data = None
         session_path = os.environ.get('YAZI_GUI_SESSION')
@@ -539,14 +565,21 @@ class App:
             except (OSError, SessionError) as exc:
                 if 'store' in locals(): store.close()
                 self.session_error = f'标签记录未启用，原记录不会覆盖：{exc}'
+        shortcut_path = Path(session_path).with_name('shortcuts.json') if session_path else None
+        self.shortcut_store = ShortcutStore(shortcut_path, writable=self.session_store is not None)
+        try:
+            self.shortcuts = self.shortcut_store.load()
+        except ShortcutError as exc:
+            self.shortcut_error = str(exc)
         self.preview_results = queue.Queue()
         self.reading_results = queue.Queue()
+        self.html_results = queue.Queue()
         self.preview_generation = 0
         self._preview_is_directory = False
         self.preview_job = None
         self.focus_mode = False
         self.closed = False
-        self.root = root; root.title('私有文件管理器 · 图形原型'); root.geometry('1200x760'); root.minsize(760, 500); root.configure(bg=BG)
+        self.root = root; root.title('高效文件管理器'); root.geometry('1200x760'); root.minsize(760, 500); root.configure(bg=BG)
         configure_workspace_style(root, self.palette)
         self.status = tk.StringVar(value='只读原型')
         root.protocol('WM_DELETE_WINDOW', self.close)
@@ -556,8 +589,10 @@ class App:
         self.comparison_status = tk.StringVar(value='比较：未选择')
         self.mode_button = tk.Button(top, text='单栏预览 (Ctrl+M)', command=self.mode_button_action, bg='#24596a', fg=FG, relief='flat', padx=9, pady=4)
         self.mode_button.pack(side='left', padx=(0, 8))
-        tk.Button(top, text='切换栏 (Tab / F4)', command=self.switch_active_button, bg='#263b50', fg=FG, relief='flat', padx=9, pady=4).pack(side='left', padx=(0, 12))
-        tk.Label(top, text='文件工作台', bg=BG, fg=FG, font=('Microsoft YaHei UI', 12, 'bold')).pack(side='left')
+        self.switch_button = tk.Button(top, text='切换栏 (Tab / F4)', command=self.switch_active_button, bg='#263b50', fg=FG, relief='flat', padx=9, pady=4)
+        self.switch_button.pack(side='left', padx=(0, 12))
+        tk.Label(top, text='高效文件管理器', bg=BG, fg=FG, font=('Microsoft YaHei UI', 12, 'bold')).pack(side='left')
+        tk.Button(top, text='设置 (F1)', command=self.open_settings, bg='#263b50', fg=FG, relief='flat').pack(side='right', padx=(8, 0))
         self.theme_var = tk.StringVar(value=self.theme_name)
         self.theme_selector = ttk.Combobox(top, textvariable=self.theme_var, state='readonly', width=7,
                                            values=tuple(THEMES), style='File.TCombobox')
@@ -569,7 +604,7 @@ class App:
             tk.Button(actions, text=label, command=lambda a=action: self.operate_active(a), bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
         tk.Button(actions, text='比较第一项 Ctrl+Shift+1', command=self.compare_choose, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
         tk.Button(actions, text='比较第二项 Ctrl+Shift+2', command=self.compare_second, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
-        tk.Button(actions, text='取消比较', command=self.compare_clear, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
+        tk.Button(actions, text='取消比较 Ctrl+Shift+0', command=self.compare_clear, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
         tk.Button(actions, text='适配插件 (Ctrl+P)', command=self.run_plugin, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=3)
         self.body = tk.Frame(root, bg=BG); self.body.pack(fill='both', expand=True, padx=12, pady=4)
         self.panels = tk.Frame(self.body, bg=BG); self.panels.pack(fill='both', expand=True)
@@ -581,8 +616,16 @@ class App:
             self.status.set('；'.join(startup_errors))
         self.left.pack(side='left', fill='both', expand=True, padx=(0,5)); self.right.pack(side='left', fill='both', expand=True, padx=(5,0))
         self.preview_frame = tk.Frame(self.panels, bg=PANEL)
-        tk.Label(self.preview_frame, text='预览 · 只读文本 / Markdown', bg=PANEL, fg=ACCENT, anchor='w').pack(fill='x', padx=10, pady=7)
+        preview_header = tk.Frame(self.preview_frame, bg=PANEL); preview_header.pack(fill='x', padx=10, pady=7)
+        tk.Label(preview_header, text='预览 · Tab 切列表 · Alt+←/→ 选链接 · Enter 打开', bg=PANEL, fg=ACCENT, anchor='w').pack(side='left')
+        self.html_preview_button = tk.Button(preview_header, text='显示源码 (Ctrl+Shift+H)', command=self.toggle_html, bg='#263b50', fg=FG, relief='flat')
         self.preview = tk.Text(self.preview_frame, wrap='none', bg='#111e2d', fg=FG, state='disabled')
+        # Text's class-level Shift+Tab binding returns break, so bind both keys
+        # on the widget before that class binding can consume them.
+        self.preview._workspace_switch = self.switch_pane
+        self.preview.bind('<Tab>', self.switch_pane)
+        self.preview.bind('<Shift-Tab>', self.switch_pane)
+        self.install_table_shortcuts(self.preview)
         preview_y = ttk.Scrollbar(self.preview_frame, orient='vertical', command=self.preview.yview, style='File.Vertical.TScrollbar')
         preview_x = ttk.Scrollbar(self.preview_frame, orient='horizontal', command=self.preview.xview, style='File.Horizontal.TScrollbar')
         self.preview.configure(yscrollcommand=preview_y.set, xscrollcommand=preview_x.set)
@@ -590,37 +633,127 @@ class App:
         self.reading = tk.Frame(self.body, bg=PANEL)
         reading_header = tk.Frame(self.reading, bg=PANEL); reading_header.pack(fill='x', padx=12, pady=(8, 4))
         tk.Label(reading_header, text='阅读工作区 · 只读', bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 11, 'bold')).pack(side='left')
+        tk.Button(reading_header, text='返回列表 (Backspace / Esc)', command=self.reading_back, bg='#263b50', fg=FG, relief='flat').pack(side='left', padx=8)
         tk.Button(reading_header, text='关闭文件 (Ctrl+W)', command=self.close_current_tab, bg='#263b50', fg=FG, relief='flat').pack(side='right')
         self.notebook = ttk.Notebook(self.reading, style='File.TNotebook'); self.notebook.pack(fill='both', expand=True, padx=12, pady=(0,12))
         self.tabs = {}
+        tk.Label(root, text='Ctrl+Tab 切换标签  ·  Shift+F10 右键菜单  ·  Ctrl+R 刷新  ·  Backspace / ← 上一级  ·  → 进入目录',
+                 anchor='w', bg='#0a1421', fg=MUTED, padx=18).pack(fill='x', side='bottom')
         tk.Label(root, textvariable=self.status, anchor='w', bg='#0a1421', fg=MUTED, padx=18, pady=7).pack(fill='x', side='bottom')
         tk.Label(root, textvariable=self.comparison_status, anchor='w', bg='#0a1421', fg=ACCENT, padx=18).pack(fill='x', side='bottom')
         self.set_active(self.left); self.left.list.focus_set()
         self.apply_theme(self.theme_name, persist=False)
         if self.appearance_error:
             self.status.set(self.appearance_error)
+        if self.shortcut_error:
+            self.status.set(self.shortcut_error)
         if self.session_error:
             self.session_warning_job = self.root.after(100, self.show_session_warning)
         root.bind('<Tab>', self.switch_pane)
-        root.bind('<F4>', self.switch_pane_shortcut)
-        root.bind('<Control-m>', lambda e: self.mode_button_action())
-        root.bind('<Control-t>', self.new_directory_tab)
-        root.bind('<Control-w>', self.close_current_tab)
-        root.bind('<Control-Tab>', self.next_tab)
-        root.bind('<Alt-d>', self.focus_drives)
+        root.bind('<Shift-Tab>', self.switch_pane)
+        root.bind('<Control-Prior>', lambda event: self.page_table(event, -1))
+        root.bind('<Control-Next>', lambda event: self.page_table(event, 1))
+        root.bind('<BackSpace>', self.reading_back)
+        root.bind('<Escape>', self.reading_back)
         root.bind('<Alt-Up>', lambda e: (self.active.up(), 'break')[1])
-        root.bind('<F5>', lambda e: self.operate_active('copy', require_list=True))
-        root.bind('<F6>', lambda e: self.operate_active('move', require_list=True))
-        root.bind('<Shift-F10>', self.keyboard_context_menu)
-        root.bind('<Control-Shift-KeyPress-1>', lambda e: self.compare_choose())
-        root.bind('<Control-Shift-KeyPress-2>', lambda e: self.compare_second())
-        root.bind('<Control-Shift-exclam>', lambda e: self.compare_choose())
-        root.bind('<Control-Shift-at>', lambda e: self.compare_second())
-        root.bind('<Control-r>', lambda e: self.refresh_pane(self.active))
-        root.bind('<Control-p>', lambda e: self.run_plugin())
-        root.bind('<Control-s>', self.filter_shortcut)
-        root.bind('<Alt-h>', self.focus_theme_selector)
-        root.bind('<Control-f>', self.focus_search)
+        root.bind('<F1>', lambda event: self.open_settings())
+        zoom_path = self.appearance_path.with_name('zoom.json') if self.appearance_path is not None else None
+        self.zoom_controller = ZoomController(root, zoom_path, notify=self.status.set,
+                                              images_changed=self.refresh_zoom_images)
+        self.zoom_controller.install_mouse()
+        self.zoom_controller.set(self.zoom_controller.value, persist=False)
+        if self.zoom_controller.error:
+            self.status.set(f'缩放设置无法读取，原记录保留：{self.zoom_controller.error}')
+        self._shortcut_bindings = []
+        self._shortcut_widgets = [self.preview]
+        self._install_shortcuts(self.shortcuts)
+        self.refresh_shortcut_labels()
+
+    def shortcut_text(self, text):
+        return display_shortcuts(text, self.shortcuts)
+
+    def open_settings(self, event=None):
+        appearance = {'themes': tuple(THEMES), 'theme': self.theme_name,
+                      'set_theme': lambda value: self.apply_theme(value, persist=True),
+                      'zoom_value': lambda: f'{self.zoom_controller.value}%',
+                      'zoom_change': self.zoom_controller.change,
+                      'zoom_reset': self.zoom_controller.reset}
+        ShortcutDialog(self.root, self.shortcuts, self.save_shortcuts, theme=self.palette, appearance=appearance)
+        return 'break'
+
+    def save_shortcuts(self, mapping):
+        # Store checks the held session lock and protects changed/corrupt files.
+        previous = dict(self.shortcuts)
+        clean = self.shortcut_store.save(mapping)
+        self._install_shortcuts(clean)
+        self.refresh_shortcut_labels(previous)
+        self.status.set('快捷键已保存并应用')
+
+    def _shortcut_handlers(self):
+        return {
+            'switch_pane': self.switch_pane_shortcut,
+            'toggle_mode': lambda event: self.mode_button_action(),
+            'pin_tab': self.new_directory_tab, 'close_tab': self.close_current_tab,
+            'next_tab': self.next_tab, 'drive': self.focus_drives,
+            'copy': lambda event: self.operate_active('copy', require_list=True),
+            'move': lambda event: self.operate_active('move', require_list=True),
+            'context': self.keyboard_context_menu,
+            'compare_first': lambda event: self.compare_choose(),
+            'compare_second': lambda event: self.compare_second(),
+            'compare_clear': lambda event: self.compare_clear(),
+            'refresh': lambda event: self.refresh_pane(self.active),
+            'plugin': lambda event: self.run_plugin(), 'filter': self.filter_shortcut,
+            'theme': self.focus_theme_selector, 'search': self.focus_search,
+            'html': self.toggle_html,
+            'zoom_in': lambda event: self.zoom_controller.change(1),
+            'zoom_out': lambda event: self.zoom_controller.change(-1),
+            'zoom_reset': lambda event: self.zoom_controller.reset(),
+        }
+
+    def _install_shortcuts(self, mapping):
+        for sequence in self._shortcut_bindings:
+            self.root.unbind(sequence)
+        for widget in self._shortcut_widgets:
+            try:
+                for sequence in getattr(widget, '_managed_html_shortcuts', ()):
+                    widget.unbind(sequence)
+            except tk.TclError:
+                pass
+        self._shortcut_bindings = []
+        self.shortcuts = dict(mapping)
+        self.root._shortcut_values = self.shortcuts
+        for action, callback in self._shortcut_handlers().items():
+            for sequence in tk_sequences(self.shortcuts[action]):
+                def invoke(event, handler=callback):
+                    handler(event)
+                    return 'break'
+                self.root.bind(sequence, invoke)
+                self._shortcut_bindings.append(sequence)
+        self._shortcut_widgets = [widget for widget in self._shortcut_widgets if widget.winfo_exists()]
+        for widget in self._shortcut_widgets:
+            self.register_html_shortcuts(widget)
+
+    def register_html_shortcuts(self, widget):
+        # Text class bindings can swallow modified key events before the root.
+        if widget not in self._shortcut_widgets: self._shortcut_widgets.append(widget)
+        sequences = tk_sequences(self.shortcuts['html'])
+        for sequence in sequences:
+            widget.bind(sequence, lambda event: (self.toggle_html(event), 'break')[1])
+        widget._managed_html_shortcuts = sequences
+
+    def refresh_shortcut_labels(self, previous=None):
+        previous = previous or DEFAULTS
+        def visit(widget):
+            try:
+                if widget.winfo_class() in ('Button', 'Label', 'TButton', 'TLabel'):
+                    if not widget.cget('textvariable'):
+                        text = str(widget.cget('text'))
+                        updated = relabel_shortcuts(text, previous, self.shortcuts)
+                        if updated != text: widget.configure(text=updated)
+            except tk.TclError:
+                pass
+            for child in widget.winfo_children(): visit(child)
+        visit(self.root)
 
     def submit_navigation(self, pane, generation, path):
         def work():
@@ -673,6 +806,28 @@ class App:
                 break
             if generation == self.preview_generation and self.focus_mode:
                 self.set_preview(value, segments, spans, directory=self._preview_is_directory)
+        while True:
+            try:
+                target, token, part, payload = self.html_results.get_nowait()
+            except queue.Empty:
+                break
+            widget = self.preview if target is None else target[2]
+            if target is None:
+                valid = self.focus_mode and token == self.preview_generation
+                button = self.html_preview_button
+            else:
+                key, frame, widget = target
+                valid = self.tabs.get(key) is frame and widget.winfo_exists()
+                button = getattr(widget, '_html_button', None)
+            if not valid: continue
+            if part == 'source':
+                widget._html_state = {'source':payload[0], 'spans':payload[1], 'image':None, 'truncated':False, 'error':None, 'mode':'page'}
+                if button is not None:
+                    button.config(text=self.shortcut_text('显示源码 (Ctrl+Shift+H)')); button.pack(side='right')
+            elif getattr(widget, '_html_state', None) is not None:
+                if part == 'image': widget._html_state.update(image=payload[0], truncated=payload[1])
+                else: widget._html_state['error'] = payload
+            self.show_html(widget)
         while True:
             try:
                 key, frame, widget, value, segments, spans = self.reading_results.get_nowait()
@@ -740,6 +895,8 @@ class App:
                     return
             self.session_store.close()
         self.closed = True
+        if hasattr(self, 'zoom_controller'):
+            self.zoom_controller.close()
         if self.preview_job:
             self.root.after_cancel(self.preview_job)
             self.preview_job = None
@@ -843,13 +1000,15 @@ class App:
         if self.focus_mode:
             self.active.pack(side='left', fill='both', expand=True, padx=(0, 5))
             self.preview_frame.pack(side='left', fill='both', expand=True, padx=(5, 0))
-            self.mode_button.config(text='返回双栏 (Ctrl+M)')
+            self.mode_button.config(text=self.shortcut_text('返回双栏 (Ctrl+M)'))
+            self.switch_button.config(text=self.shortcut_text('切换另一栏 (F4)'))
             self.update_preview(self.active)
         else:
             self.preview_generation += 1
             self.left.pack(side='left', fill='both', expand=True, padx=(0, 5))
             self.right.pack(side='left', fill='both', expand=True, padx=(5, 0))
-            self.mode_button.config(text='单栏预览 (Ctrl+M)')
+            self.mode_button.config(text=self.shortcut_text('单栏预览 (Ctrl+M)'))
+            self.switch_button.config(text=self.shortcut_text('切换栏 (Tab / F4)'))
         self.active.list.focus_set()
         return 'break'
 
@@ -883,6 +1042,25 @@ class App:
         if not self.notebook.tabs():
             self.show_panels()
         return 'break'
+
+    def reading_back(self, event=None):
+        """Leave reading without closing files; preserve the prior panel layout."""
+        if self.reading.winfo_manager() != 'pack':
+            return None
+        widget = getattr(event, 'widget', None)
+        if widget is not None:
+            if isinstance(widget, (tk.Entry, ttk.Entry, ttk.Combobox, tk.Spinbox)):
+                return None
+            if isinstance(widget, tk.Text) and str(widget.cget('state')) != 'disabled':
+                return None
+        self.show_panels()
+        return 'break'
+
+    def bind_reading_back(self, widget):
+        # Read-only Text consumes Backspace in its class binding before root.
+        widget._reading_back = self.reading_back
+        widget.bind('<BackSpace>', self.reading_back, add='+')
+        widget.bind('<Escape>', self.reading_back, add='+')
 
     def focus_search(self, event=None):
         if self.reading.winfo_manager() == 'pack':
@@ -930,6 +1108,8 @@ class App:
             return
         self.preview_generation += 1
         generation = self.preview_generation
+        self.preview._html_state = None
+        self.html_preview_button.pack_forget()
         if self.preview_job:
             self.root.after_cancel(self.preview_job)
             self.preview_job = None
@@ -962,30 +1142,30 @@ class App:
                     return
                 text, encoding = read_preview(item.path)
                 if cancelled(): return
+                if item.path.suffix.casefold() in ('.html', '.htm'):
+                    self.prepare_html(None, generation, item.path, text, cancelled)
+                    return
                 is_markdown = item.path.suffix.casefold() in ('.md', '.markdown')
                 value = f'{item.path}  ·  {encoding}  ·  只读\n\n' + ('' if is_markdown else text)
                 if is_markdown:
-                    # Preview is intentionally bounded; the reading tab still has
-                    # the full document, preventing huge rich Tk trees on selection.
-                    if len(text) > 65536:
-                        # Do not feed incomplete fences, tables or formulas to
-                        # the renderer. Reading the document remains unabridged.
-                        excerpt = text[:65536].rsplit('\n', 1)[0]
-                        value += '[文档较长，预览以原文显示前 65536 字符；打开文件可阅读完整内容]\n\n' + excerpt
-                        self.preview_results.put((generation, value, None, None))
+                    if len(text) > MAX_MARKDOWN_CHARS:
+                        notice = f'[文档超过富渲染长度上限 {MAX_MARKDOWN_CHARS} 字符，显示完整原文]\n\n'
+                        self.preview_results.put((generation, value, markdown_plain_fallback(text, notice), None))
                         return
-                    loading = text_while_loading(text)
-                    if len(loading) > MAX_MARKDOWN_SEGMENTS:
-                        self.preview_results.put((generation, value + '[文档格式较复杂，预览显示原文；阅读区同样可能显示原文]\n\n' + text, None, None))
-                        return
-                    self.preview_results.put((generation, value, loading, None))
+                    # Large documents go straight to the rich parse; parsing a
+                    # throwaway skeleton first doubles CPU and memory pressure.
+                    if len(text) <= MARKDOWN_SKELETON_CHARS:
+                        loading = text_while_loading(text)
+                        if cancelled(): return
+                        if len(loading) <= MAX_MARKDOWN_SEGMENTS:
+                            self.preview_results.put((generation, value, loading, None))
                     if cancelled(): return
                     segments = prepare_markdown(text, document_path=item.path,
                                                 cancelled=cancelled)
-                    table_cells = sum(sum(len(row) for row in block.get('rows', ()))
-                                      for block in segments if isinstance(block, dict) and block.get('kind') == 'table')
-                    if len(segments) > MAX_MARKDOWN_SEGMENTS or table_cells > 400:
-                        self.preview_results.put((generation, value + '[文档格式较复杂，预览显示原文；阅读区同样可能显示原文]\n\n' + text, None, None))
+                    if cancelled(): return
+                    if len(segments) > MAX_MARKDOWN_SEGMENTS:
+                        notice = '[文档格式较复杂，预览显示原文；阅读区同样可能显示原文]\n\n'
+                        self.preview_results.put((generation, value, markdown_plain_fallback(text, notice), None))
                         return
                     spans = None
                 else:
@@ -1102,6 +1282,19 @@ class App:
         for frame in getattr(self, 'tabs', {}).values():
             result.extend(child for child in frame.winfo_children() if isinstance(child, tk.Text))
         return result
+
+    def refresh_zoom_images(self, factor):
+        # HTML is rendered once off-thread; zoom rescales the retained image
+        # rather than starting another browser process on each wheel event.
+        for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
+            if widget is None or not getattr(widget, '_html_state', None):
+                continue
+            state = widget._html_state
+            if state.get('mode') != 'page' or state.get('image') is None:
+                continue
+            y, x = widget.yview()[0], widget.xview()[0]
+            self.show_html(widget)
+            widget.yview_moveto(y); widget.xview_moveto(x)
 
     def filter_shortcut(self, event):
         if event.widget in (self.active.list, self.active.search):
@@ -1253,12 +1446,71 @@ class App:
         return 'break'
 
     def switch_pane(self, event):
-        if self.panels.winfo_ismapped() and event.widget in (self.left.list, self.right.list):
-            return self.switch_active_button()
+        if self.panels.winfo_manager() != 'pack':
+            return
+        if not self.focus_mode:
+            if event.widget in (self.left.list, self.right.list):
+                return self.switch_active_button()
+            return
+        if event.widget is self.active.list:
+            self.preview.focus_set()
+            return 'break'
+        # A table cell may own focus several nested frames below the preview.
+        widget = event.widget
+        while widget is not None:
+            if widget is self.preview:
+                self.active.list.focus_set()
+                return 'break'
+            widget = getattr(widget, 'master', None)
 
     def switch_pane_shortcut(self, event=None):
-        if self.panels.winfo_manager() == 'pack':
-            return self.switch_active_button()
+        if self.panels.winfo_manager() != 'pack':
+            self.show_panels()
+        return self.switch_active_button()
+
+    def install_table_shortcuts(self, widget):
+        widget._table_page_shortcut = self.page_table
+        # Override Text's horizontal-scroll class bindings before they run.
+        widget.bind('<Control-Prior>', lambda event: self.page_table(event, -1))
+        widget.bind('<Control-Next>', lambda event: self.page_table(event, 1))
+
+    def page_table(self, event, delta):
+        widget = event.widget
+        focused_table = None
+        document = None
+        while widget is not None:
+            if hasattr(widget, '_show_table_page'):
+                focused_table = widget
+            if widget is self.preview or (isinstance(widget, tk.Text) and hasattr(widget, '_rich_windows')):
+                document = widget
+                break
+            widget = getattr(widget, 'master', None)
+        if document is None:
+            return
+        table = focused_table if focused_table is not None and focused_table._table_page_count > 1 else None
+        if table is None and focused_table is None:
+            candidates = []
+            for candidate in getattr(document, '_rich_windows', ()):
+                try:
+                    if candidate._table_page_count <= 1 or not candidate.winfo_exists():
+                        continue
+                    box = document.bbox(document.index(str(candidate)))
+                    if box:
+                        candidates.append((abs(box[1] + box[3] / 2 - document.winfo_height() / 2), candidate))
+                except (AttributeError, tk.TclError):
+                    continue
+            if candidates:
+                table = min(candidates, key=lambda item: item[0])[1]
+        if table is None:
+            self.status.set('未找到可见的分页表格，请先定位或聚焦表格')
+            return 'break'
+        current = table._table_page
+        target = max(0, min(table._table_page_count - 1, current + delta))
+        if target == current:
+            self.status.set('表格已在第一页' if delta < 0 else '表格已在最后一页')
+        else:
+            table._show_table_page(target)
+            self.status.set(f'表格第 {target + 1} / {table._table_page_count} 页')
         return 'break'
 
     def open_file(self, path):
@@ -1268,9 +1520,13 @@ class App:
         if path.suffix.casefold() in ('.md', '.markdown'):
             self.open_markdown(path, key)
             return
+        if path.suffix.casefold() in ('.html', '.htm'):
+            self.open_html(path, key)
+            return
         frame = tk.Frame(self.notebook, bg=PANEL)
         tk.Label(frame, text=f'{path}   ·   只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
         text = tk.Text(frame, wrap='none', bg='#111e2d', fg=FG, insertbackground=FG, relief='flat', font=('Consolas', 11))
+        self.bind_reading_back(text)
         bar = ttk.Scrollbar(frame, orient='vertical', command=text.yview, style='File.Vertical.TScrollbar'); text.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); text.pack(fill='both', expand=True)
         text.insert('1.0', '正在读取…')
         text.configure(state='disabled')
@@ -1288,10 +1544,94 @@ class App:
                 self.reading_results.put((key, frame, text, f'无法阅读 {path.name}：{exc}', False, None))
         threading.Thread(target=work, daemon=True, name='code-reading').start()
 
+    def prepare_html(self, target, token, path, source, cancelled):
+        spans = prepare_highlight(path, source, cancelled=cancelled)
+        if cancelled(): return
+        self.html_results.put((target, token, 'source', (source, spans)))
+        try:
+            result = render_html_preview(source, path, cancelled=cancelled)
+            if not cancelled(): self.html_results.put((target, token, 'image', result))
+        except Exception as exc:
+            if not cancelled(): self.html_results.put((target, token, 'error', str(exc)))
+
+    def show_html(self, widget):
+        from PIL import ImageTk
+        state = getattr(widget, '_html_state', None)
+        if state is None: return
+        self.invalidate_markdown_render(widget)
+        widget.config(state='normal', wrap='none'); widget.delete('1.0', 'end')
+        widget._markdown_blocks = None; widget._code_spans = None
+        button = self.html_preview_button if widget is self.preview else getattr(widget, '_html_button', None)
+        if state['mode'] == 'source':
+            text = state['source']
+            if widget is self.preview and len(text) > 65536:
+                text = text[:65536] + '\n[源码预览仅显示前 65536 字符；打开文件可阅读完整源码]'
+            widget.insert('end', text)
+            widget._code_spans = state['spans']
+            apply_highlight(widget, state['spans'], self.palette)
+            if button is not None: button.config(text=self.shortcut_text('显示页面 (Ctrl+Shift+H)'))
+        else:
+            widget.insert('end', '静态页面预览 · 禁用脚本和网络 · 不能与页面交互\n')
+            if state['image'] is not None:
+                import math
+                from PIL import Image
+                source = state['image']
+                factor = getattr(getattr(self, 'zoom_controller', None), 'value', 100) / 100
+                factor = min(factor, math.sqrt(12_000_000 / max(1, source.width * source.height)))
+                size = (max(1, round(source.width * factor)), max(1, round(source.height * factor)))
+                scaled = source if size == source.size else source.resize(size, Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(scaled, master=widget)
+                widget._html_photo = photo
+                widget.image_create('end', image=photo)
+                if state['truncated']: widget.insert('end', '\n[页面过长，仅显示前 6000 像素；可查看源码]')
+            elif state['error']:
+                widget.insert('end', f"无法渲染页面：{state['error']}\n请切换到源码查看。")
+            else: widget.insert('end', '正在离线渲染页面…')
+            if button is not None: button.config(text=self.shortcut_text('显示源码 (Ctrl+Shift+H)'))
+        widget.config(state='disabled')
+
+    def toggle_html(self, event=None):
+        widget = self.preview
+        if self.reading.winfo_manager() == 'pack':
+            selected = self.notebook.select()
+            frame = next((frame for frame in self.tabs.values() if str(frame) == selected), None)
+            widget = next((w for w in frame.winfo_children() if isinstance(w, tk.Text)), None) if frame else None
+        state = getattr(widget, '_html_state', None) if widget else None
+        if state is not None:
+            state['mode'] = 'source' if state['mode'] == 'page' else 'page'
+            self.show_html(widget)
+        return 'break'
+
+    def open_html(self, path, key):
+        frame = tk.Frame(self.notebook, bg=PANEL)
+        header = tk.Frame(frame, bg=PANEL); header.pack(fill='x', padx=8, pady=5)
+        tk.Label(header, text=f'{path} · HTML 只读', bg=PANEL, fg=MUTED, anchor='w').pack(side='left')
+        button = tk.Button(header, text=self.shortcut_text('显示源码 (Ctrl+Shift+H)'), command=self.toggle_html, bg='#263b50', fg=FG, relief='flat'); button.pack(side='right')
+        widget = tk.Text(frame, wrap='none', bg='#111e2d', fg=FG, relief='flat')
+        self.bind_reading_back(widget)
+        self.register_html_shortcuts(widget)
+        widget._html_button = button
+        bar = ttk.Scrollbar(frame, orient='vertical', command=widget.yview, style='File.Vertical.TScrollbar')
+        horizontal = ttk.Scrollbar(frame, orient='horizontal', command=widget.xview, style='File.Horizontal.TScrollbar')
+        widget.configure(yscrollcommand=bar.set, xscrollcommand=horizontal.set); bar.pack(side='right', fill='y'); horizontal.pack(side='bottom', fill='x'); widget.pack(fill='both', expand=True)
+        widget.insert('1.0', '正在读取 HTML…'); widget.config(state='disabled')
+        self.notebook.add(frame, text=path.name); self.tabs[key] = frame; self.notebook.select(frame)
+        self.apply_workspace_colors(frame); self.show_reading()
+        def work():
+            cancelled = lambda: self.closed or self.tabs.get(key) is not frame
+            try:
+                source, _ = read_preview(path)
+                if not cancelled(): self.prepare_html((key, frame, widget), None, path, source, cancelled)
+            except Exception as exc:
+                if not cancelled(): self.reading_results.put((key, frame, widget, f'无法阅读 {path.name}：{exc}', False, None))
+        threading.Thread(target=work, daemon=True, name='html-reading').start()
+
     def open_markdown(self, path, key):
         frame = tk.Frame(self.notebook, bg=PANEL)
         tk.Label(frame, text=f'{path}   ·   Markdown 只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
         widget = tk.Text(frame, wrap='word', bg='#111e2d', fg=FG, relief='flat', font=('Microsoft YaHei UI', 10))
+        self.bind_reading_back(widget)
+        self.install_table_shortcuts(widget)
         bar = ttk.Scrollbar(frame, orient='vertical', command=widget.yview, style='File.Vertical.TScrollbar')
         widget.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); widget.pack(fill='both', expand=True)
         widget.insert('1.0', '正在读取 Markdown…'); widget.config(state='disabled')
@@ -1303,21 +1643,19 @@ class App:
                 source, encoding = read_preview(path)
                 cancelled = lambda: self.closed or self.tabs.get(key) is not frame
                 if cancelled(): return
-                fallback = '[文档较长或格式复杂，为保持流畅显示完整原文；富内容未渲染]\n\n' + source
-                if len(source) > 65536:
-                    self.reading_results.put((key, frame, widget, fallback, None, None)); return
-                loading = text_while_loading(source)
-                if cancelled(): return
-                if len(loading) > MAX_MARKDOWN_SEGMENTS:
-                    self.reading_results.put((key, frame, widget, fallback, None, None)); return
-                self.reading_results.put((key, frame, widget, '', loading, None))
+                notice = '[文档较长或格式复杂，为保持流畅显示完整原文；富内容未渲染]\n\n'
+                if len(source) > MAX_MARKDOWN_CHARS:
+                    self.reading_results.put((key, frame, widget, '', markdown_plain_fallback(source, notice), None)); return
+                if len(source) <= MARKDOWN_SKELETON_CHARS:
+                    loading = text_while_loading(source)
+                    if cancelled(): return
+                    if len(loading) <= MAX_MARKDOWN_SEGMENTS:
+                        self.reading_results.put((key, frame, widget, '', loading, None))
                 blocks = prepare_markdown(source, document_path=path,
                                           cancelled=cancelled)
                 if cancelled(): return
-                cells = sum(sum(len(row) for row in block.get('rows', ()))
-                            for block in blocks if isinstance(block, dict) and block.get('kind') == 'table')
-                if len(blocks) > MAX_MARKDOWN_SEGMENTS or cells > 400:
-                    self.reading_results.put((key, frame, widget, fallback, None, None)); return
+                if len(blocks) > MAX_MARKDOWN_SEGMENTS:
+                    self.reading_results.put((key, frame, widget, '', markdown_plain_fallback(source, notice), None)); return
                 self.reading_results.put((key, frame, widget, '', blocks, None))
             except Exception as exc:
                 self.reading_results.put((key, frame, widget, f'无法阅读 {path.name}：{exc}', None, None))
@@ -1325,14 +1663,11 @@ class App:
 
     def show_reading(self):
         self.panels.pack_forget(); self.reading.pack(fill='both', expand=True)
-        self.mode_button.config(text='返回文件列表 (Ctrl+M)')
+        self.mode_button.config(text=self.shortcut_text('返回文件列表 (Ctrl+M)'))
 
     def show_panels(self):
         self.reading.pack_forget(); self.panels.pack(fill='both', expand=True)
-        if self.focus_mode:
-            self.toggle_focus_mode()
-        else:
-            self.mode_button.config(text='单栏预览 (Ctrl+M)')
+        self.mode_button.config(text=self.shortcut_text('返回双栏 (Ctrl+M)' if self.focus_mode else '单栏预览 (Ctrl+M)'))
         self.active.list.focus_set()
 
 if __name__ == '__main__':

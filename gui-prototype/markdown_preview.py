@@ -111,7 +111,24 @@ def markdown_segments(source, document_path=None):
         elif typ == 'blockquote_close': stack.pop()
         elif typ == 'hr': add('────────────────────\n')
         i += 1
-    return output
+    # CommonMark emits a separate text and softbreak token per line. Collapse
+    # adjacent equivalent text runs without crossing rich-resource boundaries:
+    # 10,000 ordinary lines should not turn into 20,000 Tk insertions/tags.
+    merged, chunks, previous = [], [], None
+    def flush():
+        if chunks:
+            merged.append((''.join(chunks), previous))
+            chunks.clear()
+    for text, tags in output:
+        if tags and tags[0].startswith('__'):
+            flush(); previous = None
+            merged.append((text, tags))
+        else:
+            if previous != tags:
+                flush(); previous = tags
+            chunks.append(text)
+    flush()
+    return merged
 
 
 def _load_local_image(source, document_path):
@@ -287,6 +304,9 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
         if window.winfo_exists(): window.destroy()
     widget._rich_windows = []
     widget._rich_images = []
+    widget._zoom_sources = []
+    widget._zoom_image_applied = {}
+    widget._zoom_photo_refs = {}
     from themes import THEMES, DEFAULT_THEME
     p = palette or THEMES[DEFAULT_THEME]
     apply_highlight(widget, [], p)
@@ -335,7 +355,8 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
             photo = ImageTk.PhotoImage(image, master=widget)
             widget._rich_images.append(photo)
             start = widget.index('end-1c')
-            widget.image_create('end', image=photo, padx=3, pady=3)
+            image_name = widget.image_create('end', image=photo, padx=3, pady=3)
+            widget._zoom_sources.append((image_name, image))
             tag = link_tag(block.get('link_tags', ()))
             if tag: widget.tag_add(tag, start, 'end-1c')
             if block.get('block'): widget.insert('end', '\n')
@@ -356,13 +377,7 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
     selected = [-1]
     def select_link(event=None, delta=1):
         if not link_targets: return
-        next_index = selected[0] + delta
-        if next_index >= len(link_targets) or next_index < 0:
-            if selected[0] >= 0: widget.tag_configure(link_targets[selected[0]][0], background='')
-            selected[0] = -1
-            focus = widget.tk_focusNext() if delta > 0 else widget.tk_focusPrev()
-            if focus is not None: focus.focus_set()
-            return 'break'
+        next_index = (selected[0] + delta) % len(link_targets) if selected[0] >= 0 else (0 if delta > 0 else len(link_targets) - 1)
         if selected[0] >= 0: widget.tag_configure(link_targets[selected[0]][0], background='')
         selected[0] = next_index
         tag = link_targets[next_index][0]
@@ -378,8 +393,15 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
     def focus_out(event=None):
         if selected[0] >= 0: widget.tag_configure(link_targets[selected[0]][0], background='')
         selected[0] = -1
-    widget.bind('<Tab>', lambda event: select_link(event, 1))
-    widget.bind('<Shift-Tab>', lambda event: select_link(event, -1 if selected[0] >= 0 else len(link_targets)))
+    # Tab belongs to workspace focus navigation; links have dedicated keys.
+    if not hasattr(widget, '_workspace_switch'):
+        def focus_previous(event):
+            previous = widget.tk_focusPrev()
+            if previous is not None: previous.focus_set()
+            return 'break'
+        widget.bind('<Shift-Tab>', focus_previous)
+    widget.bind('<Alt-Right>', lambda event: select_link(event, 1))
+    widget.bind('<Alt-Left>', lambda event: select_link(event, -1))
     widget.bind('<Return>', open_selected)
     widget.bind('<FocusOut>', focus_out)
 

@@ -16,9 +16,13 @@ from tkinter import ttk, font as tkfont
 # The worker process and browser use only this task-specific G: temporary root.
 _DEFAULT_CACHE = Path(r'G:\private_brain\私人文件夹\mission\2026-11-26-我的私有文件管理器\tasks\2026-11-27-图形原型实施与验证\测试临时\vfs\tmp')
 MAX_FORMULA_CHARS = 512
-MAX_TABLE_ROWS = 200
+MAX_TABLE_ROWS = 5000
 MAX_TABLE_COLUMNS = 30
 MAX_CELL_CHARS = 4000
+MAX_TABLE_CELLS = 20000
+FULL_TABLE_CELLS = 600
+PAGE_TABLE_CELLS = 240
+MAX_PAGE_ROWS = 40
 
 class RichMarkdownError(ValueError):
     """A feature could not be rendered; the original text should remain visible."""
@@ -218,6 +222,7 @@ def extract_table(tokens, start: int, *, rich=False):
         raise RichMarkdownError('不是表格起点')
     rows, row, cell = [], None, None
     formatting, format_row, cell_format, alignments = [], None, None, []
+    total_cells = 0
     for index in range(start + 1, len(tokens)):
         token = tokens[index]
         if token.type == 'tr_open': row, format_row = [], []
@@ -255,7 +260,8 @@ def extract_table(tokens, start: int, *, rich=False):
         elif token.type == 'tr_close':
             rows.append(row or []); formatting.append(format_row or []); row = None
             if len(rows) > MAX_TABLE_ROWS: raise RichMarkdownError('表格行数超过限制')
-            if sum(len(r) for r in rows) > 400: raise RichMarkdownError('表格单元格超过 400，暂不渲染')
+            total_cells += len(rows[-1])
+            if total_cells > MAX_TABLE_CELLS: raise RichMarkdownError(f'表格单元格超过 {MAX_TABLE_CELLS}，保留原文')
         elif token.type == 'table_close':
             if not rows: raise RichMarkdownError('表格为空')
             if rich: return rows, index + 1, {'cells':formatting, 'alignments':alignments}
@@ -317,7 +323,7 @@ def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None,
     if not 120 <= max_width <= 4096: raise RichMarkdownError('表格宽度不合法')
     columns = max(len(row) for row in rows)
     if not 1 <= columns <= MAX_TABLE_COLUMNS: raise RichMarkdownError('表格列数不合法')
-    if len(rows) * columns > 400: raise RichMarkdownError('表格单元格超过 400，暂不渲染')
+    if sum(len(row) for row in rows) > MAX_TABLE_CELLS: raise RichMarkdownError(f'表格单元格超过 {MAX_TABLE_CELLS}，保留原文')
     if any(not isinstance(cell, str) or len(cell) > MAX_CELL_CHARS for row in rows for cell in row):
         raise RichMarkdownError('表格单元格不合法')
     from themes import THEMES, DEFAULT_THEME
@@ -332,10 +338,16 @@ def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None,
     canvas.create_window(0, 0, anchor='nw', window=grid)
     font = tkfont.Font(root=text_widget, family='Microsoft YaHei UI', size=10)
     widths = []
+    # A sample bounds measuring work on Tk's thread even for huge tables.
+    width_sample = max(10, min(100, 300 // columns))
+    width_rows = rows[:width_sample]
+    width_formatting = formatting[:width_sample] if formatting else None
     for col in range(columns):
-        width = max((font.measure(line) for row in rows if col < len(row) for line in row[col].split('\n')), default=0)
-        if formatting:
-            for parts in (row[col] for row in formatting if col < len(row)):
+        # Width is capped below at 320px, so measuring multi-kilobyte cells
+        # is unnecessary and can stall the Tk thread on long documents.
+        width = max((font.measure(line[:160]) for row in width_rows if col < len(row) for line in row[col].split('\n')[:20]), default=0)
+        if width_formatting:
+            for parts in (row[col] for row in width_formatting if col < len(row)):
                 for part in parts:
                     if isinstance(part, dict) and part.get('kind') == 'image':
                         width = max(width, min(280, part['image'].width))
@@ -361,6 +373,9 @@ def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None,
             label.tag_configure('link', foreground=p['link'], underline=True)
             label.tag_configure('alignment', justify=align)
             label._rich_images = []
+            label._zoom_sources = []
+            label._zoom_image_applied = {}
+            label._zoom_photo_refs = {}
             targets = []
             for part in fragments:
                 if isinstance(part, dict):
@@ -371,7 +386,8 @@ def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None,
                         image = ImageOps.colorize(mask, black=p['control'] if r == 0 else p['surface'], white=p['text'])
                     image = image.copy(); image.thumbnail((max(40, widths[c]-20), 180))
                     photo = ImageTk.PhotoImage(image, master=label); label._rich_images.append(photo)
-                    label.image_create('end', image=photo, padx=2, pady=2)
+                    image_name = label.image_create('end', image=photo, padx=2, pady=2)
+                    label._zoom_sources.append((image_name, image))
                     # Tk text heights are lines, not pixels.
                     label.configure(height=max(int(label.cget('height')), (image.height + 18) // 19))
                     continue
@@ -397,6 +413,28 @@ def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None,
                 label.bind('<Return>', lambda event: _open_link(targets[selected[0]], document_path, label, text_widget))
             else:
                 label.configure(takefocus=False)
+            def traverse_cell(event, reverse=False):
+                switch = getattr(text_widget, '_workspace_switch', None)
+                if switch is not None and switch(event) == 'break':
+                    return 'break'
+                target = label.tk_focusPrev() if reverse else label.tk_focusNext()
+                if target is not None: target.focus_set()
+                return 'break'
+            label.bind('<Tab>', traverse_cell)
+            label.bind('<Shift-Tab>', lambda event: traverse_cell(event, True))
+            back = getattr(text_widget, '_reading_back', None)
+            if back is not None:
+                label.bind('<BackSpace>', back, add='+')
+                label.bind('<Escape>', back, add='+')
+            # Override Text's Ctrl+PageUp/Down horizontal scrolling before its
+            # class binding; app dispatches to the focused or visible table.
+            def table_key(event, delta):
+                callback = getattr(text_widget, '_table_page_shortcut', None)
+                return callback(event, delta) if callback is not None else None
+            label.bind('<Control-Prior>', lambda event: table_key(event, -1))
+            label.bind('<Control-Next>', lambda event: table_key(event, 1))
+            label._zoom_original_lines = int(label.cget('height'))
+            label._zoom_geometry = lambda: update_geometry()
             label.configure(state='disabled')
         else:
             label = tk.Label(grid, text=value, font=('Microsoft YaHei UI', 10, 'bold' if r == 0 else 'normal'),
@@ -411,26 +449,60 @@ def insert_table(text_widget: tk.Text, rows, max_width: int = 640, palette=None,
 
     text_widget.window_create('end', window=outer)
     text_widget.insert('end', '\n')
-    positions = [(r, c) for r in range(len(rows)) for c in range(columns)]
+    paged = len(rows) * columns > FULL_TABLE_CELLS or len(rows) > 200
+    rows_per_page = max(1, min(MAX_PAGE_ROWS, PAGE_TABLE_CELLS // columns - 1))
+    page_count = max(1, (max(0, len(rows) - 1) + rows_per_page - 1) // rows_per_page) if paged else 1
     pending = [None]
+    page_epoch = [0]
+    outer._table_page = 0
+    outer._table_page_count = page_count
+    if paged:
+        controls = tk.Frame(outer, bg=p['surface'])
+        controls.pack(side='top', fill='x', before=canvas)
+        status = tk.Label(controls, bg=p['surface'], fg=p['text'], anchor='w')
+        previous = tk.Button(controls, text='上一页 (Ctrl+PgUp)', takefocus=True)
+        following = tk.Button(controls, text='下一页 (Ctrl+PgDn)', takefocus=True)
+        previous.pack(side='left'); following.pack(side='left'); status.pack(side='left', padx=8)
     def cancel_pending(event):
         if event.widget is outer and pending[0] is not None:
             try: outer.after_cancel(pending[0])
             except tk.TclError: pass
             pending[0] = None
     outer.bind('<Destroy>', cancel_pending, add='+')
-    def batch(start=0):
+    def batch(positions, epoch, start=0):
         pending[0] = None
-        if not outer.winfo_exists() or (cancelled and cancelled()): return
+        if not outer.winfo_exists() or epoch != page_epoch[0] or (cancelled and cancelled()): return
         end = min(start + 8, len(positions))
         for r, c in positions[start:end]: add_cell(r, c)
         update_geometry()
-        if end < len(positions): pending[0] = outer.after(1, lambda: batch(end))
-    if incremental:
-        batch()
-    else:
-        for r, c in positions: add_cell(r, c)
-        update_geometry()
+        if end < len(positions): pending[0] = outer.after(1, lambda: batch(positions, epoch, end))
+    def show_page(index):
+        if cancelled and cancelled(): return
+        index = max(0, min(page_count - 1, index))
+        if pending[0] is not None:
+            outer.after_cancel(pending[0]); pending[0] = None
+        page_epoch[0] += 1
+        for child in grid.winfo_children(): child.destroy()
+        outer._table_page = index
+        selected = ([0] + list(range(1 + index * rows_per_page,
+                                     min(len(rows), 1 + (index + 1) * rows_per_page)))) if paged else list(range(len(rows)))
+        # Grid coordinates are page-relative; original row identity is retained
+        # for formatting, colours and resource/link callbacks.
+        positions = [(r, c) for r in selected for c in range(columns)]
+        if paged:
+            status.config(text=f'表格第 {index + 1} / {page_count} 页 · 共 {len(rows)-1} 行（每页重复表头）')
+            previous.config(state='normal' if index else 'disabled')
+            following.config(state='normal' if index + 1 < page_count else 'disabled')
+        if incremental:
+            batch(positions, page_epoch[0])
+        else:
+            for r, c in positions: add_cell(r, c)
+            update_geometry()
+    outer._show_table_page = show_page
+    if paged:
+        previous.config(command=lambda: show_page(outer._table_page - 1))
+        following.config(command=lambda: show_page(outer._table_page + 1))
+    show_page(0)
     return outer
 
 

@@ -13,6 +13,7 @@ import threading
 import xml.etree.ElementTree as ET
 import tkinter as tk
 from tkinter import messagebox
+from shortcut_settings import DEFAULTS, display_shortcuts
 
 
 class ExternalToolError(Exception):
@@ -265,7 +266,8 @@ class ContextMenu:
         menu = tk.Menu(self.parent, tearoff=False, **colors)
         menu._status_indices = {}
         def add(label, callback, enabled=True):
-            menu.add_command(label=label, command=callback, state='normal' if enabled else 'disabled')
+            current = getattr(self.parent, '_shortcut_values', DEFAULTS)
+            menu.add_command(label=display_shortcuts(label, current), command=callback, state='normal' if enabled else 'disabled')
         if frozen is not None:
             action = 'enter' if directory else 'open'
             add('打开 / 进入  Enter', lambda: self._callback(action, frozen), action in self.callbacks)

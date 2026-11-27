@@ -3,6 +3,7 @@ import os
 import tempfile
 import time
 import unittest
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -78,8 +79,20 @@ class GuiOperationsTests(unittest.TestCase):
             self.assertEqual((self.right/self.source.name).read_text(encoding='utf-8'),'user-data')
             pump(self.root,lambda:self.app.operation_results.empty()); error.assert_not_called()
     def test_keyboard_shortcuts_and_menu_objects(self):
-        for key in ('<F5>','<F6>','<Shift-F10>','<Control-Shift-KeyPress-1>','<Control-Shift-KeyPress-2>'):
+        for key in ('<F5>','<F6>','<Shift-F10>','<Control-Shift-exclam>','<Control-Shift-at>'):
             self.assertTrue(self.root.bind(key),f'missing {key}')
+        # Windows Tk maps shifted digits to exclam/at keysyms. Invoke each
+        # registered Tcl callback with Tk's event fields: a withdrawn Tk window
+        # may lack keyboard focus after previous tests, so event_generate would
+        # otherwise silently discard its synthetic key events.
+        with patch.object(self.app, 'compare_choose') as first, patch.object(self.app, 'compare_second') as second:
+            for sequence, keysym in (('<Control-Shift-exclam>', 'exclam'), ('<Control-Shift-at>', 'at')):
+                script = self.root.bind(sequence)
+                command = re.search(r'\[(\S+)', script).group(1)
+                fields = ['0'] * 19; fields[5] = '5'; fields[12] = keysym
+                fields[14] = self.root._w; fields[15] = '2'
+                self.root.tk.call(command, *fields)
+            first.assert_called_once(); second.assert_called_once()
         captured={}
         class FakeMenu:
             def __init__(inner,parent,callbacks,comparison): captured['callbacks']=callbacks

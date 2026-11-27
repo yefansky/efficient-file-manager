@@ -39,11 +39,15 @@ class MarkdownTableDetailTests(unittest.TestCase):
 
     def test_oversized_table_retains_original_source(self):
         source = '| a | b | c |\n|---|---|---|\n' + '| 一 | 二 | 三 |\n' * 140
-        segments = markdown_segments(source)
+        # Use a small artificial safety cap to exercise fallback without
+        # allocating a production-sized pathological table.
+        with patch('markdown_math_table.MAX_TABLE_CELLS', 400):
+            segments = markdown_segments(source)
+            loading = text_while_loading(source)
         displayed = ''.join(text for text, _ in segments)
         self.assertIn('表格无法渲染', displayed)
         self.assertIn(source, displayed)
-        self.assertIn(source, ''.join(text for text, _ in text_while_loading(source)))
+        self.assertIn(source, ''.join(text for text, _ in loading))
 
     def test_wide_table_horizontal_scroll(self):
         source = '| ' + ('长内容' * 30) + ' | ' + ('长内容' * 30) + ' | ' + ('长内容' * 30) + ' |\n| --- | --- | --- |\n| 甲 | 乙 | 丙 |'

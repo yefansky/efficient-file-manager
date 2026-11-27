@@ -2,7 +2,7 @@
 import os,tempfile,time,unittest
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, font as tkfont
 from app import App
 from core import list_directory
 class Service:
@@ -26,7 +26,8 @@ class WorkspaceStyleTests(unittest.TestCase):
         self.assertNotEqual(selected,normal)
         self.assertEqual(self.app.left.tab_bar.cget('style'),'File.TNotebook')
         self.assertEqual(self.app.notebook.cget('style'),'File.TNotebook')
-        self.assertIn('bold',str(style.lookup('File.TNotebook.Tab','font',('selected',))))
+        selected_font = style.lookup('File.TNotebook.Tab','font',('selected',))
+        self.assertEqual(tkfont.Font(root=self.root, font=selected_font).actual('weight'), 'bold')
     def test_one_mode_button_returns_from_reading(self):
         self.app.show_reading()
         self.assertEqual(self.app.reading.winfo_manager(),'pack')
@@ -37,6 +38,8 @@ class WorkspaceStyleTests(unittest.TestCase):
         self.assertIn('单栏预览',self.app.mode_button.cget('text'))
         self.app.mode_button_action(); self.assertTrue(self.app.focus_mode)
         self.app.show_reading(); self.app.mode_button_action()
-        self.assertFalse(self.app.focus_mode)
+        self.assertTrue(self.app.focus_mode)
         self.assertEqual(self.app.panels.winfo_manager(),'pack')
+        self.assertEqual(self.app.preview_frame.winfo_manager(),'pack')
+        self.assertIn('返回双栏',self.app.mode_button.cget('text'))
 if __name__=='__main__': unittest.main(verbosity=2)
