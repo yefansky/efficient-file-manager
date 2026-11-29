@@ -110,6 +110,7 @@ class InteractiveHtmlHost:
         self._focus_requested = False
         self._worker_job = None
         self._worker_job_lock = threading.Lock()
+        self._error_reported = False
         self.child_hwnd = None
 
     def _send(self, obj):
@@ -176,6 +177,9 @@ class InteractiveHtmlHost:
                     if child and child.poll() is None:
                         try: child.kill()
                         except OSError: pass
+                if child and child.stdin:
+                    try: child.stdin.close()
+                    except (OSError, ValueError): pass
                 if child and child.stdout: child.stdout.close()
                 if child and child.poll() is None:
                     try: child.wait(timeout=2)
@@ -200,7 +204,9 @@ class InteractiveHtmlHost:
                     self.on_ready()
                 elif item.get('event') == 'embedded':
                     self.child_hwnd = item.get('hwnd')
-                elif item.get('event') == 'error': self.on_error(item.get('message', '浏览器出错'))
+                elif item.get('event') == 'error':
+                    self._error_reported = True
+                    self.on_error(item.get('message', '浏览器出错'))
                 elif item.get('event') == 'eval':
                     callback = self._callbacks.pop(item.get('id'), None)
                     if callback: callback(item.get('value'))
@@ -212,8 +218,9 @@ class InteractiveHtmlHost:
                         except Exception: pass
                         callback({'html':item.get('html', ''), 'truncated':bool(item.get('truncated'))})
                 elif item.get('event') == 'shortcut': self.on_shortcut(item.get('action'))
-                elif item.get('event') == 'exit' and self.process and self.process.poll() not in (None, 0):
-                    self.on_error('交互浏览器已退出，请切换源码或重试。')
+                elif item.get('event') == 'exit' and self.process and self.process.poll() not in (None, 0) and not self._error_reported:
+                    code = self.process.poll()
+                    self.on_error(f'交互浏览器异常退出（退出码 {code}），请切换源码或重试。')
         except queue.Empty: pass
         if not self._closed and self.parent.winfo_exists(): self._job = self.parent.after(50, self._poll)
 

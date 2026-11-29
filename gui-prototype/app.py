@@ -1986,7 +1986,7 @@ class App:
         state['error'] = message
         self.dispose_html(widget)
         widget.config(state='normal'); widget.delete('1.0', 'end')
-        widget.insert('end', f'无法启动交互页面：{message}\n可点击“显示源码”查看文件。')
+        widget.insert('end', f'无法启动交互页面：{message}\n可点击“刷新 (Ctrl+Shift+R)”重试，或点击“显示源码”查看文件。')
         widget.config(state='disabled')
 
     def toggle_html_network(self):
