@@ -71,7 +71,7 @@ class IndependentListBackspaceQA(unittest.TestCase):
 
     def test_fixed_tab_keeps_original_and_reuses_existing_parent(self):
         pane = self.app.left
-        pane.new_tab()  # fixes the current directory without opening a dialog
+        pane.tab_states[0]['pinned'] = True
         self.assertTrue(pane.tab_states[0]['pinned'])
         self.send_backspace(pane)
         pump(self.root, lambda: pane.current_path == self.left and not pane.nav_pending)

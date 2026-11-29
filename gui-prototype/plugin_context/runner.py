@@ -54,6 +54,7 @@ class PluginRunner:
         if not self.runtime_root.is_dir(): raise PluginError('插件运行目录不存在')
         job = Path(tempfile.mkdtemp(prefix='plugin-run-', dir=self.runtime_root))
         env = os.environ.copy()
+        env.pop('YAZI_GUI_API_TOKEN', None); env.pop('YAZI_GUI_API_PORT', None)
         env.update(YAZI_CONFIG_HOME=str(self.config_root),YAZI_STATE_HOME=str(job/'state'),
                    YAZI_ASSET_HOME=str(job/'asset'),XDG_RUNTIME_DIR=str(job),TEMP=str(job),TMP=str(job))
         payload = json.dumps({'plugin':name,'context':context.as_payload()},ensure_ascii=False).encode('utf-8')

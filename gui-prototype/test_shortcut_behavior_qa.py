@@ -46,9 +46,11 @@ class ShortcutBehaviorQA(unittest.TestCase):
                             focus = root.focus_get(); assert focus is not None
                             focus.event_generate('<KeyPress-' + name + '>', state=state, when='now'); root.update()
 
-                        # Pin via shortcut; entering a child keeps the pinned tab and opens another.
+                        # Ctrl+T duplicates the current path into a new independent tab.
                         key('t', 4)
-                        assert pane.tab_states[pane.tab_index]['pinned']
+                        pump(root, lambda: pane.tab_index == 1 and pane.current_path == left and not pane.nav_pending)
+                        assert len(pane.tab_states) == 2
+                        pane.tab_states[0]['pinned'] = True
                         pane.list.selection_clear(0, 'end'); pane.list.selection_set(1); pane.list.activate(1)
                         key('Right')
                         pump(root, lambda: pane.current_path == child and not pane.nav_pending)

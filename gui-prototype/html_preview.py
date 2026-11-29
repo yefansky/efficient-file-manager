@@ -78,7 +78,8 @@ def render_html_preview(source, document_path, cancelled=lambda:False, timeout=1
     try:
         if cancelled(): raise HtmlPreviewError('预览已取消')
         _TEMP.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy(); env.update(TEMP=str(_TEMP), TMP=str(_TEMP), PYTHONDONTWRITEBYTECODE='1')
+        env = os.environ.copy(); env.pop('YAZI_GUI_API_TOKEN', None); env.pop('YAZI_GUI_API_PORT', None)
+        env.update(TEMP=str(_TEMP), TMP=str(_TEMP), PYTHONDONTWRITEBYTECODE='1')
         child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--worker'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         payload = json.dumps({'source':source, 'path':str(document_path)}, ensure_ascii=False).encode('utf-8')
         first = True

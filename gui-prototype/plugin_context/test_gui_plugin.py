@@ -28,6 +28,12 @@ class PluginGuiTests(unittest.TestCase):
   self.env=patch.dict(os.environ,{'YAZI_GUI_PLUGIN_RUNNER':'dummy.exe','YAZI_GUI_PLUGIN_CONFIG':'dummy-config','YAZI_GUI_PLUGIN_RUNTIME':'dummy-runtime'});self.env.start()
  def tearDown(self):
   self.env.stop();self.app.close();self.temp.cleanup()
+ def test_no_installed_adapters_is_informational(self):
+  runner=MagicMock();runner.discover.return_value=[]
+  with patch('app.PluginRunner',return_value=runner),patch('app.messagebox.showinfo') as info,patch('app.messagebox.showerror') as error,patch('app.choose_plugin') as choose:
+   self.app.run_plugin()
+   self.assertEqual(info.call_count,1);error.assert_not_called();choose.assert_not_called();runner.run.assert_not_called()
+   self.assertIn('gui-context-v1',info.call_args.args[1]);self.assertIn('dummy-config',info.call_args.args[1])
  def test_cancel_select_modes_and_errors(self):
   app=self.app; app.set_active(app.left); app.left.list.selection_set(1)
   mock=MagicMock();mock.discover.return_value=['test-plugin'];mock.run.return_value='done'

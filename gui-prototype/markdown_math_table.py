@@ -137,7 +137,8 @@ def render_formulas_png(items, *, timeout: int = 45, cancelled=None):
     deadline = time.monotonic() + timeout
     try:
         dist = _katex_dist(); _DEFAULT_CACHE.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy(); env.update(TEMP=str(_DEFAULT_CACHE), TMP=str(_DEFAULT_CACHE), PYTHONDONTWRITEBYTECODE='1')
+        env = os.environ.copy(); env.pop('YAZI_GUI_API_TOKEN', None); env.pop('YAZI_GUI_API_PORT', None)
+        env.update(TEMP=str(_DEFAULT_CACHE), TMP=str(_DEFAULT_CACHE), PYTHONDONTWRITEBYTECODE='1')
         while not _FORMULA_RENDER_LOCK.acquire(timeout=.1):
             if cancelled and cancelled(): raise RichMarkdownError('公式渲染已取消')
             if time.monotonic() >= deadline: raise RichMarkdownError('公式渲染等待超时')

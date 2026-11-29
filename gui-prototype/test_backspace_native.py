@@ -110,7 +110,7 @@ class NativeBackspaceTests(unittest.TestCase):
                         pump(root, lambda: pane.current_path == base)
 
                         pane.navigate(left); pump(root, lambda: pane.current_path == left and not pane.nav_pending)
-                        pane.new_tab(); assert pane.tab_states[pane.tab_index]['pinned']
+                        pane.tab_states[pane.tab_index]['pinned'] = True
                         app.toggle_focus_mode(); pane.list.focus_force(); root.update()
                         pane.list.event_generate('<KeyPress-BackSpace>', when='now'); root.update()
                         pump(root, lambda: pane.current_path == base and not pane.nav_pending)

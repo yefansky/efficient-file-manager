@@ -131,6 +131,7 @@ def render_mermaid(source: str, *, temp_root: Path | str = TEMP_ROOT, timeout: f
         if not Path(tmp).resolve().is_relative_to(root):
             raise MermaidError('临时目录不在指定范围')
         env = os.environ.copy()
+        env.pop('YAZI_GUI_API_TOKEN', None); env.pop('YAZI_GUI_API_PORT', None)
         env.update(TEMP=tmp, TMP=tmp, PYTHONDONTWRITEBYTECODE='1')
         wire = json.dumps({'source': source}, ensure_ascii=False).encode('utf-8')
         if cancelled is not None and cancelled():

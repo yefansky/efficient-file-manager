@@ -1,5 +1,6 @@
 """A deliberately read-only Windows file manager vertical slice."""
 import os
+import base64
 import ctypes
 import sys
 import queue
@@ -12,12 +13,14 @@ from pathlib import Path
 from core import locate, read_preview
 from yazi_service import YaziDirectoryService
 from file_operations import plan_operation, execute_operation, OperationError, CrossVolumeMoveResult
-from context_menu import ContextMenu, ComparisonSelection, ExternalToolError
+from context_menu import ContextMenu, ComparisonSelection, ExternalToolError, open_console
 from plugin_context.contract import PluginContext
 from plugin_context.runner import PluginRunner, PluginError
 from session_store import SessionStore, SessionError, SessionLocked
 from markdown_preview import markdown_segments, prepare_markdown, text_while_loading, render_markdown
 from readonly_text import install_readonly_selection
+from preview_registry import PreviewResult, builtin_registry
+from external_drag import register_external_drag
 from code_highlight import prepare_highlight, apply_highlight
 from html_preview import render_html_preview
 from interactive_html import InteractiveHtmlHost
@@ -180,9 +183,9 @@ class Pane(tk.Frame):
         header.add(tk.Button(header, text='↑ 上级 (Alt+↑)', command=self.up, relief='flat', bg='#263b50', fg=FG))
         tab_actions = tk.Menubutton(header, text='标签 ▾', relief='flat', bg='#263b50', fg=FG, takefocus=True)
         tab_menu = tk.Menu(tab_actions, tearoff=False)
-        tab_menu.add_command(label='固定当前 (Ctrl+T)', command=self.new_tab)
+        tab_menu.add_command(label='新建标签 (Ctrl+T)', command=self.new_tab)
         tab_menu.add_command(label='关闭标签 (Ctrl+W)', command=self.close_tab)
-        tab_menu.configure(postcommand=lambda: [tab_menu.entryconfigure(i, label=self.app.shortcut_text(label)) for i, label in enumerate(('固定当前 (Ctrl+T)', '关闭标签 (Ctrl+W)'))])
+        tab_menu.configure(postcommand=lambda: [tab_menu.entryconfigure(i, label=self.app.shortcut_text(label)) for i, label in enumerate(('新建标签 (Ctrl+T)', '关闭标签 (Ctrl+W)'))])
         tab_actions.configure(menu=tab_menu)
         header.add(tab_actions)
         drive_row = tk.Frame(self, bg=PANEL); drive_row.pack(fill='x', padx=8, pady=(0, 3))
@@ -195,6 +198,7 @@ class Pane(tk.Frame):
         self.tab_bar.pack(fill='x', padx=8)
         self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(Path(start)))
         self.tab_bar.bind('<<NotebookTabChanged>>', self.change_tab)
+        self.tab_bar.bind('<Button-3>', self.tab_context_menu)
         self.path = tk.StringVar(value=str(start))
         self.path_entry = tk.Entry(self, textvariable=self.path, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat', font=('Microsoft YaHei UI', 10))
         self.path_entry.pack(fill='x', padx=8, ipady=4); self.path_entry.bind('<Return>', lambda e: self.navigate(self.path.get()))
@@ -213,6 +217,7 @@ class Pane(tk.Frame):
         self.list.bind('<<ListboxSelect>>', self.selection_changed)
         self.list.bind('<ButtonRelease-1>', self.selection_changed)
         self.list.bind('<Button-3>', self.context_click)
+        register_external_drag(self)
         bottom = tk.Frame(self, bg=PANEL); bottom.pack(side='bottom', fill='x', padx=8, pady=(3, 3), before=area)
         self.count = tk.Label(drive_row, text='', fg=MUTED, bg=PANEL); self.count.pack(side='right')
         search_row = tk.Frame(bottom, bg=PANEL); search_row.pack(fill='x')
@@ -229,8 +234,10 @@ class Pane(tk.Frame):
     def activate(self, event=None):
         self.app.set_active(self)
 
-    def navigate(self, path):
-        index = self.find_tab(path, exclude=self.tab_index)
+    def navigate(self, path, *, load_existing=False):
+        if self.current_path is not None and self.path_key(path) == self.path_key(self.current_path):
+            load_existing = True
+        index = None if load_existing else self.find_tab(path, exclude=self.tab_index)
         if index is not None:
             self.nav_generation += 1
             self.nav_pending = False
@@ -247,6 +254,7 @@ class Pane(tk.Frame):
             return True
         self.nav_generation += 1
         self.nav_pending = True
+        self.nav_load_existing = load_existing
         generation = self.nav_generation
         if self.current_path is not None:
             self.path.set(str(self.current_path))
@@ -267,7 +275,7 @@ class Pane(tk.Frame):
                 self.path.set(str(self.current_path))
             return
         resolved, entries = result
-        existing = self.find_tab(resolved, exclude=self.tab_index)
+        existing = None if self.nav_load_existing else self.find_tab(resolved, exclude=self.tab_index)
         if existing is not None:
             # A service may canonicalise a symlink or alias to an existing path.
             # A newly-created transient tab is removed; a pre-existing tab keeps
@@ -288,6 +296,7 @@ class Pane(tk.Frame):
             self.app.status.set(f'已切换到已有标签：{resolved}')
             return
         self.tab_states[self.tab_index].pop('_new', None)
+        self.tab_states[self.tab_index].pop('_duplicate', None)
         self.path_error = None
         self.error_text.set('')
         self.current_path = resolved; self.path.set(str(resolved)); self.entries = entries
@@ -341,29 +350,42 @@ class Pane(tk.Frame):
         selected = self.selected()
         state['selected'] = str(selected.path) if selected else None
 
-    def new_tab(self, path=None):
+    def new_tab(self, path=None, *, duplicate_index=None):
         self.activate()
-        if path is None:
-            if self.current_path is None or self.nav_pending:
-                self.app.status.set('请等待当前目录加载后再固定标签')
-                return 'break'
-            self.save_tab()
-            state = self.tab_states[self.tab_index]
-            state['pinned'] = True
-            self.tab_bar.tab(self.tab_index, text=self.state_label(state))
-            self.app.schedule_session_save()
-            self.app.status.set(f'已固定当前目录：{self.current_path}；进入其他目录时自动新建标签')
-            return 'break'
+        empty = not self.tab_states
+        duplicate = path is None or duplicate_index is not None
+        if duplicate:
+            index = self.tab_index if duplicate_index is None else duplicate_index
+            path = self.tab_states[index]['path'] if self.tab_states else Path('C:\\')
+            if index == self.tab_index and self.current_path is not None:
+                path = self.current_path
         path = Path(path)
-        index = self.find_tab(path)
+        index = None if duplicate else self.find_tab(path)
         if index is not None:
             self.tab_bar.select(index)
             self.app.status.set(f'已切换到已有标签：{path}')
             return 'break'
-        self.tab_states.append({'id': uuid.uuid4().hex, 'path': path, 'selected': None, 'name': None, 'pinned': False, '_new': True})
+        self.tab_states.append({'id': uuid.uuid4().hex, 'path': path, 'selected': None, 'name': None, 'pinned': False, '_new': True, '_duplicate': duplicate})
         self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(path))
         self.tab_bar.select(len(self.tab_states) - 1)
+        if empty:
+            self.tab_index = 0
+            self.load_tab(0)
         self.activate()
+        return 'break'
+
+    def tab_context_menu(self, event):
+        try:
+            index = self.tab_bar.index(f'@{event.x},{event.y}')
+        except tk.TclError:
+            return 'break'
+        menu = tk.Menu(self.tab_bar, tearoff=False)
+        menu.add_command(label='复制标签', command=lambda: self.new_tab(duplicate_index=index))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+            menu.destroy()
         return 'break'
 
     def close_tab(self, event=None):
@@ -404,7 +426,8 @@ class Pane(tk.Frame):
         self.list.delete(0, 'end')
         self.query.set('')
         self.path.set(str(self.tab_states[index]['path']))
-        self.navigate(self.tab_states[index]['path'])
+        state = self.tab_states[index]
+        self.navigate(state['path'], load_existing=not state.get('_new') or state.get('_duplicate', False))
         self.selection_changed()
 
     def choose_drive(self, event=None):
@@ -678,6 +701,7 @@ class App:
         self.switch_button = tk.Button(top, text='切换栏 (Tab / F4)', command=self.switch_active_button, bg='#263b50', fg=FG, relief='flat', padx=9, pady=4)
         top.add(self.switch_button)
         top.add(tk.Button(top, text='设置 (F1)', command=self.open_settings, bg='#263b50', fg=FG, relief='flat', padx=8, pady=4))
+        top.add(tk.Button(top, text='当前目录控制台', command=self.open_current_console, bg='#263b50', fg=FG, relief='flat', padx=8, pady=4))
         self.theme_var = tk.StringVar(value=self.theme_name)
         top.add(tk.Label(top, text='配色 (Alt+H)', bg=BG, fg=MUTED, padx=4))
         self.theme_selector = ttk.Combobox(top, textvariable=self.theme_var, state='readonly', width=7,
@@ -773,6 +797,12 @@ class App:
         self._readonly_shortcut_widgets = [self.preview]
         self._install_shortcuts(self.shortcuts)
         self.refresh_shortcut_labels()
+        self.local_api = None
+        try:
+            from local_api import start_from_environment
+            self.local_api = start_from_environment(self)
+        except (OSError, ValueError) as exc:
+            self.status.set(f'本机 API 未启动：{exc}')
 
     def shortcut_text(self, text):
         return display_shortcuts(text, self.shortcuts)
@@ -933,6 +963,8 @@ class App:
                 pane, generation, result, error = self.results.get_nowait()
             except queue.Empty:
                 break
+            if getattr(self, 'local_api', None) is not None and generation == pane.nav_generation:
+                self.local_api.record_gui('navigation', 'error' if error is not None else 'ok', error)
             pane.finish_navigation(generation, result, error)
         while True:
             try:
@@ -952,7 +984,13 @@ class App:
             except queue.Empty:
                 break
             if generation == self.preview_generation and self.focus_mode:
-                self.set_preview(value, segments, spans, directory=self._preview_is_directory)
+                if getattr(self, 'local_api', None) is not None:
+                    summary = value.text if isinstance(value, PreviewResult) else value
+                    self.local_api.record_gui('preview', 'error' if isinstance(summary, str) and summary.startswith('无法预览：') else 'ok', summary)
+                if isinstance(value, PreviewResult):
+                    self.set_format_preview(value)
+                else:
+                    self.set_preview(value, segments, spans, directory=self._preview_is_directory)
         while True:
             try:
                 target, token, part, payload = self.html_results.get_nowait()
@@ -1026,6 +1064,8 @@ class App:
             except queue.Empty:
                 break
             self.operation_running = False
+            if getattr(self, 'local_api', None) is not None:
+                self.local_api.record_gui('file_operation', 'backup' if ok == 'backup' else ('ok' if ok else 'error'), text)
             self.status.set(text)
             if ok == 'backup':
                 messagebox.showwarning('跨盘移动：源备份已保留', text, parent=self.root)
@@ -1042,6 +1082,8 @@ class App:
             except queue.Empty:
                 break
             self.plugin_running = False
+            if getattr(self, 'local_api', None) is not None:
+                self.local_api.record_gui('plugin', 'ok' if ok else 'error', text)
             self.status.set(text)
             if not ok:
                 messagebox.showerror('插件执行失败', text, parent=self.root)
@@ -1065,6 +1107,9 @@ class App:
                     return
             self.session_store.close()
         self.closed = True
+        if self.local_api is not None:
+            self.local_api.close()
+            self.local_api = None
         for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
             if widget is not None:
                 self.dispose_html(widget)
@@ -1091,40 +1136,16 @@ class App:
         messagebox.showwarning('标签记录', self.session_error, parent=self.root)
 
     def restore_session(self, data):
-        duplicate = any(len({Pane.path_key(item['path']) for item in data[side]['tabs']}) != len(data[side]['tabs'])
-                        for side in ('left', 'right'))
-        if duplicate and self.session_store:
-            try:
-                backup = self.session_store.backup_original()
-                self.session_error = f'旧标签记录含重复路径，已备份至 {backup}；每侧已合并重复标签。'
-            except (OSError, SessionError) as exc:
-                self.session_store.close()
-                self.session_store = None
-                self.session_error = f'旧标签记录含重复路径，备份失败，本次标签变化不会写入，原记录保留：{exc}'
         for pane, side in ((self.left, 'left'), (self.right, 'right')):
             pane.tab_switching = True
             while pane.tab_bar.tabs():
                 pane.tab_bar.forget(0)
             pane.tab_states = []
-            indices = {}
             active = data[side]['active']
             active_index = 0
             for old_index, item in enumerate(data[side]['tabs']):
-                key = Pane.path_key(item['path'])
-                if key in indices:
-                    index = indices[key]
-                    state = pane.tab_states[index]
-                    state['pinned'] = state['pinned'] or item['pinned']
-                    if old_index == active and item['name']:
-                        state['name'] = item['name']
-                    elif not state['name']:
-                        state['name'] = item['name']
-                    pane.tab_bar.tab(index, text=pane.state_label(state))
-                    if old_index == active: active_index = index
-                    continue
                 state = {'id': uuid.uuid4().hex, 'path': Path(item['path']), 'selected': None,
                          'name': item['name'], 'pinned': item['pinned']}
-                indices[key] = len(pane.tab_states)
                 if old_index == active: active_index = len(pane.tab_states)
                 pane.tab_states.append(state)
                 pane.tab_bar.add(tk.Frame(pane.tab_bar), text=pane.state_label(state))
@@ -1292,6 +1313,7 @@ class App:
         self.cancel_html_source_render(self.preview)
         self.invalidate_markdown_render(self.preview)
         self.preview.config(state='normal'); self.preview.delete('1.0', 'end')
+        self._preview_image = None
         # Folder icons need breathing room; reset when switching to text or code.
         self.preview.configure(wrap='word' if segments is not None else 'none',
                                spacing1=3 if directory else 0,
@@ -1308,6 +1330,19 @@ class App:
         elif spans:
             apply_highlight(self.preview, spans, self.palette)
         self.preview.config(state='disabled')
+
+    def set_format_preview(self, result):
+        self.set_preview(result.text)
+        if result.kind == 'image' and result.image_png:
+            try:
+                image = tk.PhotoImage(master=self.preview, data=base64.b64encode(result.image_png))
+                self.preview.configure(state='normal')
+                self.preview.image_create('end', image=image)
+                self._preview_image = image
+            except tk.TclError as exc:
+                self.preview.insert('end', f'\n图片无法显示：{exc}')
+            finally:
+                self.preview.configure(state='disabled')
 
     @staticmethod
     def invalidate_markdown_render(widget):
@@ -1376,6 +1411,14 @@ class App:
                     if not entries: lines.append('（空目录）')
                     if len(entries) > len(shown): lines.append(f'… 仅显示前 {len(shown)} 项，请进入目录查看更多')
                     self.preview_results.put((generation, '\n'.join(lines), None, None))
+                    return
+                registry = getattr(self, '_format_preview_registry', None)
+                if registry is None:
+                    registry = builtin_registry()
+                    self._format_preview_registry = registry
+                if registry.supports(item.path):
+                    result = registry.prepare(item.path, cancelled)
+                    if not cancelled(): self.preview_results.put((generation, result, None, None))
                     return
                 text, encoding = read_preview(item.path)
                 if cancelled(): return
@@ -1574,7 +1617,16 @@ class App:
             runner = PluginRunner(exe, config, runtime)
             names = runner.discover()
             if not names:
-                raise PluginError(f'未发现声明 gui-context-v1 的适配插件。插件目录：{config}')
+                plugin_dir = Path(config) / 'plugins'
+                messagebox.showinfo(
+                    '暂无适配插件',
+                    '插件运行器已配置，但尚未安装适配图形界面的插件。\n\n'
+                    '目前仅支持显式声明 gui-context-v1 的适配插件；普通 Yazi 插件不能直接运行。\n'
+                    f'插件安装目录：{plugin_dir}\n\n'
+                    '每个插件需放在 <名称>.yazi 文件夹内，并包含 main.lua 和 gui-context.json。',
+                    parent=self.root)
+                self.status.set('暂无已安装的图形适配插件')
+                return 'break'
             name = choose_plugin(self.root, names)
             if not name:
                 return 'break'
@@ -1645,6 +1697,16 @@ class App:
                 self.operation_results.put((False, f'{label}失败：{exc}', pane, plan.source.parent, target, target_dir))
         threading.Thread(target=work, daemon=True, name='file-operation').start()
 
+    def open_current_console(self, pane=None):
+        pane = pane or self.active
+        if pane.current_path is None or pane.nav_pending or pane.path_error:
+            self.status.set('请等待当前目录加载完成')
+            return
+        try:
+            open_console(pane.current_path)
+        except ExternalToolError as exc:
+            messagebox.showerror('无法打开控制台', str(exc), parent=self.root)
+
     def show_context_menu(self, pane, item, event):
         target = self.right if pane is self.left else self.left
         frozen_target = target.current_path
@@ -1652,6 +1714,7 @@ class App:
             'open': self.open_file,
             'enter': lambda path: pane.navigate(path),
             'refresh': lambda: self.refresh_pane(pane),
+            'console_current': lambda: self.open_current_console(pane),
             'comparison_changed': lambda path: self.comparison_status.set(f'比较第一项：{path}' if path else '比较：未选择'),
         }
         if frozen_target is not None and not target.nav_pending and not target.path_error:

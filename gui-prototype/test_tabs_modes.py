@@ -94,18 +94,38 @@ class TabsModesTests(unittest.TestCase):
         pump(self.root, lambda: self.app.right.current_path == self.other)
         self.assertEqual(len(self.app.right.tab_states), 2)
 
+    def test_context_menu_duplicates_clicked_inactive_tab(self):
+        pane = self.app.left
+        pane.new_tab(self.other)
+        pump(self.root, lambda: pane.tab_index == 1 and pane.current_path == self.other)
+        with patch.object(pane.tab_bar, 'index', return_value=0), patch('app.tk.Menu') as menu:
+            pane.tab_context_menu(SimpleNamespace(x=1, y=1, x_root=1, y_root=1))
+            menu.return_value.add_command.call_args.kwargs['command']()
+        pump(self.root, lambda: pane.tab_index == 2 and pane.current_path == self.left and not pane.nav_pending)
+        self.assertEqual([s['path'] for s in pane.tab_states], [self.left, self.other, self.left])
+        self.select_tab(pane, 0, self.left)
+        self.select_tab(pane, 2, self.left)
+
+    def test_new_tab_with_no_tabs_defaults_to_c_drive(self):
+        pane = self.app.left
+        pane.tab_switching = True
+        pane.tab_bar.forget(0)
+        pane.tab_states = []
+        pane.current_path = None
+        pane.tab_switching = False
+        with patch.object(pane, 'load_tab') as load:
+            pane.new_tab()
+        self.assertEqual(str(pane.tab_states[0]['path']).upper(), 'C:\\')
+        load.assert_called_once_with(0)
+
     def test_new_tab_saves_current_directory_and_creates_working_tab_on_navigation(self):
         pane = self.app.left
         pane.new_tab()
-        pane.new_tab()  # Saving the same location twice is idempotent.
-        self.assertEqual(len(pane.tab_states), 1)
-        self.assertTrue(pane.tab_states[0]['pinned'])
-        self.assertIn('★', pane.tab_bar.tab(0, 'text'))
-        self.assertEqual(pane.current_path, self.left)
+        pump(self.root, lambda: pane.tab_index == 1 and pane.current_path == self.left and not pane.nav_pending)
+        self.assertEqual([x['path'] for x in pane.tab_states], [self.left, self.left])
         pane.navigate(self.other)
         pump(self.root, lambda: pane.tab_index == 1 and pane.current_path == self.other)
         self.assertEqual([x['path'] for x in pane.tab_states], [self.left, self.other])
-        self.assertTrue(pane.tab_states[0]['pinned'])
         pane.navigate(self.left)  # Existing path switches rather than duplicates.
         pump(self.root, lambda: pane.tab_index == 0 and pane.current_path == self.left)
         pane.navigate(self.other)
@@ -119,7 +139,7 @@ class TabsModesTests(unittest.TestCase):
     def test_fixed_tab_up_and_drive_preserve_directory(self):
         pane = self.app.left
         child = self.left / '子目录'; child.mkdir()
-        pane.new_tab()
+        pane.tab_states[0]['pinned'] = True
         pane.navigate(child)
         pump(self.root, lambda: pane.tab_index == 1 and pane.current_path == child)
         self.assertEqual(pane.tab_states[0]['path'], self.left)

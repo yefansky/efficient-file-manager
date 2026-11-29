@@ -1,12 +1,15 @@
 """Real isolated QtWebEngine DOM and resource-boundary checks; no foreground input."""
 import http.server
+import json
 import os
 import tempfile
+import subprocess
 import threading
 import time
 import tkinter as tk
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from interactive_html import InteractiveHtmlHost
 
@@ -25,13 +28,21 @@ class InteractiveHtmlQA(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ['PROTOTYPE_TEST_ROOT'])
         self.base = Path(self.tmp.name)
         self.folder = self.base / '中文 页面'; self.folder.mkdir()
+        self.data = self.base / 'data'; self.data.mkdir()
+        self.large = self.data / '大数据.json'
+        self.large.write_text('{"payload":"' + 'x' * (9 * 1024 * 1024) + '"}', encoding='utf-8')
         self.document = self.folder / '测试 页面.html'
         (self.folder / '样式.css').write_text('#result { color: rgb(12, 34, 56); }', encoding='utf-8')
         (self.base / 'private.txt').write_text('DO_NOT_EXPOSE', encoding='utf-8')
         self.document.write_text('''<!doctype html><meta charset="utf-8">
             <link rel="stylesheet" href="样式.css">
             <input id="name"><button id="go" onclick="document.getElementById('result').textContent=document.getElementById('name').value">go</button>
-            <p id="result">before</p>''', encoding='utf-8')
+            <p id="result">before</p>
+            <script>const declaredData = '../data/大数据.json'; const trap = '../private.txt';</script>''', encoding='utf-8')
+        self.access = self.base / 'access.json'
+        self.access.write_text(json.dumps({'version': 1, 'documents': [{'document': str(self.document), 'files': [str(self.large)]}]}), encoding='utf-8')
+        self.env_patch = patch.dict(os.environ, {'PBR_GUI_HTML_ACCESS_CONFIG': str(self.access)})
+        self.env_patch.start()
         self.root = tk.Tk(); self.root.withdraw()
         self.frame = tk.Frame(self.root, width=640, height=480); self.frame.pack()
         self.root.update_idletasks()
@@ -48,6 +59,7 @@ class InteractiveHtmlQA(unittest.TestCase):
         if process is not None:
             pump(self.root, lambda: process.poll() is not None, timeout=10)
         self.root.destroy()
+        self.env_patch.stop()
         self.tmp.cleanup()
 
     def evaluate(self, script):
@@ -61,6 +73,25 @@ class InteractiveHtmlQA(unittest.TestCase):
         self.assertEqual(self.evaluate("getComputedStyle(document.querySelector('#result')).color"), 'rgb(12, 34, 56)')
         result = self.evaluate("document.querySelector('#name').value='交互成功'; document.querySelector('#go').click(); document.querySelector('#result').textContent")
         self.assertEqual(result, '交互成功')
+
+    def test_html_worker_does_not_inherit_local_api_credentials(self):
+        ready, errors = [], []
+        real_popen = subprocess.Popen
+        with patch.dict(os.environ, {'YAZI_GUI_API_TOKEN': 's' * 40, 'YAZI_GUI_API_PORT': '43129'}), \
+             patch('interactive_html.subprocess.Popen', wraps=real_popen) as launch:
+            host = InteractiveHtmlHost(self.frame, self.document, on_ready=lambda: ready.append(True), on_error=errors.append)
+            try:
+                host.show()
+                pump(self.root, lambda: ready or errors)
+                self.assertEqual(errors, [])
+                child_env = launch.call_args.kwargs['env']
+                self.assertNotIn('YAZI_GUI_API_TOKEN', child_env)
+                self.assertNotIn('YAZI_GUI_API_PORT', child_env)
+            finally:
+                process = host.process
+                host.close()
+                if process is not None:
+                    pump(self.root, lambda: process.poll() is not None, timeout=10)
 
     def test_no_outbound_request_and_no_parent_directory_read(self):
         requests = []
@@ -78,6 +109,11 @@ class InteractiveHtmlQA(unittest.TestCase):
             self.assertNotIn('DO_NOT_EXPOSE', str(self.evaluate("window.__parent")))
         finally:
             server.shutdown(); server.server_close(); thread.join(timeout=2)
+
+    def test_explicit_sibling_json_larger_than_eight_mib_streams(self):
+        self.evaluate("window.__big='pending'; fetch(declaredData).then(r=>{if(!r.ok)throw Error(r.status);return r.json()}).then(x=>window.__big=x.payload.length).catch(e=>window.__big='error:'+e); true")
+        pump(self.root, lambda: self.evaluate('window.__big') != 'pending', timeout=30)
+        self.assertEqual(self.evaluate('window.__big'), 9 * 1024 * 1024)
 
     def test_probe_requires_explicit_testing_and_close_is_idempotent(self):
         self.host.testing = False

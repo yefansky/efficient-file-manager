@@ -8,8 +8,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import queue
 import threading
+import time
 import xml.etree.ElementTree as ET
 import tkinter as tk
 from tkinter import messagebox
@@ -207,6 +207,23 @@ def open_external(path, *, choose_application=False, startfile=None):
         raise ExternalToolError(f'无法通过外部程序打开：{exc}') from exc
 
 
+def open_console(path, *, popen=None):
+    """Open an interactive Windows command prompt with the requested cwd."""
+    path = _existing(path)
+    if not path.is_absolute() or not path.is_dir():
+        raise ExternalToolError('请选择可访问的绝对目录')
+    if os.name != 'nt' and popen is None:
+        raise ExternalToolError('控制台入口仅支持 Windows')
+    if str(path).startswith('\\\\'):
+        raise ExternalToolError('命令提示符不支持以网络 UNC 路径作为当前目录，请先映射盘符')
+    executable = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'cmd.exe'
+    try:
+        return (popen or subprocess.Popen)([str(executable)], cwd=str(path), shell=False,
+                                           creationflags=getattr(subprocess, 'CREATE_NEW_CONSOLE', 0x10))
+    except OSError as exc:
+        raise ExternalToolError(f'无法打开控制台：{exc}') from exc
+
+
 def show_properties(path):
     path = _existing(path)
     if os.name != 'nt':
@@ -230,6 +247,14 @@ class ContextMenu:
         self.callbacks = callbacks
         self.comparison = comparison if comparison is not None else ComparisonSelection()
 
+    # Do not change native menu entries while a menu is posted: Windows Tk
+    # redraws the whole popup, causing visible flashes. Refresh a bounded
+    # cache in the background for the next invocation instead.
+    _status_cache = {}
+    _status_pending = set()
+    _status_lock = threading.Lock()
+    _status_slots = threading.BoundedSemaphore(2)
+
     def _notice(self, action):
         try:
             action()
@@ -250,27 +275,35 @@ class ContextMenu:
             return
         self._notice(lambda: (launch_git if kind == 'git' else launch_svn)(frozen, action))
 
-    def _status_async(self, menu, frozen):
-        """Update the open menu only; never call Tk from the worker."""
-        results = queue.Queue()
-        alive = [True]
+    def _status_async(self, frozen):
+        """Refresh cache without accessing or modifying an open Tk menu."""
+        key = str(frozen)
+        with self._status_lock:
+            cached = self._status_cache.get(key)
+            if key in self._status_pending or (cached and time.monotonic() - cached[0] < 3):
+                return
+            # Never queue a thread per right-click in large directories. A
+            # later invocation may retry after one of the two workers exits.
+            if not self._status_slots.acquire(blocking=False):
+                return
+            self._status_pending.add(key)
         def worker():
-            for kind in ('svn', 'git'):
-                if not alive[0]: return
-                results.put((kind, local_status(frozen, kind)))
-        def poll():
-            if not alive[0]: return
             try:
-                while True:
-                    kind, status = results.get_nowait()
-                    menu.entryconfigure(menu._status_indices[kind], label=f'{kind.upper()}：{status}')
-            except queue.Empty:
-                pass
-            if alive[0] and menu.winfo_exists():
-                menu.after(80, poll)
-        threading.Thread(target=worker, daemon=True, name='vcs-status').start()
-        menu.after(80, poll)
-        return alive
+                statuses = {kind: local_status(frozen, kind) for kind in ('svn', 'git')}
+                with self._status_lock:
+                    if len(self._status_cache) >= 128:
+                        self._status_cache.pop(next(iter(self._status_cache)))
+                    self._status_cache[key] = (time.monotonic(), statuses)
+            finally:
+                with self._status_lock:
+                    self._status_pending.discard(key)
+                self._status_slots.release()
+        try:
+            threading.Thread(target=worker, daemon=True, name='vcs-status').start()
+        except RuntimeError:
+            with self._status_lock:
+                self._status_pending.discard(key)
+            self._status_slots.release()
 
     def create(self, path=None, is_dir=False):
         # Path instance and type are bound now, not looked up from current focus.
@@ -282,7 +315,6 @@ class ContextMenu:
             'activebackground': palette['selected'], 'activeforeground': palette['on_selected'],
         }
         menu = tk.Menu(self.parent, tearoff=False, **colors)
-        menu._status_indices = {}
         def add(label, callback, enabled=True):
             current = getattr(self.parent, '_shortcut_values', DEFAULTS)
             menu.add_command(label=display_shortcuts(label, current), command=callback, state='normal' if enabled else 'disabled')
@@ -290,10 +322,12 @@ class ContextMenu:
             action = 'enter' if directory else 'open'
             add('打开 / 进入  Enter', lambda: self._callback(action, frozen), action in self.callbacks)
             add('复制到另一侧  F5', lambda: self._callback('copy', frozen), 'copy' in self.callbacks)
-            add('剪切迁移到另一侧  F6', lambda: self._callback('move', frozen), not directory and 'move' in self.callbacks)
+            add('剪切迁移到另一侧  F6', lambda: self._callback('move', frozen), 'move' in self.callbacks)
             if not directory:
                 add('用默认外部程序打开', lambda: self._notice(lambda: open_external(frozen)))
                 add('选择外部程序打开…', lambda: self._notice(lambda: open_external(frozen, choose_application=True)))
+            else:
+                add('在此文件夹打开控制台', lambda: self._notice(lambda: open_console(frozen)))
             menu.add_separator()
             def choose():
                 value = self.comparison.select_first(frozen)
@@ -305,9 +339,11 @@ class ContextMenu:
                     self.comparison.clear(); self._callback('comparison_changed', None)
                 add('取消比较第一项', clear)
             menu.add_separator()
+            with self._status_lock:
+                cached = self._status_cache.get(str(frozen))
             for kind, actions in (('svn', SVN_ACTIONS), ('git', GIT_ACTIONS)):
-                add(f'{kind.upper()}：正在读取状态…', lambda: None, False)
-                menu._status_indices[kind] = menu.index('end')
+                status = cached[1].get(kind, '状态待更新') if cached else '状态待更新'
+                add(f'{kind.upper()}：{status}', lambda: None, False)
                 submenu = tk.Menu(menu, tearoff=False, **colors)
                 for label, command in actions:
                     enabled = directory or command not in DIRECTORY_ONLY_ACTIONS[kind]
@@ -318,16 +354,18 @@ class ContextMenu:
             add('在资源管理器中定位', lambda: self._notice(lambda: reveal_in_explorer(frozen)))
             add('属性', lambda: self._notice(lambda: show_properties(frozen)))
             menu.add_separator()
+        if 'console_current' in self.callbacks:
+            add('在当前目录打开控制台', lambda: self._callback('console_current'))
         add('刷新  Ctrl+R', lambda: self._callback('refresh'), 'refresh' in self.callbacks)
         return menu
 
     def show(self, x, y, path=None, is_dir=False):
         menu = self.create(path, is_dir)
         # Indices belong to this particular invocation, not to the live selection.
-        alive = self._status_async(menu, Path(path)) if path is not None else None
+        if path is not None:
+            self._status_async(Path(path))
         def dismissed(event):
             if event.widget is menu:
-                if alive is not None: alive[0] = False
                 menu.after_idle(menu.destroy)
         menu.bind('<Unmap>', dismissed, add='+')
         try:

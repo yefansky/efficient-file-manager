@@ -12,10 +12,80 @@ import queue
 import subprocess
 import sys
 import threading
+from html_worker_job import HtmlWorkerJob
 
 _TEMP = Path(r'G:\private_brain\私人文件夹\mission\2026-11-26-我的私有文件管理器\tasks\2026-11-27-图形原型实施与验证\测试临时\vfs\tmp')
 _SLOTS = threading.BoundedSemaphore(2)
 MAX_SOURCE_CHARS = 2 * 1024 * 1024
+MAX_LOCAL_RESOURCE_BYTES = 512 * 1024 * 1024
+HTML_ACCESS_CONFIG = _TEMP.parents[2] / '运行数据' / 'html-preview-access.json'
+
+
+def _open_verified_resource(path):
+    """Open once and verify the Windows handle still names the allowed path."""
+    stream = Path(path).open('rb')
+    try:
+        if os.name == 'nt':
+            import ctypes
+            import msvcrt
+            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            get_final = kernel.GetFinalPathNameByHandleW
+            get_final.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+            get_final.restype = ctypes.c_uint32
+            result = ctypes.create_unicode_buffer(32768)
+            length = get_final(msvcrt.get_osfhandle(stream.fileno()), result, len(result), 0)
+            if not length or length >= len(result): raise ValueError('无法验证本地资源句柄')
+            actual = result.value
+            if actual.startswith('\\\\?\\UNC\\'):
+                actual = '\\\\' + actual[8:]
+            elif actual.startswith('\\\\?\\'):
+                actual = actual[4:]
+            if os.path.normcase(os.path.normpath(actual)) != os.path.normcase(os.path.normpath(str(path))):
+                raise ValueError('本地资源路径在打开时发生变化')
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
+def _parent_resource_policy(source):
+    """Permit only resources explicitly authorized for this document locally.
+
+    The wider server root lets browser URL resolution keep the secret token
+    when a page uses ../data/foo.json. The page itself cannot grant access;
+    paths outside its folder require exact per-document entries in the local
+    user-owned configuration, which defaults to no additional access.
+    """
+    source = Path(source).resolve(strict=True)
+    folder = source.parent
+    root = folder.parent
+    allowed = set()
+    config = Path(os.environ.get('PBR_GUI_HTML_ACCESS_CONFIG', str(HTML_ACCESS_CONFIG)))
+    try:
+        if config.is_symlink() or (hasattr(config, 'isjunction') and config.isjunction()) or config.stat().st_size > 1024 * 1024:
+            return root, allowed
+        raw = json.loads(config.read_text(encoding='utf-8-sig'))
+        if not isinstance(raw, dict) or raw.get('version') != 1 or not isinstance(raw.get('documents'), list):
+            return root, allowed
+        for record in raw['documents'][:512]:
+            if not isinstance(record, dict) or not isinstance(record.get('document'), str): continue
+            if Path(record['document']).resolve(strict=True) != source: continue
+            files = record.get('files')
+            if not isinstance(files, list): continue
+            for name in files[:512]:
+                if not isinstance(name, str): continue
+                try:
+                    candidate = Path(name)
+                    if not candidate.is_absolute(): continue
+                    if any(part.is_symlink() or (hasattr(part, 'isjunction') and part.isjunction()) for part in (candidate, *candidate.parents)):
+                        continue
+                    target = candidate.resolve(strict=True)
+                    if target.is_relative_to(root) and target.is_file(): allowed.add(target)
+                except (OSError, ValueError):
+                    continue
+    except (OSError, ValueError, TypeError):
+        pass
+    return root, allowed
 
 class InteractiveHtmlHost:
     def __init__(self, parent_frame, path, on_error=None, on_ready=None, *, allow_network=False, testing=False, on_shortcut=None):
@@ -38,6 +108,8 @@ class InteractiveHtmlHost:
         self._shortcuts = {}
         self._zoom = 100
         self._focus_requested = False
+        self._worker_job = None
+        self._worker_job_lock = threading.Lock()
         self.child_hwnd = None
 
     def _send(self, obj):
@@ -57,6 +129,7 @@ class InteractiveHtmlHost:
         try:
             _TEMP.mkdir(parents=True, exist_ok=True)
             env = os.environ.copy()
+            env.pop('YAZI_GUI_API_TOKEN', None); env.pop('YAZI_GUI_API_PORT', None)
             env.update(TEMP=str(_TEMP), TMP=str(_TEMP), TMPDIR=str(_TEMP),
                        XDG_CACHE_HOME=str(_TEMP), XDG_CONFIG_HOME=str(_TEMP),
                        PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8')
@@ -68,31 +141,49 @@ class InteractiveHtmlHost:
         def launch_and_read():
             while not _SLOTS.acquire(timeout=.1):
                 if self._closed: return
+            child = None
+            job = None
             try:
                 if self._closed: return
+                # A browser may have its own QtWebEngine descendants. Assign
+                # the complete tree to an owner-lifetime job before allowing
+                # the worker to import Qt or read any user file.
+                job = HtmlWorkerJob()
                 child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL, text=True, encoding='utf-8', env=env,
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-                self.process = child
-                if self._closed:
-                    self._send({'op':'quit'})
-                    self._reap(child)
-                else:
-                    self._send({'op':'shortcuts','mapping':self._shortcuts})
-                    self._send({'op':'zoom','value':self._zoom})
-                    if self._hidden: self._send({'op':'hide'})
-                    if self._focus_requested: self._send({'op':'focus'})
+                job.attach(child)
+                with self._worker_job_lock:
+                    if self._closed: return
+                    self.process = child
+                    self._worker_job = job
+                    job = None
+                    child.stdin.write('START\n'); child.stdin.flush()
+                self._send({'op':'shortcuts','mapping':self._shortcuts})
+                self._send({'op':'zoom','value':self._zoom})
+                if self._hidden: self._send({'op':'hide'})
+                if self._focus_requested: self._send({'op':'focus'})
                 for line in child.stdout:
                     try: self._queue.put(json.loads(line))
                     except (ValueError, TypeError): pass
             except OSError as exc:
                 self._queue.put({'event':'error','message':f'交互浏览器启动失败：{exc}'})
             finally:
-                child = self.process
+                if job is not None:
+                    job.close()
+                    # Assignment or handshake may have failed before this
+                    # child became owned by a job; do not leave it waiting.
+                    if child and child.poll() is None:
+                        try: child.kill()
+                        except OSError: pass
                 if child and child.stdout: child.stdout.close()
                 if child and child.poll() is None:
                     try: child.wait(timeout=2)
                     except subprocess.TimeoutExpired: child.kill(); child.wait()
+                with self._worker_job_lock:
+                    if self._worker_job is not None:
+                        self._worker_job.close()
+                        self._worker_job = None
                 _SLOTS.release()
                 self._queue.put({'event':'exit'})
         threading.Thread(target=launch_and_read, name='interactive-html-output', daemon=True).start()
@@ -165,6 +256,12 @@ class InteractiveHtmlHost:
     def close(self):
         if self._closed: return
         self._closed = True
+        # Do not defer this to a daemon thread: GUI shutdown may terminate the
+        # interpreter before that thread gets a chance to reap the browser.
+        with self._worker_job_lock:
+            if self._worker_job is not None:
+                self._worker_job.close()
+                self._worker_job = None
         pending_sources = tuple(self._source_callbacks.values())
         self._source_callbacks.clear()
         for callback, job in pending_sources:
@@ -216,7 +313,8 @@ def _worker(parent_hwnd, document, allow_network, testing):
     for component in (source, *source.parents):
         if component.is_symlink() or (hasattr(component, 'isjunction') and component.isjunction()):
             raise RuntimeError('HTML 路径包含链接或重解析点')
-    root = source.parent.resolve(strict=True)
+    folder = source.parent.resolve(strict=True)
+    root, allowed_parent_resources = _parent_resource_policy(source)
     token = secrets.token_urlsafe(24)
     event_token = secrets.token_urlsafe(32)
     active_keys = {}
@@ -245,23 +343,29 @@ def _worker(parent_hwnd, document, allow_network, testing):
                     if item.is_symlink() or (hasattr(item, 'isjunction') and item.isjunction()): raise ValueError()
                 path = candidate.resolve(strict=True)
                 if not path.is_relative_to(root) or not path.is_file(): raise ValueError()
-                size = path.stat().st_size
-                if size > 8 * 1024 * 1024: raise ValueError()
-                raw = path.read_bytes()
-                if len(raw) > 8 * 1024 * 1024: raise ValueError()
-                self.send_response(200)
-                mime = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
-                if mime == 'text/html':
-                    # Match the file reader's supported encodings when an HTML
-                    # document has no explicit charset declaration.
-                    if raw.startswith((b'\xff\xfe', b'\xfe\xff')): mime += '; charset=utf-16'
-                    else:
-                        try: raw.decode('utf-8-sig'); mime += '; charset=utf-8'
-                        except UnicodeDecodeError: pass
-                self.send_header('Content-Type', mime)
-                self.send_header('X-Content-Type-Options', 'nosniff')
-                self.send_header('Cache-Control', 'no-store')
-                self.end_headers(); self.wfile.write(raw)
+                if not path.is_relative_to(folder) and path not in allowed_parent_resources: raise ValueError()
+                with _open_verified_resource(path) as stream:
+                    size = os.fstat(stream.fileno()).st_size
+                    if size > MAX_LOCAL_RESOURCE_BYTES: raise ValueError()
+                    mime = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+                    if mime == 'text/html':
+                        # Infer UTF only from a small sample, then rewind.
+                        sample = stream.read(min(size, 4096)); stream.seek(0)
+                        if sample.startswith((b'\xff\xfe', b'\xfe\xff')): mime += '; charset=utf-16'
+                        else:
+                            try: sample.decode('utf-8-sig', errors='strict'); mime += '; charset=utf-8'
+                            except UnicodeDecodeError: pass
+                    self.send_response(200)
+                    self.send_header('Content-Type', mime)
+                    self.send_header('X-Content-Type-Options', 'nosniff')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Length', str(size))
+                    self.end_headers()
+                    remaining = size
+                    while remaining:
+                        chunk = stream.read(min(remaining, 256 * 1024))
+                        if not chunk: break
+                        self.wfile.write(chunk); remaining -= len(chunk)
             except (OSError, ValueError): self.send_error(404)
     class Server(http.server.ThreadingHTTPServer):
         daemon_threads = True
@@ -413,7 +517,8 @@ def _worker(parent_hwnd, document, allow_network, testing):
         bridge.command.emit({'op':'quit'})
     threading.Thread(target=read_commands, daemon=True).start()
     from urllib.parse import quote
-    page.load(QUrl(f'http://127.0.0.1:{port}/{token}/{quote(source.name)}'))
+    source_url = '/'.join(quote(part) for part in source.relative_to(root).parts)
+    page.load(QUrl(f'http://127.0.0.1:{port}/{token}/{source_url}'))
     show_embedded()
     try: app.exec()
     finally:
@@ -422,6 +527,7 @@ def _worker(parent_hwnd, document, allow_network, testing):
 if __name__ == '__main__':
     try:
         if len(sys.argv) != 6 or sys.argv[1] != '--worker': raise ValueError('unsupported mode')
+        if sys.stdin.readline() != 'START\n': raise ValueError('预览进程启动握手失败')
         _worker(int(sys.argv[2]), sys.argv[3], sys.argv[4] == '1', sys.argv[5] == '1')
     except Exception as exc:
         print(json.dumps({'event':'error','message':str(exc)}, ensure_ascii=False), flush=True)

@@ -20,7 +20,7 @@ from tkinter import ttk, messagebox
 ACTIONS = {
     'switch_pane': ('切换活动栏', 'F4'),
     'toggle_mode': ('单双栏切换', 'Ctrl+M'),
-    'pin_tab': ('固定当前目录', 'Ctrl+T'),
+    'pin_tab': ('新建标签', 'Ctrl+T'),
     'close_tab': ('关闭标签或文件', 'Ctrl+W'),
     'next_tab': ('切换标签', 'Ctrl+Tab'),
     'drive': ('选择盘符', 'Alt+D'),

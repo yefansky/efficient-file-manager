@@ -3,11 +3,13 @@ from pathlib import Path
 import tempfile
 import shutil
 import subprocess
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 import tkinter as tk
 
-from context_menu import (ComparisonSelection, ContextMenu, ExternalToolError,
+from context_menu import (ComparisonSelection, ContextMenu, ExternalToolError, open_console,
                           launch_svn, launch_git, local_status, reveal_in_explorer, open_external,
                           SVN_ACTIONS, GIT_ACTIONS, CONFIRM_ACTIONS, SVN_NETWORK_ACTIONS)
 
@@ -20,6 +22,77 @@ class ContextMenuTests(unittest.TestCase):
         self.folder = self.root / '文件夹'; self.folder.mkdir()
         self.exe = self.root / 'tool path.exe'; self.exe.touch()
     def tearDown(self): self.tmp.cleanup()
+
+    def test_console_uses_directory_as_cwd_without_shell_interpolation(self):
+        folder = self.root / '中文 & 空格'; folder.mkdir()
+        capture = Mock()
+        open_console(folder, popen=capture)
+        self.assertEqual(capture.call_args.kwargs['cwd'], str(folder))
+        self.assertFalse(capture.call_args.kwargs['shell'])
+        self.assertEqual(capture.call_args.kwargs['creationflags'], subprocess.CREATE_NEW_CONSOLE)
+        self.assertEqual(len(capture.call_args.args[0]), 1)
+        with self.assertRaises(ExternalToolError): open_console(self.left, popen=capture)
+
+    def test_console_menu_distinguishes_folder_and_current_directory(self):
+        root = tk.Tk(); root.withdraw()
+        try:
+            current = Mock(); ctx = ContextMenu(root, {'console_current': current})
+            menu = ctx.create(self.folder, True)
+            labels = [menu.entrycget(i, 'label') for i in range(menu.index('end') + 1) if menu.type(i) == 'command']
+            self.assertIn('在此文件夹打开控制台', labels)
+            self.assertIn('在当前目录打开控制台', labels)
+            with patch('context_menu.open_console') as launch:
+                index = next(i for i in range(menu.index('end') + 1)
+                             if menu.type(i) == 'command' and menu.entrycget(i, 'label') == '在此文件夹打开控制台')
+                menu.invoke(index)
+                launch.assert_called_once_with(self.folder)
+            menu.destroy()
+        finally:
+            root.destroy()
+
+    def test_open_menu_is_not_repainted_by_async_status(self):
+        context = ContextMenu(None, {})
+        menu = Mock()
+        finished = threading.Event()
+        def status(path, kind):
+            if kind == 'git': finished.set()
+            return '正常'
+        def popup(*args):
+            self.assertTrue(finished.wait(3))
+        menu.tk_popup.side_effect = popup
+        with context._status_lock:
+            context._status_cache.clear()
+            context._status_pending.clear()
+        with patch.object(context, 'create', return_value=menu), patch('context_menu.local_status', side_effect=status):
+            context.show(10, 20, self.left)
+        menu.entryconfigure.assert_not_called()
+
+    def test_rapid_distinct_paths_limit_background_workers(self):
+        context = ContextMenu(None, {})
+        gate = threading.Event()
+        started = []
+        def slow_status(path, kind):
+            if kind == 'svn': started.append(str(path))
+            gate.wait(5)
+            return '正常'
+        with context._status_lock:
+            context._status_cache.clear()
+        try:
+            with patch('context_menu.local_status', side_effect=slow_status):
+                for i in range(50): context._status_async(self.root / str(i))
+                deadline = time.monotonic() + 2
+                while len(started) < 2 and time.monotonic() < deadline: time.sleep(.01)
+                self.assertEqual(len(started), 2)
+                with context._status_lock:
+                    self.assertLessEqual(len(context._status_pending), 2)
+                gate.set()
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    with context._status_lock:
+                        if not context._status_pending: break
+                    time.sleep(.01)
+        finally:
+            gate.set()
     def test_svn_parameters_are_argument_array_and_object_frozen(self):
         capture = Mock()
         launch_svn(self.left, 'log', self.exe, popen=capture)
@@ -161,7 +234,7 @@ class ContextMenuTests(unittest.TestCase):
             filemenu.invoke(0); self.assertEqual(seen[-1],self.left)
             self.assertEqual(filemenu.entrycget(1,'state'),'normal')
             directory=menu.create(self.folder,True)
-            self.assertEqual(directory.entrycget(1,'state'),'normal'); self.assertEqual(directory.entrycget(2,'state'),'disabled'); directory.invoke(0); self.assertEqual(seen[-1],self.folder)
+            self.assertEqual(directory.entrycget(1,'state'),'normal'); self.assertEqual(directory.entrycget(2,'state'),'normal'); directory.invoke(0); self.assertEqual(seen[-1],self.folder)
             blank=menu.create(); self.assertEqual(blank.index('end'),0); blank.invoke(0); self.assertEqual(seen[-1],'refresh')
         finally: root.destroy()
 
