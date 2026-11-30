@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import ttk, messagebox, simpledialog, filedialog
 from pathlib import Path
 from core import locate, read_preview
 from yazi_service import YaziDirectoryService
@@ -17,6 +17,7 @@ from context_menu import ContextMenu, ComparisonSelection, ExternalToolError, op
 from plugin_context.contract import PluginContext
 from plugin_context.runner import PluginRunner, PluginError
 from session_store import SessionStore, SessionError, SessionLocked
+from tab_exchange import export_data, write_exchange, read_exchange, merge_import
 from markdown_preview import markdown_segments, prepare_markdown, text_while_loading, render_markdown
 from readonly_text import install_readonly_selection
 from preview_registry import PreviewResult, builtin_registry
@@ -252,7 +253,7 @@ class Pane(tk.Frame):
         # after a different destination is requested, so no duplicate path is
         # created while the user is still viewing the fixed directory.
         state = self.tab_states[self.tab_index]
-        if (state.get('pinned') and self.current_path is not None
+        if (state.get('pinned') and state.get('lock_mode', 'fixed') != 'changeable' and self.current_path is not None
                 and self.path_key(path) != self.path_key(state['path'])):
             self.new_tab(path)
             return True
@@ -385,13 +386,37 @@ class Pane(tk.Frame):
             return 'break'
         menu = self.tab_menu
         menu.delete(0, 'end')
-        menu.add_command(label='重命名标签…', command=lambda: self.rename_tab(index))
-        menu.add_command(label='复制标签', command=lambda: self.new_tab(duplicate_index=index))
-        menu.add_command(label='复制标签到对面 (Ctrl+Shift+Y)', command=lambda: self.transfer_tab(index, copy=True))
+        state = self.tab_states[index]
+        mode = state.get('lock_mode') or ('fixed' if state.get('pinned') else None)
+        menu.add_command(label='复制此标签 (Ctrl+T)', command=lambda: self.new_tab(duplicate_index=index))
+        menu.add_command(label='重命名/锁定此标签…', command=lambda: self.rename_lock_tab(index))
+        menu.add_command(label=('✓ ' if mode == 'fixed' else '') + '锁定此标签', command=lambda: self.set_tab_lock(index, None if mode == 'fixed' else 'fixed'))
+        menu.add_command(label=('✓ ' if mode == 'changeable' else '') + '锁定此标签（可更改文件夹）', command=lambda: self.set_tab_lock(index, None if mode == 'changeable' else 'changeable'))
+        menu.add_separator()
+        menu.add_command(label='复制此标签到对面 (Ctrl+Shift+Y)', command=lambda: self.transfer_tab(index, copy=True))
+        menu.add_separator()
+        menu.add_command(label='导出标签…', command=lambda: self.app.export_tabs(self))
+        menu.add_command(label='导出标签（两侧面板）…', command=lambda: self.app.export_tabs(self, both=True))
+        menu.add_command(label='导入标签（保留现有标签）…', command=lambda: self.app.import_tabs(self))
+        menu.add_command(label='导入标签（替换现有标签）…', command=lambda: self.app.import_tabs(self, replace=True))
+        menu.add_separator()
+        menu.add_command(label='关闭此标签 (Ctrl+W)', command=lambda: self.close_tab_at(index))
+        menu.add_command(label='关闭所有标签 (Ctrl+Shift+W)', command=lambda: self.close_all_tabs(index))
+        menu.add_command(label='关闭重复的标签', command=self.close_duplicate_tabs)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
+        return 'break'
+
+    def set_tab_lock(self, index, mode):
+        state = self.tab_states[index]
+        state['pinned'] = mode is not None
+        state['lock_mode'] = mode
+        state['lock_root'] = str(state['path']) if mode else None
+        self.tab_bar.tab(index, text=self.state_label(state))
+        self.app.schedule_session_save()
+        self.app.status.set('标签锁定状态已更新')
         return 'break'
 
     def tab_drag_start(self, event):
@@ -403,7 +428,11 @@ class Pane(tk.Frame):
 
     def tab_drag_end(self, event):
         drag, self._tab_drag = self._tab_drag, None
-        if not drag or abs(event.x_root-drag[1]) + abs(event.y_root-drag[2]) < 8:
+        if not drag: return
+        if abs(event.x_root-drag[1]) + abs(event.y_root-drag[2]) < 8:
+            state = self.tab_states[self.tab_index]
+            if state['id'] == drag[0] and state.get('lock_mode') == 'changeable' and state.get('lock_root') and self.path_key(state['path']) != self.path_key(state['lock_root']):
+                self.navigate(state['lock_root'], load_existing=True)
             return
         index = next ( (i for i, s in enumerate(self.tab_states) if s['id'] == drag[0]), None )
         if index is None: return
@@ -465,6 +494,36 @@ class Pane(tk.Frame):
         self.app.schedule_session_save()
         return 'break'
 
+    def rename_lock_tab(self, index):
+        state = self.tab_states[index]
+        class RenameLockDialog(simpledialog.Dialog):
+            def body(dialog, parent):
+                tk.Label(parent, text='标签别名（留空使用目录名）').grid(row=0, column=0, sticky='w')
+                dialog.name = tk.Entry(parent, width=36)
+                dialog.name.insert(0, state.get('name') or '')
+                dialog.name.grid(row=1, column=0, sticky='ew')
+                tk.Label(parent, text='锁定方式').grid(row=2, column=0, sticky='w')
+                dialog.mode = ttk.Combobox(parent, state='readonly', values=('不锁定', '锁定目录', '锁定但可更改文件夹'))
+                mode = state.get('lock_mode') or ('fixed' if state.get('pinned') else None)
+                dialog.mode.current({None: 0, 'fixed': 1, 'changeable': 2}[mode])
+                dialog.mode.grid(row=3, column=0, sticky='ew')
+                return dialog.name
+            def validate(dialog):
+                if len(dialog.name.get().strip()) > 255:
+                    messagebox.showerror('重命名标签', '别名不能超过 255 个字符。', parent=dialog)
+                    return False
+                return True
+            def apply(dialog):
+                dialog.result = (dialog.name.get().strip() or None, (None, 'fixed', 'changeable')[dialog.mode.current()])
+        result = RenameLockDialog(self.app.root, title='重命名/锁定标签').result
+        if result is None: return
+        name, mode = result
+        old_mode = state.get('lock_mode') or ('fixed' if state.get('pinned') else None)
+        state['name'] = name
+        if mode != old_mode: self.set_tab_lock(index, mode)
+        self.tab_bar.tab(index, text=self.state_label(state))
+        self.app.schedule_session_save()
+
     def rename_tab(self, index):
         state = self.tab_states[index]
         name = simpledialog.askstring('重命名标签', '输入标签别名（留空恢复目录名称）：',
@@ -481,22 +540,63 @@ class Pane(tk.Frame):
         self.app.status.set('标签别名已更新' if name else '已恢复目录名称')
 
     def close_tab(self, event=None):
-        self.activate()
-        if len(self.tab_states) == 1:
-            self.app.status.set('每侧至少保留一个标签'); return 'break'
-        if self.tab_states[self.tab_index].get('pinned'):
-            if not messagebox.askyesno('关闭固定标签', '该标签已固定，仍要关闭吗？', parent=self.app.root):
-                return 'break'
-        index = self.tab_index
+        return self.close_tab_at(self.tab_index)
+
+    def close_tab_at(self, index):
+        """Close the selected context-menu tab, not necessarily the active tab."""
+        return self._close_tabs([index])
+
+    def close_all_tabs(self, keep_index=None):
+        """Keep one working tab in the pane, as required by its state model."""
+        if keep_index is None: keep_index = self.tab_index
+        if not 0 <= keep_index < len(self.tab_states): return 'break'
+        return self._close_tabs([i for i in range(len(self.tab_states)) if i != keep_index])
+
+    def close_duplicate_tabs(self):
+        """Keep the active tab for its path; otherwise prefer a pinned tab."""
+        groups = {}
+        for index, state in enumerate(self.tab_states):
+            groups.setdefault(self.path_key(state['path']), []).append(index)
+        remove = []
+        for indices in groups.values():
+            if len(indices) < 2: continue
+            keep = (self.tab_index if self.tab_index in indices else
+                    next((i for i in indices if self.tab_states[i].get('pinned')), indices[0]))
+            remove.extend(i for i in indices if i != keep)
+        return self._close_tabs(remove)
+
+    def _close_tabs(self, indices):
+        indices = sorted({i for i in indices if 0 <= i < len(self.tab_states)})
+        if not indices:
+            self.app.status.set('没有需要关闭的标签')
+            return 'break'
+        if len(indices) >= len(self.tab_states):
+            self.app.status.set('每侧至少保留一个标签')
+            return 'break'
+        pinned = sum(bool(self.tab_states[i].get('pinned')) for i in indices)
+        if pinned and not messagebox.askyesno('关闭固定标签',
+                f'将关闭 {pinned} 个固定标签，仍要继续吗？', parent=self.app.root):
+            return 'break'
+        active_id = self.tab_states[self.tab_index]['id']
+        active_removed = self.tab_index in indices
+        old_index = self.tab_index
         self.tab_switching = True
-        self.nav_generation += 1
-        self.tab_bar.forget(index)
-        del self.tab_states[index]
-        self.tab_index = min(index, len(self.tab_states) - 1)
+        if active_removed: self.nav_generation += 1
+        for index in reversed(indices):
+            child = self.tab_bar.nametowidget(self.tab_bar.tabs()[index])
+            self.tab_bar.forget(index)
+            child.destroy()
+            del self.tab_states[index]
+        if active_removed:
+            self.tab_index = min(old_index - sum(i < old_index for i in indices), len(self.tab_states)-1)
+        else:
+            self.tab_index = next(i for i, state in enumerate(self.tab_states) if state['id'] == active_id)
         self.tab_bar.select(self.tab_index)
         self.tab_switching = False
-        self.load_tab(self.tab_index)
+        if active_removed: self.load_tab(self.tab_index)
+        self.activate()
         self.app.schedule_session_save()
+        self.app.status.set(f'已关闭 {len(indices)} 个标签')
         return 'break'
 
     def change_tab(self, event=None):
@@ -505,6 +605,9 @@ class Pane(tk.Frame):
         if index == self.tab_index: return
         self.save_tab()
         self.tab_index = index
+        state = self.tab_states[index]
+        if state.get('lock_mode') == 'changeable' and state.get('lock_root'):
+            state['path'] = Path(state['lock_root'])
         self.load_tab(index)
         self.activate()
         self.app.schedule_session_save()
@@ -968,6 +1071,7 @@ class App:
                 self.root.bind(sequence, invoke)
                 self._shortcut_bindings.append(sequence)
         for action, value, sequences in (
+                ('close_all_tabs', 'Ctrl+Shift+W', ('<Control-Shift-w>', '<Control-Shift-W>')),
                 ('copy_opposite_tab', 'Ctrl+Shift+Y', ('<Control-Shift-y>', '<Control-Shift-Y>')),
                 ('browser_network', 'Alt+N', ('<Alt-n>',)),
                 ('browser_back', 'Alt+Left', ('<Alt-Left>',)),
@@ -975,7 +1079,7 @@ class App:
                 ('browser_refresh', 'Ctrl+Shift+R', ('<Control-Shift-r>', '<Control-Shift-R>'))):
             if value in self.shortcuts.values(): continue
             for sequence in sequences:
-                self.root.bind(sequence, lambda event, a=action: self.copy_opposite_shortcut(event) if a == 'copy_opposite_tab' else self.html_fixed_shortcut(a, event))
+                self.root.bind(sequence, lambda event, a=action: self.copy_opposite_shortcut(event) if a == 'copy_opposite_tab' else self.close_all_shortcut(event) if a == 'close_all_tabs' else self.html_fixed_shortcut(a, event))
                 self._html_fixed_bindings.append(sequence)
         self._shortcut_widgets = [widget for widget in self._shortcut_widgets if widget.winfo_exists()]
         for widget in self._shortcut_widgets:
@@ -1238,7 +1342,9 @@ class App:
             active_index = 0
             for old_index, item in enumerate(data[side]['tabs']):
                 state = {'id': uuid.uuid4().hex, 'path': Path(item['path']), 'selected': None,
-                         'name': item['name'], 'pinned': item['pinned']}
+                         'name': item['name'], 'pinned': item['pinned'],
+                         'lock_mode': item.get('lock_mode', 'fixed' if item['pinned'] else None),
+                         'lock_root': item.get('lock_root', item['path'] if item['pinned'] else None)}
                 if old_index == active: active_index = len(pane.tab_states)
                 pane.tab_states.append(state)
                 pane.tab_bar.add(tk.Frame(pane.tab_bar), text=pane.state_label(state))
@@ -1248,12 +1354,39 @@ class App:
             pane.load_tab(pane.tab_index)
 
     def session_snapshot(self):
-        result = {'version': 1}
+        result = {'version': 2}
         for pane, side in ((self.left, 'left'), (self.right, 'right')):
             result[side] = {'active': pane.tab_index, 'tabs': [
-                {'path': str(tab['path']), 'name': tab.get('name'), 'pinned': bool(tab.get('pinned', False))}
+                {'path': str(tab['path']), 'name': tab.get('name'), 'pinned': bool(tab.get('pinned', False)),
+                 'lock_mode': (tab.get('lock_mode') or 'fixed') if tab.get('pinned') else None,
+                 'lock_root': str(tab.get('lock_root') or tab['path']) if tab.get('pinned') else None}
                 for tab in pane.tab_states]}
         return result
+
+    def export_tabs(self, pane, both=False):
+        path = filedialog.asksaveasfilename(parent=self.root, title='导出标签', defaultextension='.json', filetypes=[('标签文件', '*.json')])
+        if not path: return
+        try:
+            if self.session_store and os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(self.session_store.path)):
+                raise SessionError('不能覆盖当前会话记录，请选择其他文件')
+            write_exchange(path, export_data(self.session_snapshot(), None if both else ('left' if pane is self.left else 'right')))
+            self.status.set('标签已导出')
+        except (SessionError, OSError) as exc:
+            messagebox.showerror('导出标签失败', str(exc), parent=self.root)
+
+    def import_tabs(self, pane, replace=False):
+        path = filedialog.askopenfilename(parent=self.root, title='导入标签', filetypes=[('标签文件', '*.json'), ('所有文件', '*.*')])
+        if not path: return
+        try:
+            data = read_exchange(path)
+            snapshot = merge_import(self.session_snapshot(), data, 'left' if pane is self.left else 'right', replace)
+            if replace and not messagebox.askyesno('替换标签', '将替换导入范围内的现有标签（包括固定标签），是否继续？', parent=self.root):
+                return
+            self.restore_session(snapshot)
+            self.schedule_session_save()
+            self.status.set('标签已导入')
+        except (SessionError, OSError) as exc:
+            messagebox.showerror('导入标签失败', str(exc), parent=self.root)
 
     def schedule_session_save(self):
         if not self.session_store or not hasattr(self, 'left') or not hasattr(self, 'right'):
@@ -1300,6 +1433,11 @@ class App:
             self.switch_button.config(text=self.shortcut_text('切换栏 (Tab / F4)'))
         self.active.list.focus_set()
         return 'break'
+
+    def close_all_shortcut(self, event=None):
+        if self.reading.winfo_manager() == 'pack' or (event is not None and self.editable_widget(event.widget)):
+            return
+        return self.active.close_all_tabs()
 
     def copy_opposite_shortcut(self, event=None):
         if self.reading.winfo_manager() == 'pack' or (event is not None and self.editable_widget(event.widget)):

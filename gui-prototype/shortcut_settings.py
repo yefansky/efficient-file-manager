@@ -43,6 +43,7 @@ ACTIONS = {
 FIXED = (
     ('打开设置', 'F1'),
     ('复制当前标签到对面', 'Ctrl+Shift+Y'),
+    ('关闭其他所有标签', 'Ctrl+Shift+W'),
     ('切换列表 / 预览或左右栏', 'Tab / Shift+Tab'),
     ('上级目录 / 编辑搜索词', 'Backspace'),
     ('退出搜索 / 返回阅读前界面', 'Esc'),

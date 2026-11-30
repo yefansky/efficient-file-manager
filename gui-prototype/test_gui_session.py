@@ -131,15 +131,15 @@ class GuiSessionTests(unittest.TestCase):
             button.invoke()
 
         def choose():
-            events.append(pane.tab_menu.entrycget(0, 'label'))
+            events.append(pane.tab_menu.entrycget(1, 'label'))
             pane.tab_menu.unpost()
-            pane.tab_menu.invoke(0)
+            pane.tab_menu.invoke(1)
 
         self.root.after(50, choose)
         self.root.after(100, fill_dialog)
         pane.tab_context_menu(SimpleNamespace(x=10, y=10, x_root=200, y_root=200))
         pump(self.root, lambda: pane.tab_states[0]['name'] == '常用目录')
-        self.assertEqual(events, ['重命名标签…', 'input'])
+        self.assertEqual(events, ['重命名/锁定此标签…', 'input'])
         self.assertEqual(pane.tab_bar.tab(0, 'text'), '常用目录')
         app.save_session(); app.close()
         app = self.start()

@@ -25,7 +25,7 @@ class SessionChanged(SessionError):
 
 
 def validate(data):
-    if not isinstance(data, dict) or set(data) != {'version', 'left', 'right'} or data['version'] != 1 or type(data['version']) is not int:
+    if not isinstance(data, dict) or set(data) != {'version', 'left', 'right'} or data['version'] not in (1, 2) or type(data['version']) is not int:
         raise SessionError('标签记录格式或版本不支持')
     for side in ('left', 'right'):
         group = data[side]
@@ -35,7 +35,7 @@ def validate(data):
         if not isinstance(tabs, list) or not 1 <= len(tabs) <= 1000 or type(active) is not int or not 0 <= active < len(tabs):
             raise SessionError(f'{side} 标签数量或活动标签错误')
         for tab in tabs:
-            if not isinstance(tab, dict) or set(tab) != {'path', 'name', 'pinned'}:
+            if not isinstance(tab, dict) or set(tab) != ({'path', 'name', 'pinned'} if data['version'] == 1 else {'path', 'name', 'pinned', 'lock_mode', 'lock_root'}):
                 raise SessionError('标签格式错误')
             path, name, pinned = tab['path'], tab['name'], tab['pinned']
             if not isinstance(path, str) or not path or '\x00' in path or len(path) > 32767 or not ntpath.isabs(path) or not ntpath.splitdrive(path)[0]:
@@ -44,6 +44,14 @@ def validate(data):
                 raise SessionError('标签名称格式错误')
             if type(pinned) is not bool:
                 raise SessionError('固定状态格式错误')
+            if data['version'] == 2:
+                mode, root = tab['lock_mode'], tab['lock_root']
+                if mode not in (None, 'fixed', 'changeable') or pinned != (mode is not None):
+                    raise SessionError('锁定模式格式错误')
+                if mode is None and root is not None:
+                    raise SessionError('未锁定标签不能带锁定根目录')
+                if mode is not None and (not isinstance(root, str) or not root or '\x00' in root or len(root) > 32767 or not ntpath.isabs(root) or not ntpath.splitdrive(root)[0]):
+                    raise SessionError('锁定根目录格式错误')
     return data
 
 

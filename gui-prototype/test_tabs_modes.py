@@ -98,9 +98,9 @@ class TabsModesTests(unittest.TestCase):
         pane = self.app.left
         pane.new_tab(self.other)
         pump(self.root, lambda: pane.tab_index == 1 and pane.current_path == self.other)
-        with patch.object(pane.tab_bar, 'index', return_value=0), patch('app.tk.Menu') as menu:
+        with patch.object(pane.tab_bar, 'index', return_value=0), patch.object(pane.tab_menu, 'tk_popup'), patch.object(pane.tab_menu, 'grab_release'):
             pane.tab_context_menu(SimpleNamespace(x=1, y=1, x_root=1, y_root=1))
-            menu.return_value.add_command.call_args.kwargs['command']()
+            pane.tab_menu.invoke(0)
         pump(self.root, lambda: pane.tab_index == 2 and pane.current_path == self.left and not pane.nav_pending)
         self.assertEqual([s['path'] for s in pane.tab_states], [self.left, self.other, self.left])
         self.select_tab(pane, 0, self.left)
