@@ -380,7 +380,8 @@ class Pane(tk.Frame):
         except tk.TclError:
             return 'break'
         menu = tk.Menu(self.tab_bar, tearoff=False)
-        menu.add_command(label='重命名标签…', command=lambda: self.rename_tab(index))
+        # Defer opening the dialog out of the native menu command callback.
+        menu.add_command(label='重命名标签…', command=lambda: self.after_idle(self.rename_tab, index))
         menu.add_command(label='复制标签', command=lambda: self.new_tab(duplicate_index=index))
         try:
             menu.tk_popup(event.x_root, event.y_root)

@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import time
 import tkinter as tk
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -104,6 +105,52 @@ class GuiSessionTests(unittest.TestCase):
             app.left.rename_tab(0)
         self.assertIsNone(app.left.tab_states[0]['name'])
         self.assertEqual(app.left.tab_bar.tab(0, 'text'), self.left.name)
+
+    def test_popup_to_real_dialog_and_restore(self):
+        app = self.start()
+        pump(self.root, lambda: app.left.current_path is not None and app.right.current_path is not None)
+        self.root.deiconify(); self.root.update()
+        pane = app.left
+        original_menu = tk.Menu
+        events = []
+
+        def descendants(widget):
+            yield widget
+            for child in widget.winfo_children():
+                yield from descendants(child)
+
+        def fill_dialog():
+            dialogs = [w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)]
+            if not dialogs:
+                self.root.after(25, fill_dialog)
+                return
+            widgets = list(descendants(dialogs[-1]))
+            entry = next(w for w in widgets if isinstance(w, tk.Entry))
+            button = next(w for w in widgets if isinstance(w, tk.Button) and w.cget('text') == 'OK')
+            entry.delete(0, 'end'); entry.insert(0, '常用目录')
+            events.append('input')
+            button.invoke()
+
+        def make_menu(*args, **kwargs):
+            menu = original_menu(*args, **kwargs)
+            def choose():
+                events.append(menu.entrycget(0, 'label'))
+                menu.unpost()
+                menu.invoke(0)
+            self.root.after(50, choose)
+            return menu
+
+        # Use the real popup, its command, and a real Tk dialog. No dialog result is mocked.
+        self.root.after(100, fill_dialog)
+        with patch('app.tk.Menu', side_effect=make_menu):
+            pane.tab_context_menu(SimpleNamespace(x=10, y=10, x_root=200, y_root=200))
+        pump(self.root, lambda: pane.tab_states[0]['name'] == '常用目录')
+        self.assertEqual(events, ['重命名标签…', 'input'])
+        self.assertEqual(pane.tab_bar.tab(0, 'text'), '常用目录')
+        app.save_session(); app.close()
+        app = self.start()
+        pump(self.root, lambda: app.left.current_path == self.left)
+        self.assertEqual(app.left.tab_bar.tab(0, 'text'), '常用目录')
 
     def test_unavailable_restored_tab_not_overwritten(self):
         offline = self.base / '不在线'
