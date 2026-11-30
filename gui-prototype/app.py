@@ -199,6 +199,9 @@ class Pane(tk.Frame):
         self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(Path(start)))
         self.tab_bar.bind('<<NotebookTabChanged>>', self.change_tab)
         self.tab_bar.bind('<Button-3>', self.tab_context_menu)
+        self.tab_bar.bind('<ButtonPress-1>', self.tab_drag_start, add='+')
+        self.tab_bar.bind('<ButtonRelease-1>', self.tab_drag_end, add='+')
+        self._tab_drag = None
         self.tab_menu = tk.Menu(self.tab_bar, tearoff=False)
         self.path = tk.StringVar(value=str(start))
         self.path_entry = tk.Entry(self, textvariable=self.path, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat', font=('Microsoft YaHei UI', 10))
@@ -384,10 +387,82 @@ class Pane(tk.Frame):
         menu.delete(0, 'end')
         menu.add_command(label='重命名标签…', command=lambda: self.rename_tab(index))
         menu.add_command(label='复制标签', command=lambda: self.new_tab(duplicate_index=index))
+        menu.add_command(label='复制标签到对面 (Ctrl+Shift+Y)', command=lambda: self.transfer_tab(index, copy=True))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
+        return 'break'
+
+    def tab_drag_start(self, event):
+        try:
+            index = self.tab_bar.index(f'@{event.x},{event.y}')
+            self._tab_drag = (self.tab_states[index]['id'], event.x_root, event.y_root)
+        except (tk.TclError, IndexError):
+            self._tab_drag = None
+
+    def tab_drag_end(self, event):
+        drag, self._tab_drag = self._tab_drag, None
+        if not drag or abs(event.x_root-drag[1]) + abs(event.y_root-drag[2]) < 8:
+            return
+        index = next ( (i for i, s in enumerate(self.tab_states) if s['id'] == drag[0]), None )
+        if index is None: return
+        for target in (self.app.left, self.app.right):
+            bar = target.tab_bar
+            if not bar.winfo_ismapped(): continue
+            x, y = event.x_root-bar.winfo_rootx(), event.y_root-bar.winfo_rooty()
+            if 0 <= x < bar.winfo_width() and 0 <= y < bar.winfo_height():
+                try:
+                    position = bar.index(f'@{x},{y}')
+                    box = bar.bbox(position)
+                    if box and x > box[0] + box[2] / 2: position += 1
+                except tk.TclError:
+                    position = len(target.tab_states)
+                self.transfer_tab(index, target=target, position=position)
+                return 'break'
+
+    def transfer_tab(self, index, *, copy=False, target=None, position=None):
+        target = target or (self.app.right if self is self.app.left else self.app.left)
+        if not 0 <= index < len(self.tab_states): return 'break'
+        if target is self:
+            position = len(self.tab_states) if position is None else position
+            if position > index: position -= 1
+            if position == index: return 'break'
+            selected_id = self.tab_states[self.tab_index]['id']
+            self.tab_switching = True
+            state = self.tab_states.pop(index)
+            self.tab_states.insert(position, state)
+            self.tab_bar.insert(position, self.tab_bar.tabs()[index])
+            self.tab_index = next(i for i, s in enumerate(self.tab_states) if s['id'] == selected_id)
+            self.tab_switching = False
+        else:
+            if not copy and len(self.tab_states) == 1:
+                self.app.status.set('每侧至少保留一个标签，无法移动最后一个标签')
+                return 'break'
+            if index == self.tab_index: self.save_tab()
+            state = dict(self.tab_states[index])
+            state.pop('_new', None); state.pop('_duplicate', None)
+            if copy: state['id'] = uuid.uuid4().hex
+            position = len(target.tab_states) if position is None else position
+            target.save_tab()
+            target.tab_switching = True
+            target.tab_states.insert(position, state)
+            target.tab_bar.insert('end' if position == len(target.tab_states)-1 else position, tk.Frame(target.tab_bar), text=target.state_label(state))
+            target.tab_index = position
+            target.tab_bar.select(position)
+            target.tab_switching = False
+            if not copy:
+                selected = self.tab_states[self.tab_index]['id']
+                self.tab_switching = True
+                self.tab_bar.forget(index)
+                del self.tab_states[index]
+                self.tab_index = next((i for i, s in enumerate(self.tab_states) if s['id'] == selected), min(index, len(self.tab_states)-1))
+                self.tab_bar.select(self.tab_index)
+                self.tab_switching = False
+                if selected == state['id']: self.load_tab(self.tab_index)
+            target.load_tab(position)
+            target.activate()
+        self.app.schedule_session_save()
         return 'break'
 
     def rename_tab(self, index):
@@ -893,13 +968,14 @@ class App:
                 self.root.bind(sequence, invoke)
                 self._shortcut_bindings.append(sequence)
         for action, value, sequences in (
+                ('copy_opposite_tab', 'Ctrl+Shift+Y', ('<Control-Shift-y>', '<Control-Shift-Y>')),
                 ('browser_network', 'Alt+N', ('<Alt-n>',)),
                 ('browser_back', 'Alt+Left', ('<Alt-Left>',)),
                 ('browser_forward', 'Alt+Right', ('<Alt-Right>',)),
                 ('browser_refresh', 'Ctrl+Shift+R', ('<Control-Shift-r>', '<Control-Shift-R>'))):
             if value in self.shortcuts.values(): continue
             for sequence in sequences:
-                self.root.bind(sequence, lambda event, a=action: self.html_fixed_shortcut(a, event))
+                self.root.bind(sequence, lambda event, a=action: self.copy_opposite_shortcut(event) if a == 'copy_opposite_tab' else self.html_fixed_shortcut(a, event))
                 self._html_fixed_bindings.append(sequence)
         self._shortcut_widgets = [widget for widget in self._shortcut_widgets if widget.winfo_exists()]
         for widget in self._shortcut_widgets:
@@ -1224,6 +1300,11 @@ class App:
             self.switch_button.config(text=self.shortcut_text('切换栏 (Tab / F4)'))
         self.active.list.focus_set()
         return 'break'
+
+    def copy_opposite_shortcut(self, event=None):
+        if self.reading.winfo_manager() == 'pack' or (event is not None and self.editable_widget(event.widget)):
+            return
+        return self.active.transfer_tab(self.active.tab_index, copy=True)
 
     def next_tab(self, event=None):
         if self.reading.winfo_manager() == 'pack':
