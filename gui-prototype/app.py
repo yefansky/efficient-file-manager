@@ -199,6 +199,7 @@ class Pane(tk.Frame):
         self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(Path(start)))
         self.tab_bar.bind('<<NotebookTabChanged>>', self.change_tab)
         self.tab_bar.bind('<Button-3>', self.tab_context_menu)
+        self.tab_menu = tk.Menu(self.tab_bar, tearoff=False)
         self.path = tk.StringVar(value=str(start))
         self.path_entry = tk.Entry(self, textvariable=self.path, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat', font=('Microsoft YaHei UI', 10))
         self.path_entry.pack(fill='x', padx=8, ipady=4); self.path_entry.bind('<Return>', lambda e: self.navigate(self.path.get()))
@@ -379,15 +380,14 @@ class Pane(tk.Frame):
             index = self.tab_bar.index(f'@{event.x},{event.y}')
         except tk.TclError:
             return 'break'
-        menu = tk.Menu(self.tab_bar, tearoff=False)
-        # Defer opening the dialog out of the native menu command callback.
-        menu.add_command(label='重命名标签…', command=lambda: self.after_idle(self.rename_tab, index))
+        menu = self.tab_menu
+        menu.delete(0, 'end')
+        menu.add_command(label='重命名标签…', command=lambda: self.rename_tab(index))
         menu.add_command(label='复制标签', command=lambda: self.new_tab(duplicate_index=index))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
-            menu.destroy()
         return 'break'
 
     def rename_tab(self, index):

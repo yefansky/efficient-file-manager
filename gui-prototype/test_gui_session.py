@@ -111,7 +111,6 @@ class GuiSessionTests(unittest.TestCase):
         pump(self.root, lambda: app.left.current_path is not None and app.right.current_path is not None)
         self.root.deiconify(); self.root.update()
         pane = app.left
-        original_menu = tk.Menu
         events = []
 
         def descendants(widget):
@@ -131,19 +130,14 @@ class GuiSessionTests(unittest.TestCase):
             events.append('input')
             button.invoke()
 
-        def make_menu(*args, **kwargs):
-            menu = original_menu(*args, **kwargs)
-            def choose():
-                events.append(menu.entrycget(0, 'label'))
-                menu.unpost()
-                menu.invoke(0)
-            self.root.after(50, choose)
-            return menu
+        def choose():
+            events.append(pane.tab_menu.entrycget(0, 'label'))
+            pane.tab_menu.unpost()
+            pane.tab_menu.invoke(0)
 
-        # Use the real popup, its command, and a real Tk dialog. No dialog result is mocked.
+        self.root.after(50, choose)
         self.root.after(100, fill_dialog)
-        with patch('app.tk.Menu', side_effect=make_menu):
-            pane.tab_context_menu(SimpleNamespace(x=10, y=10, x_root=200, y_root=200))
+        pane.tab_context_menu(SimpleNamespace(x=10, y=10, x_root=200, y_root=200))
         pump(self.root, lambda: pane.tab_states[0]['name'] == '常用目录')
         self.assertEqual(events, ['重命名标签…', 'input'])
         self.assertEqual(pane.tab_bar.tab(0, 'text'), '常用目录')
