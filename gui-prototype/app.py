@@ -380,6 +380,7 @@ class Pane(tk.Frame):
         except tk.TclError:
             return 'break'
         menu = tk.Menu(self.tab_bar, tearoff=False)
+        menu.add_command(label='重命名标签…', command=lambda: self.rename_tab(index))
         menu.add_command(label='复制标签', command=lambda: self.new_tab(duplicate_index=index))
         try:
             menu.tk_popup(event.x_root, event.y_root)
@@ -387,6 +388,21 @@ class Pane(tk.Frame):
             menu.grab_release()
             menu.destroy()
         return 'break'
+
+    def rename_tab(self, index):
+        state = self.tab_states[index]
+        name = simpledialog.askstring('重命名标签', '输入标签别名（留空恢复目录名称）：',
+                                      initialvalue=state.get('name') or '', parent=self.app.root)
+        if name is None:
+            return
+        name = name.strip()
+        if len(name) > 255 or '\x00' in name:
+            messagebox.showerror('重命名标签', '别名不能超过 255 个字符或包含空字符。', parent=self.app.root)
+            return
+        state['name'] = name or None
+        self.tab_bar.tab(index, text=self.state_label(state))
+        self.app.schedule_session_save()
+        self.app.status.set('标签别名已更新' if name else '已恢复目录名称')
 
     def close_tab(self, event=None):
         self.activate()

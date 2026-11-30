@@ -77,6 +77,34 @@ class GuiSessionTests(unittest.TestCase):
         pump(self.root, lambda: app.left.current_path == third and app.left.tab_index == 2)
         self.assertEqual(app.left.tab_states[0]['path'], self.left)
 
+    def test_rename_nonactive_tab_and_restore(self):
+        app = self.start()
+        pump(self.root, lambda: app.left.current_path is not None and app.right.current_path is not None)
+        second = self.left / '第二标签'; second.mkdir()
+        app.left.new_tab(second)
+        pump(self.root, lambda: app.left.current_path == second and app.left.tab_index == 1)
+        with patch('app.simpledialog.askstring', return_value='常用目录'):
+            app.left.rename_tab(0)
+        self.assertEqual(app.left.tab_states[0]['path'], self.left)
+        self.assertEqual(app.left.tab_bar.tab(0, 'text'), '常用目录')
+        self.assertEqual(app.left.tab_index, 1)
+        self.assertIsNone(app.right.tab_states[0]['name'])
+        with patch('app.simpledialog.askstring', return_value=None):
+            app.left.rename_tab(0)
+        self.assertEqual(app.left.tab_states[0]['name'], '常用目录')
+        with patch('app.simpledialog.askstring', return_value='x' * 256), patch('app.messagebox.showerror') as error:
+            app.left.rename_tab(0)
+            error.assert_called_once()
+        self.assertEqual(app.left.tab_states[0]['name'], '常用目录')
+        app.save_session(); app.close()
+        app = self.start()
+        pump(self.root, lambda: app.left.current_path == second and app.right.current_path == self.right)
+        self.assertEqual(app.left.tab_bar.tab(0, 'text'), '常用目录')
+        with patch('app.simpledialog.askstring', return_value='  '):
+            app.left.rename_tab(0)
+        self.assertIsNone(app.left.tab_states[0]['name'])
+        self.assertEqual(app.left.tab_bar.tab(0, 'text'), self.left.name)
+
     def test_unavailable_restored_tab_not_overwritten(self):
         offline = self.base / '不在线'
         original = {'version': 1,
