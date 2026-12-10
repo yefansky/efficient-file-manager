@@ -686,7 +686,9 @@ class Pane(tk.Frame):
 
     def selected(self):
         selection = self.list.curselection()
-        index = selection[0] - 1 if selection else -1
+        active = self.list.index('active')
+        row = active if active in selection else (selection[0] if selection else 0)
+        index = row - 1
         return self.entries[self.visible_indices[index]] if not self.search_pending and 0 <= index < len(self.visible_indices) else None
 
     def open_selected(self, event=None):
@@ -960,7 +962,7 @@ class App:
         self.preview_frame.pack_propagate(False)
         self._tabular_view = None
         preview_header = tk.Frame(self.preview_frame, bg=PANEL); preview_header.pack(fill='x', padx=10, pady=7)
-        self.preview_header_label = tk.Label(preview_header, text='预览 · ←/Esc 返回列表 · 图片滚轮缩放、拖动平移', bg=PANEL, fg=ACCENT, anchor='w'); self.preview_header_label.pack(side='left')
+        self.preview_header_label = tk.Label(preview_header, text='预览 · ←/Esc 返回 · Alt+←/→ 选链接 · 图片滚轮缩放、拖动平移', bg=PANEL, fg=ACCENT, anchor='w'); self.preview_header_label.pack(side='left')
         self.html_preview_button = tk.Button(preview_header, text='显示源码 (Ctrl+Shift+H)', command=self.toggle_html, bg='#263b50', fg=FG, relief='flat')
         self.html_network_button = tk.Button(preview_header, text='联网关闭 (Alt+N)', command=self.toggle_html_network, bg='#263b50', fg=FG, relief='flat')
         self.html_navigation_buttons = [tk.Button(preview_header, text=label, command=lambda a=action: self.html_navigation(a), bg='#263b50', fg=FG, relief='flat')
@@ -976,6 +978,7 @@ class App:
         self.preview.bind('<Escape>', self.preview_back)
         self.preview.bind('<Left>', self.preview_back)
         self.preview.bind('<MouseWheel>', self.preview_image_wheel)
+        self.preview.bind('<Control-0>', lambda event: self.preview_image_zoom(0))
         self.preview.bind('<ButtonPress-1>', self.preview_image_drag_start, add='+')
         self.preview.bind('<B1-Motion>', self.preview_image_drag, add='+')
         for key in ('<Control-plus>', '<Control-equal>', '<Control-KP_Add>'):
@@ -1648,7 +1651,7 @@ class App:
         if not data: return None
         try:
             from PIL import Image, ImageTk
-            scale = max(0.25, min(4.0, self._image_preview_scale * (1.25 if direction > 0 else 0.8)))
+            scale = 1.0 if direction == 0 else max(0.25, min(4.0, self._image_preview_scale * (1.25 if direction > 0 else 0.8)))
             with Image.open(io.BytesIO(data)) as source:
                 width, height = max(1, round(source.width * scale)), max(1, round(source.height * scale))
                 image = ImageTk.PhotoImage(source.resize((width, height), Image.Resampling.LANCZOS), master=self.preview)
@@ -1657,6 +1660,7 @@ class App:
             if names: self.preview.image_configure(names[0], image=image)
             self.preview.configure(state='disabled')
             self._preview_image = image; self._image_preview_scale = scale
+            self.status.set(f'图片预览缩放 {round(scale * 100)}% · Ctrl+0 恢复')
         except (ImportError, OSError, ValueError, tk.TclError) as exc:
             self.preview.configure(state='disabled'); self.status.set(f'图片缩放失败：{exc}')
         return 'break'
@@ -1697,7 +1701,7 @@ class App:
         self.html_preview_button.pack_forget()
         self.html_network_button.pack_forget()
         for button in self.html_navigation_buttons: button.pack_forget()
-        self.preview_header_label.config(text='预览 · ←/Esc 返回列表 · 图片滚轮缩放、拖动平移')
+        self.preview_header_label.config(text='预览 · ←/Esc 返回 · Alt+←/→ 选链接 · 图片滚轮缩放、拖动平移')
         if self.preview_job:
             self.root.after_cancel(self.preview_job)
             self.preview_job = None
@@ -1718,6 +1722,7 @@ class App:
         if not item.is_dir and item.path.suffix.casefold() == '.tab':
             # Build a lightweight shell on Tk; all file I/O and indexing occur
             # on its cancellable background workers, outside read_preview's 2 MiB cap.
+            preview_had_focus = self.root.focus_get() is self.preview
             self.preview.pack_forget()
             for bar in self.preview._html_scrollbars: bar.pack_forget()
             self._tabular_view = TabularPreview(self.preview_frame, item.path,
@@ -1728,6 +1733,7 @@ class App:
                 for key in ('<BackSpace>', '<Escape>', '<Left>'):
                     table.bind(key, self.preview_back)
             self._tabular_view.pack(fill='both', expand=True, padx=8, pady=5)
+            if preview_had_focus: self._tabular_view.first.focus_set()
             self.apply_workspace_colors(self._tabular_view)
             if hasattr(self, 'zoom_controller'): self.zoom_controller.refresh()
             return
