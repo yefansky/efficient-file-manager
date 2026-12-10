@@ -106,6 +106,38 @@ class GuiOperationsTests(unittest.TestCase):
         self.assertEqual(captured['path'],self.source)
         self.assertIn('copy',captured['callbacks']);self.assertIn('move',captured['callbacks'])
 
+    def test_shift_range_control_toggle_and_multi_operation_guard(self):
+        (self.left/'a.txt').write_text('a')
+        (self.left/'b.txt').write_text('b')
+        (self.left/'folder').mkdir()
+        pane = self.app.left
+        pane.navigate(self.left)
+        pump(self.root, lambda: not pane.nav_pending and len(pane.entries) == 4)
+        self.root.geometry('1000x700-20000-20000'); self.root.deiconify(); self.root.update()
+        def click(row, modifiers=0):
+            box = pane.list.bbox(row)
+            self.assertIsNotNone(box)
+            x, y = box[0] + 5, box[1] + box[3] // 2
+            pane.list.event_generate('<ButtonPress-1>', x=x, y=y, state=modifiers)
+            pane.list.event_generate('<ButtonRelease-1>', x=x, y=y, state=modifiers)
+            self.root.update()
+        click(1)
+        click(3, 1)  # Shift: contiguous rows, including files and directories.
+        self.assertEqual(pane.list.curselection(), (1, 2, 3))
+        click(2, 4)  # Ctrl: toggle one without discarding the rest.
+        self.assertEqual(pane.list.curselection(), (1, 3))
+        click(4, 4)
+        self.assertEqual(pane.list.curselection(), (1, 3, 4))
+        with patch('app.messagebox.showinfo') as notice, patch.object(self.app, 'start_operation') as operation:
+            self.app.operate_active('copy')
+            notice.assert_called_once(); operation.assert_not_called()
+        with patch('app.messagebox.showinfo') as notice, patch('app.ContextMenu') as menu:
+            self.app.show_context_menu(pane, pane.selected(), SimpleNamespace(x_root=0, y_root=0))
+            notice.assert_called_once(); menu.assert_not_called()
+        click(1)
+        click(0, 1)
+        self.assertNotIn(0, pane.list.curselection())
+
     def select_directory(self):
         folder=self.left/'资料目录'; folder.mkdir()
         (folder/'嵌套').mkdir(); (folder/'嵌套'/'文件.txt').write_text('nested',encoding='utf-8')

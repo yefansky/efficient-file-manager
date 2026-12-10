@@ -34,6 +34,9 @@ def register_external_drag(pane):
 
         def drag_init():
             path = captured[0]
+            if len(widget.curselection()) > 1:
+                pane.app.status.set('批量拖放尚未实现，请先选择单个文件')
+                return 'refuse_drop'
             if path is None:
                 return 'refuse_drop'
             # Separate file and text payloads: file managers receive CF_HDROP,

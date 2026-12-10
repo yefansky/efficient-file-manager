@@ -211,7 +211,7 @@ class Pane(tk.Frame):
         self.error_text = tk.StringVar(value='')
         tk.Label(self, textvariable=self.error_text, bg=PANEL, fg='#ffb4a9', anchor='w', wraplength=400).pack(fill='x', padx=12)
         area = tk.Frame(self, bg=PANEL); area.pack(fill='both', expand=True, padx=8)
-        self.list = tk.Listbox(area, bg='#111e2d', fg=FG, selectbackground='#24596a', selectforeground='white', activestyle='none', relief='flat', font=('Microsoft YaHei UI', 10), exportselection=False)
+        self.list = tk.Listbox(area, bg='#111e2d', fg=FG, selectbackground='#24596a', selectforeground='white', activestyle='none', relief='flat', font=('Microsoft YaHei UI', 10), exportselection=False, selectmode='extended')
         bar = ttk.Scrollbar(area, orient='vertical', command=self.list.yview, style='File.Vertical.TScrollbar'); self.list.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); self.list.pack(fill='both', expand=True)
         self.list.bind('<FocusIn>', self.activate); self.list.bind('<Button-1>', self.activate)
         self.list.bind('<Double-Button-1>', self.open_selected); self.list.bind('<Return>', self.open_selected)
@@ -654,6 +654,9 @@ class Pane(tk.Frame):
         return 'break'
 
     def selection_changed(self, event=None):
+        # The parent row is navigation, never a member of a file selection.
+        if len(self.list.curselection()) > 1 and self.list.selection_includes(0):
+            self.list.selection_clear(0)
         if hasattr(self.app, 'update_preview'):
             self.app.update_preview(self)
 
@@ -758,6 +761,7 @@ class Pane(tk.Frame):
             end = min(start + 80, len(self.visible_indices))
             selected = self.list.curselection()
             active = self.list.index('active')
+            anchor = self.list.index('anchor')
             y = self.list.yview()[0]; x = self.list.xview()[0]
             for pos in range(start, end):
                 row = pos + 1
@@ -767,7 +771,8 @@ class Pane(tk.Frame):
                     self.list.delete(row); self.list.insert(row, value)
             self.list.selection_clear(0, 'end')
             for row in selected: self.list.selection_set(row)
-            self.list.activate(active); self.list.yview_moveto(y); self.list.xview_moveto(x)
+            self.list.activate(active); self.list.selection_anchor(anchor)
+            self.list.yview_moveto(y); self.list.xview_moveto(x)
             if end < len(self.visible_indices): self.after(1, lambda: batch(end))
         batch(0)
 
@@ -1070,6 +1075,15 @@ class App:
                     return 'break'
                 self.root.bind(sequence, invoke)
                 self._shortcut_bindings.append(sequence)
+        # Offer F2 to existing installations unless the user assigned it elsewhere.
+        for key in ('F2', 'F4'):
+            if key not in self.shortcuts.values():
+                sequence = f'<{key}>'
+                def invoke_switch(event):
+                    handlers['switch_pane'](event)
+                    return 'break'
+                self.root.bind(sequence, invoke_switch)
+                self._html_fixed_bindings.append(sequence)
         for action, value, sequences in (
                 ('close_all_tabs', 'Ctrl+Shift+W', ('<Control-Shift-w>', '<Control-Shift-W>')),
                 ('copy_opposite_tab', 'Ctrl+Shift+Y', ('<Control-Shift-y>', '<Control-Shift-Y>')),
@@ -1887,6 +1901,9 @@ class App:
             self.status.set('请先聚焦文件列表，再执行跨栏操作')
             return 'break'
         pane = self.active
+        if len(pane.list.curselection()) > 1:
+            messagebox.showinfo('文件操作', '批量文件操作尚未实现；为防止只处理其中一项，请先选择单个文件。', parent=self.root)
+            return 'break'
         item = pane.selected()
         if item is None:
             messagebox.showinfo('文件操作', '请先选择源文件。', parent=self.root)
@@ -1944,6 +1961,9 @@ class App:
             messagebox.showerror('无法打开控制台', str(exc), parent=self.root)
 
     def show_context_menu(self, pane, item, event):
+        if len(pane.list.curselection()) > 1:
+            messagebox.showinfo('文件操作', '批量右键操作尚未实现；请先选择单个文件。', parent=self.root)
+            return
         target = self.right if pane is self.left else self.left
         frozen_target = target.current_path
         callbacks = {

@@ -18,7 +18,7 @@ from tkinter import ttk, messagebox
 # id: (visible label, default). Context-sensitive keys (Tab/Esc/etc.) are not
 # rebindable: their meanings depend on the focused editor, list, or preview.
 ACTIONS = {
-    'switch_pane': ('切换活动栏', 'F4'),
+    'switch_pane': ('切换活动栏', 'F2'),
     'toggle_mode': ('单双栏切换', 'Ctrl+M'),
     'pin_tab': ('新建标签', 'Ctrl+T'),
     'close_tab': ('关闭标签或文件', 'Ctrl+W'),
@@ -42,6 +42,7 @@ ACTIONS = {
 }
 FIXED = (
     ('打开设置', 'F1'),
+    ('切换活动栏（未被其他自定义快捷键占用时）', 'F2'),
     ('复制当前标签到对面', 'Ctrl+Shift+Y'),
     ('关闭其他所有标签', 'Ctrl+Shift+W'),
     ('切换列表 / 预览或左右栏', 'Tab / Shift+Tab'),
