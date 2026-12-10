@@ -94,11 +94,11 @@ class BackspaceContextTests(unittest.TestCase):
 
     def test_html_focus_backspace_goes_up_but_escape_only_focuses_list(self):
         self.app.set_active(self.app.left); self.app.toggle_focus_mode()
-        with patch.object(self.app.left, 'up') as up, patch.object(self.app.left.list, 'focus_set') as focus:
+        with patch.object(self.app.left, 'up') as up, patch.object(self.app.left.list, 'focus_force') as focus:
             self.app.html_shortcut(self.app.preview, 'return_backspace')
-            up.assert_called_once(); focus.assert_called_once()
+            up.assert_not_called(); focus.assert_called_once()
             self.app.html_shortcut(self.app.preview, 'return')
-            up.assert_called_once(); self.assertEqual(focus.call_count, 2)
+            up.assert_not_called(); self.assertEqual(focus.call_count, 2)
 
     def test_reading_returns_without_closing_and_keeps_single_mode(self):
         self.app.toggle_focus_mode()

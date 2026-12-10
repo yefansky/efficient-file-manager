@@ -2272,10 +2272,9 @@ class App:
         if action in ('return', 'return_backspace'):
             if widget is not self.preview:
                 self.reading_back()
-            elif action == 'return_backspace':
-                self.preview_back()
             else:
-                self.active.list.focus_set()
+                # Qt owns native focus; explicitly return it to Tk on the user's key.
+                self.active.list.focus_force()
             return
         if action == 'settings':
             self.open_settings(); return

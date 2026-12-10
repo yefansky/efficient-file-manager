@@ -483,7 +483,7 @@ def _worker(parent_hwnd, document, allow_network, testing):
         page.scripts().clear()
         item = QWebEngineScript(); item.setName('private-brain-shortcuts'); item.setSourceCode(script)
         item.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        item.setWorldId(QWebEngineScript.ScriptWorldId.ApplicationWorld); item.setRunsOnSubFrames(False)
+        item.setWorldId(QWebEngineScript.ScriptWorldId.ApplicationWorld); item.setRunsOnSubFrames(True)
         page.scripts().insert(item)
         page.runJavaScript(script, int(QWebEngineScript.ScriptWorldId.ApplicationWorld.value))
     page.loadFinished.connect(lambda ok: emit({'event':'ready','hwnd':hwnd} if ok else {'event':'error','message':'页面加载失败'}))
