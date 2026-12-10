@@ -605,6 +605,7 @@ class Pane(tk.Frame):
         self.tab_switching = False
         if active_removed: self.load_tab(self.tab_index)
         self.activate()
+        self.list.focus_set()
         self.app.schedule_session_save()
         self.app.status.set(f'已关闭 {len(indices)} 个标签')
         return 'break'
@@ -620,6 +621,7 @@ class Pane(tk.Frame):
             state['path'] = Path(state['lock_root'])
         self.load_tab(index)
         self.activate()
+        self.list.focus_set()
         self.app.schedule_session_save()
 
     def load_tab(self, index):
@@ -705,6 +707,16 @@ class Pane(tk.Frame):
         if event.keysym == 'Escape':
             return self.clear_search(event)
         if not (event.state & (0x1 | 0x4 | (0 if os.name == 'nt' else 0x8) | 0x20000)):
+            if event.keysym in ('Up', 'Down'):
+                if self.search_pending or not self.list.size(): return 'break'
+                rows = self.list.curselection()
+                active = self.list.index('active')
+                current = active if active in rows else (rows[0] if rows else None)
+                row = (1 if self.list.size() > 1 else 0) if current is None else max(0, min(self.list.size() - 1, current + (1 if event.keysym == 'Down' else -1)))
+                self.list.selection_clear(0, 'end'); self.list.selection_set(row)
+                self.list.activate(row); self.list.selection_anchor(row); self.list.see(row)
+                self.selection_changed()
+                return 'break'
             if event.keysym in ('BackSpace', 'Left'):
                 self.up()
                 return 'break'

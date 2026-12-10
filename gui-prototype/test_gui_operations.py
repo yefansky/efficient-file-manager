@@ -138,6 +138,21 @@ class GuiOperationsTests(unittest.TestCase):
         click(0, 1)
         self.assertNotIn(0, pane.list.curselection())
 
+    def test_arrow_selection_and_tab_focus_recovery(self):
+        (self.left/'a.txt').write_text('a'); (self.left/'b.txt').write_text('b')
+        pane=self.app.left; pane.navigate(self.left)
+        pump(self.root, lambda:not pane.nav_pending and len(pane.entries)==3)
+        pane.list.selection_clear(0,'end'); pane.list.selection_set(1); pane.list.activate(1)
+        event=SimpleNamespace(keysym='Down',state=0,char='')
+        self.assertEqual(pane.on_list_key(event),'break')
+        self.assertEqual(pane.list.curselection(),(2,)); self.assertEqual(pane.list.index('active'),2)
+        event.keysym='Up'; pane.on_list_key(event); self.assertEqual(pane.list.curselection(),(1,))
+        event.state=1; self.assertIsNone(pane.on_list_key(event))
+        pane.new_tab(self.other); pump(self.root,lambda:pane.current_path==self.other)
+        with patch.object(pane.list,'focus_set') as focus:
+            pane.tab_bar.select(0); pane.change_tab(); focus.assert_called()
+        self.assertEqual(pane.tab_index,0)
+
     def select_directory(self):
         folder=self.left/'资料目录'; folder.mkdir()
         (folder/'嵌套').mkdir(); (folder/'嵌套'/'文件.txt').write_text('nested',encoding='utf-8')
