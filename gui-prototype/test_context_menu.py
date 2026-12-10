@@ -204,6 +204,17 @@ class ContextMenuTests(unittest.TestCase):
         with self.assertRaises(ExternalToolError): open_external(self.root/'不存在.txt', startfile=launch)
         launch.side_effect = OSError('association error')
         with self.assertRaises(ExternalToolError): open_external(self.left, startfile=launch)
+    def test_external_open_runs_shell_in_fresh_process(self):
+        from types import SimpleNamespace
+        with patch('context_menu.os.name', 'nt'), patch('context_menu.subprocess.run', return_value=SimpleNamespace(returncode=0, stderr=b'')) as run:
+            open_external(self.right)
+            args, options = run.call_args
+            self.assertEqual(args[0][-2:], [str(self.right), 'open'])
+            self.assertFalse(options['shell'])
+        with patch('context_menu.os.name', 'nt'), patch('context_menu.subprocess.run', return_value=SimpleNamespace(returncode=1, stderr=b'no association')):
+            with self.assertRaises(ExternalToolError): open_external(self.right)
+        with patch('context_menu.os.name', 'nt'), patch('context_menu.subprocess.run', side_effect=subprocess.TimeoutExpired('helper', 15)):
+            with self.assertRaisesRegex(ExternalToolError, '可能仍会启动'): open_external(self.right)
     def test_external_menu_uses_frozen_file_only(self):
         root = tk.Tk(); root.withdraw()
         try:
@@ -212,7 +223,7 @@ class ContextMenuTests(unittest.TestCase):
             labels = [filemenu.entrycget(i, 'label') if filemenu.type(i) == 'command' else ''
                       for i in range(filemenu.index('end') + 1)]
             with patch('context_menu.open_external') as launch:
-                filemenu.invoke(labels.index('用默认外部程序打开'))
+                filemenu.invoke(labels.index('用默认程序打开'))
                 launch.assert_called_once_with(self.right)
                 launch.reset_mock()
                 filemenu.invoke(labels.index('选择外部程序打开…'))
@@ -220,7 +231,7 @@ class ContextMenuTests(unittest.TestCase):
             directory = context.create(self.folder, True)
             dirlabels = [directory.entrycget(i, 'label') if directory.type(i) == 'command' else ''
                          for i in range(directory.index('end') + 1)]
-            self.assertNotIn('用默认外部程序打开', dirlabels)
+            self.assertNotIn('用默认程序打开', dirlabels)
             self.assertNotIn('选择外部程序打开…', dirlabels)
         finally:
             root.destroy()

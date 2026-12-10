@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -201,8 +202,22 @@ def open_external(path, *, choose_application=False, startfile=None):
         raise ExternalToolError('外部程序打开只支持文件')
     if os.name != 'nt' and startfile is None:
         raise ExternalToolError('外部程序打开仅支持 Windows')
+    verb = 'openas' if choose_application else 'open'
     try:
-        return (startfile or os.startfile)(str(path), 'openas' if choose_application else 'open')
+        if startfile is not None:
+            return startfile(str(path), verb)
+        # A fresh process asks the Shell for the current per-user association;
+        # do not parse registry commands or embed the filename in Python code.
+        result = subprocess.run(
+            [sys.executable, '-c', 'import os,sys; os.startfile(sys.argv[1], sys.argv[2])', str(path), verb],
+            shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=15, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if result.returncode:
+            detail = result.stderr.decode('utf-8', errors='replace').strip()
+            raise ExternalToolError(f'系统无法打开该文件：{detail or "请检查默认应用或使用选择外部程序打开"}')
+        return None
+    except subprocess.TimeoutExpired as exc:
+        raise ExternalToolError('调用系统打开超时，程序可能仍会启动，请先检查后再重试。') from exc
     except OSError as exc:
         raise ExternalToolError(f'无法通过外部程序打开：{exc}') from exc
 
@@ -315,6 +330,15 @@ class ContextMenu:
             'activebackground': palette['selected'], 'activeforeground': palette['on_selected'],
         }
         menu = tk.Menu(self.parent, tearoff=False, **colors)
+        # Keep images alive for the full lifetime of the native popup.
+        menu._vcs_icons = {}
+        for kind, color in (('svn', '#5d91ca'), ('git', '#e77d5c')):
+            icon = tk.PhotoImage(master=menu, width=16, height=16)
+            icon.put(color, to=(1, 1, 15, 15))
+            icon.put('#ffffff', to=(4, 7, 12, 9))
+            if kind == 'git':
+                icon.put('#ffffff', to=(7, 4, 9, 12))
+            menu._vcs_icons[kind] = icon
         def add(label, callback, enabled=True):
             current = getattr(self.parent, '_shortcut_values', DEFAULTS)
             menu.add_command(label=display_shortcuts(label, current), command=callback, state='normal' if enabled else 'disabled')
@@ -324,7 +348,7 @@ class ContextMenu:
             add('复制到另一侧  F5', lambda: self._callback('copy', frozen), 'copy' in self.callbacks)
             add('剪切迁移到另一侧  F6', lambda: self._callback('move', frozen), 'move' in self.callbacks)
             if not directory:
-                add('用默认外部程序打开', lambda: self._notice(lambda: open_external(frozen)))
+                add('用默认程序打开', lambda: self._notice(lambda: open_external(frozen)))
                 add('选择外部程序打开…', lambda: self._notice(lambda: open_external(frozen, choose_application=True)))
             else:
                 add('在此文件夹打开控制台', lambda: self._notice(lambda: open_console(frozen)))
@@ -347,9 +371,9 @@ class ContextMenu:
                 submenu = tk.Menu(menu, tearoff=False, **colors)
                 for label, command in actions:
                     enabled = directory or command not in DIRECTORY_ONLY_ACTIONS[kind]
-                    submenu.add_command(label=label, state='normal' if enabled else 'disabled', command=lambda k=kind, l=label, c=command:
+                    submenu.add_command(label=label, image=menu._vcs_icons[kind], compound='left', state='normal' if enabled else 'disabled', command=lambda k=kind, l=label, c=command:
                                         self._vcs_action(k, frozen, l, c))
-                menu.add_cascade(label=f'{kind.upper()} 操作', menu=submenu)
+                menu.add_cascade(label=f'{kind.upper()} 操作', image=menu._vcs_icons[kind], compound='left', menu=submenu)
             menu.add_separator()
             add('在资源管理器中定位', lambda: self._notice(lambda: reveal_in_explorer(frozen)))
             add('属性', lambda: self._notice(lambda: show_properties(frozen)))
