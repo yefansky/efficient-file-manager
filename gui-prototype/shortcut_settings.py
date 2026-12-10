@@ -19,7 +19,7 @@ from tkinter import ttk, messagebox
 # rebindable: their meanings depend on the focused editor, list, or preview.
 ACTIONS = {
     'switch_pane': ('切换活动栏', 'F2'),
-    'toggle_mode': ('单双栏切换', 'Ctrl+M'),
+    'toggle_mode': ('单双栏切换', 'F3'),
     'pin_tab': ('新建标签', 'Ctrl+T'),
     'close_tab': ('关闭标签或文件', 'Ctrl+W'),
     'next_tab': ('切换标签', 'Ctrl+Tab'),

@@ -925,7 +925,7 @@ class App:
         top = FlowRow(root, bg=BG); top.pack(fill='x', padx=10, pady=(7, 4))
         self.toolbar = top
         self.comparison_status = tk.StringVar(value='比较：未选择')
-        self.mode_button = tk.Button(top, text='单栏预览 (Ctrl+M)', command=self.mode_button_action, bg='#24596a', fg=FG, relief='flat', padx=9, pady=4)
+        self.mode_button = tk.Button(top, text='单栏预览 (F3)', command=self.mode_button_action, bg='#24596a', fg=FG, relief='flat', padx=9, pady=4)
         top.add(self.mode_button)
         self.switch_button = tk.Button(top, text='切换栏 (Tab / F4)', command=self.switch_active_button, bg='#263b50', fg=FG, relief='flat', padx=9, pady=4)
         top.add(self.switch_button)
@@ -1122,6 +1122,13 @@ class App:
                     handlers['switch_pane'](event)
                     return 'break'
                 self.root.bind(sequence, invoke_switch)
+                self._html_fixed_bindings.append(sequence)
+        for key, sequence in (('F3', '<F3>'), ('Ctrl+M', '<Control-m>')):
+            if key not in self.shortcuts.values():
+                def invoke_mode(event):
+                    handlers['toggle_mode'](event)
+                    return 'break'
+                self.root.bind(sequence, invoke_mode)
                 self._html_fixed_bindings.append(sequence)
         for action, value, sequences in (
                 ('close_all_tabs', 'Ctrl+Shift+W', ('<Control-Shift-w>', '<Control-Shift-W>')),
@@ -1473,7 +1480,7 @@ class App:
         if self.focus_mode:
             self.active.pack(side='left', fill='both', expand=True, padx=(0, 5))
             self.preview_frame.pack(side='left', fill='both', expand=True, padx=(5, 0))
-            self.mode_button.config(text=self.shortcut_text('返回双栏 (Ctrl+M)'))
+            self.mode_button.config(text=self.shortcut_text('返回双栏 (F3)'))
             self.switch_button.config(text=self.shortcut_text('切换另一栏 (F4)'))
             self.update_preview(self.active)
         else:
@@ -1482,7 +1489,7 @@ class App:
             self.dispose_html(self.preview)
             self.left.pack(side='left', fill='both', expand=True, padx=(0, 5))
             self.right.pack(side='left', fill='both', expand=True, padx=(5, 0))
-            self.mode_button.config(text=self.shortcut_text('单栏预览 (Ctrl+M)'))
+            self.mode_button.config(text=self.shortcut_text('单栏预览 (F3)'))
             self.switch_button.config(text=self.shortcut_text('切换栏 (Tab / F4)'))
         self.active.list.focus_set()
         return 'break'
@@ -2588,7 +2595,7 @@ class App:
         if getattr(self.preview, '_html_host', None) is not None:
             self.dispose_html(self.preview)
         self.panels.pack_forget(); self.reading.pack(fill='both', expand=True)
-        self.mode_button.config(text=self.shortcut_text('返回文件列表 (Ctrl+M)'))
+        self.mode_button.config(text=self.shortcut_text('返回文件列表 (F3)'))
         self.html_tab_changed()
 
     def show_panels(self):
@@ -2596,7 +2603,7 @@ class App:
             if getattr(widget, '_html_state', None) is not None:
                 self.dispose_html(widget)
         self.reading.pack_forget(); self.panels.pack(fill='both', expand=True)
-        self.mode_button.config(text=self.shortcut_text('返回双栏 (Ctrl+M)' if self.focus_mode else '单栏预览 (Ctrl+M)'))
+        self.mode_button.config(text=self.shortcut_text('返回双栏 (F3)' if self.focus_mode else '单栏预览 (F3)'))
         state = getattr(self.preview, '_html_state', None)
         if self.focus_mode and state and state.get('mode') == 'page':
             # Entering reading invalidates the preview generation. Recreate it
