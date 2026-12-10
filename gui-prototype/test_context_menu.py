@@ -215,6 +215,25 @@ class ContextMenuTests(unittest.TestCase):
             with self.assertRaises(ExternalToolError): open_external(self.right)
         with patch('context_menu.os.name', 'nt'), patch('context_menu.subprocess.run', side_effect=subprocess.TimeoutExpired('helper', 15)):
             with self.assertRaisesRegex(ExternalToolError, '可能仍会启动'): open_external(self.right)
+    def test_no_association_uses_validated_system_fallback_only_for_open(self):
+        from types import SimpleNamespace
+        with patch('context_menu.os.name', 'nt'), patch('context_menu.subprocess.run', return_value=SimpleNamespace(returncode=1155, stderr=b'')), patch('context_menu._association_argv', return_value=['C:/app.exe', str(self.right)]) as resolve, patch('context_menu.subprocess.Popen') as launch:
+            open_external(self.right)
+            resolve.assert_called_once_with(self.right)
+            launch.assert_called_once_with(['C:/app.exe', str(self.right)], shell=False)
+            resolve.reset_mock(); launch.reset_mock()
+            with self.assertRaises(ExternalToolError): open_external(self.right, choose_application=True)
+            resolve.assert_not_called(); launch.assert_not_called()
+        with patch('context_menu.os.name', 'nt'), patch('context_menu.subprocess.run', return_value=SimpleNamespace(returncode=5, stderr=b'')), patch('context_menu._association_argv') as resolve:
+            with self.assertRaisesRegex(ExternalToolError, '错误码 5'): open_external(self.right)
+            resolve.assert_not_called()
+    def test_fallback_rejects_complex_or_non_executable_associations(self):
+        from context_menu import _validated_association_args
+        executable = self.root/'app.exe'; executable.write_bytes(b'fixture')
+        self.assertEqual(_validated_association_args([str(executable), '%1'], self.right), [str(executable), str(self.right)])
+        for args in ([str(executable), '%1', '--extra'], [str(executable), '%*'], ['cmd.exe', '/c', '%1'], [str(self.right), '%1'], ['%APP%/app.exe', '%1']):
+            with self.subTest(args=args), self.assertRaises(ExternalToolError):
+                _validated_association_args(args, self.right)
     def test_external_menu_uses_frozen_file_only(self):
         root = tk.Tk(); root.withdraw()
         try:

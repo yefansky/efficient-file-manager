@@ -190,6 +190,47 @@ def reveal_in_explorer(path, *, popen=None):
         raise ExternalToolError(f'无法打开 Windows 资源管理器：{exc}') from exc
 
 
+def _association_argv(path):
+    """Resolve only simple executable + document associations via Windows APIs."""
+    import ctypes
+    from ctypes import wintypes
+    query = ctypes.windll.shlwapi.AssocQueryStringW
+    query.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
+                      wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    query.restype = ctypes.c_long
+    size = wintypes.DWORD(0)
+    query(0, 1, path.suffix, 'open', None, ctypes.byref(size))
+    if not 1 < size.value <= 32768:
+        raise ExternalToolError('系统没有可用的默认程序，请使用“选择外部程序打开”。')
+    buf = ctypes.create_unicode_buffer(size.value)
+    if query(0, 1, path.suffix, 'open', buf, ctypes.byref(size)) != 0:
+        raise ExternalToolError('无法读取系统默认程序，请使用“选择外部程序打开”。')
+    shell = ctypes.windll.shell32
+    shell.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    shell.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    count = ctypes.c_int()
+    ptr = shell.CommandLineToArgvW(buf.value, ctypes.byref(count))
+    if not ptr:
+        raise ExternalToolError('系统默认程序命令无法解析。')
+    try:
+        args = [ptr[i] for i in range(count.value)]
+    finally:
+        ctypes.windll.kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        ctypes.windll.kernel32.LocalFree.restype = wintypes.HLOCAL
+        ctypes.windll.kernel32.LocalFree(ptr)
+    return _validated_association_args(args, path)
+
+
+def _validated_association_args(args, path):
+    # Only a literal executable and a single file placeholder are safe here.
+    # Complex shell, DDE, URI and packaged-app commands stay with the Shell.
+    if (len(args) != 2 or args[1].lower() not in ('%1', '%l')
+            or '%' in args[0] or Path(args[0]).suffix.lower() != '.exe'
+            or not Path(args[0]).is_file()):
+        raise ExternalToolError('系统默认程序使用复杂启动方式，请使用“选择外部程序打开”。')
+    return [args[0], str(path)]
+
+
 def open_external(path, *, choose_application=False, startfile=None):
     """Use the Windows shell's file association or its Open With dialog.
 
@@ -209,12 +250,13 @@ def open_external(path, *, choose_application=False, startfile=None):
         # A fresh process asks the Shell for the current per-user association;
         # do not parse registry commands or embed the filename in Python code.
         result = subprocess.run(
-            [sys.executable, '-c', 'import os,sys; os.startfile(sys.argv[1], sys.argv[2])', str(path), verb],
+            [sys.executable, '-c', 'import os,sys\ntry: os.startfile(sys.argv[1], sys.argv[2])\nexcept OSError as e: sys.exit(e.winerror or 1)', str(path), verb],
             shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=15, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if result.returncode == 1155 and not choose_application:
+            return subprocess.Popen(_association_argv(path), shell=False)
         if result.returncode:
-            detail = result.stderr.decode('utf-8', errors='replace').strip()
-            raise ExternalToolError(f'系统无法打开该文件：{detail or "请检查默认应用或使用选择外部程序打开"}')
+            raise ExternalToolError(f'系统无法打开该文件（错误码 {result.returncode}）。请检查默认应用或使用“选择外部程序打开”。')
         return None
     except subprocess.TimeoutExpired as exc:
         raise ExternalToolError('调用系统打开超时，程序可能仍会启动，请先检查后再重试。') from exc
