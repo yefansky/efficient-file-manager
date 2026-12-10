@@ -47,7 +47,7 @@ class ShortcutConsistencyQA(unittest.TestCase):
                 self.app.preview_back(SimpleNamespace(widget=self.app.preview, state=state, keysym='BackSpace'))
             up.assert_not_called()
             self.app.preview_back(SimpleNamespace(widget=self.app.preview, state=8, keysym='BackSpace'))
-            up.assert_called_once()
+            up.assert_not_called()
 
     def test_toolbar_tab_switches_pane_but_entry_keeps_tab(self):
         self.app.set_active(self.app.left)

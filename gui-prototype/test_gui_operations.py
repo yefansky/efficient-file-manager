@@ -153,6 +153,29 @@ class GuiOperationsTests(unittest.TestCase):
             pane.tab_bar.select(0); pane.change_tab(); focus.assert_called()
         self.assertEqual(pane.tab_index,0)
 
+    def test_file_preview_keyboard_and_image_zoom(self):
+        from preview_registry import PreviewResult
+        from PIL import Image
+        import io
+        pane=self.app.left; self.app.set_active(pane); self.app.toggle_focus_mode()
+        with patch.object(self.app, 'focus_file_preview') as focus:
+            pane.on_list_key(SimpleNamespace(keysym='Right', state=0, char=''))
+            pane.on_list_key(SimpleNamespace(keysym='space', state=0, char=' '))
+            pane.open_selected(SimpleNamespace(keysym='Return'))
+            self.assertEqual(focus.call_count,3)
+        with patch.object(pane,'up') as up, patch.object(pane.list,'focus_set') as focus:
+            for key in ('Left','Escape','BackSpace'):
+                self.assertEqual(self.app.preview_back(SimpleNamespace(keysym=key,state=0)),'break')
+            up.assert_not_called(); self.assertEqual(focus.call_count,3)
+        raw=io.BytesIO(); Image.new('RGB',(20,10),'red').save(raw,format='PNG')
+        self.app.set_format_preview(PreviewResult(kind='image', text='sample', image_png=raw.getvalue()))
+        self.assertEqual(self.app.preview_image_zoom(1),'break')
+        self.assertEqual(self.app._preview_image.width(),25)
+        self.assertEqual(self.app.preview_image_zoom(-1),'break')
+        self.assertEqual(self.app._preview_image.width(),20)
+        self.app.set_preview('text')
+        self.assertIsNone(self.app.preview_image_zoom(1))
+
     def select_directory(self):
         folder=self.left/'资料目录'; folder.mkdir()
         (folder/'嵌套').mkdir(); (folder/'嵌套'/'文件.txt').write_text('nested',encoding='utf-8')

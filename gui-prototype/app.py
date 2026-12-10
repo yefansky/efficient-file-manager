@@ -1,6 +1,7 @@
 """A deliberately read-only Windows file manager vertical slice."""
 import os
 import base64
+import io
 import ctypes
 import sys
 import queue
@@ -696,6 +697,8 @@ class Pane(tk.Frame):
         if item:
             if item.is_dir:
                 self.navigate(item.path); self.list.focus_set()
+            elif self.app.focus_mode and event is not None and getattr(event, 'keysym', '') == 'Return':
+                self.app.focus_file_preview()
             else:
                 self.app.open_file(item.path)
         return 'break'
@@ -720,13 +723,15 @@ class Pane(tk.Frame):
             if event.keysym in ('BackSpace', 'Left'):
                 self.up()
                 return 'break'
-            if event.keysym == 'Right':
+            if event.keysym in ('Right', 'space'):
                 if self.list.curselection() == (0,):
                     self.up()
                     return 'break'
                 item = self.selected()
-                if item and item.is_dir:
+                if item and item.is_dir and event.keysym == 'Right':
                     self.navigate(item.path)
+                elif item and not item.is_dir and self.app.focus_mode:
+                    self.app.focus_file_preview()
                 return 'break'
         if event.char and event.char.isprintable() and not (event.state & (0x4 | 0x20000 | (0 if os.name == 'nt' else 0x8))):
             # Transfer ordinary typing to a real text input; Tk owns text input/IME.
@@ -955,7 +960,7 @@ class App:
         self.preview_frame.pack_propagate(False)
         self._tabular_view = None
         preview_header = tk.Frame(self.preview_frame, bg=PANEL); preview_header.pack(fill='x', padx=10, pady=7)
-        self.preview_header_label = tk.Label(preview_header, text='预览 · Ctrl+C 复制 · Tab 切栏 · Alt+←/→ 选链接', bg=PANEL, fg=ACCENT, anchor='w'); self.preview_header_label.pack(side='left')
+        self.preview_header_label = tk.Label(preview_header, text='预览 · ←/Esc 返回列表 · 图片滚轮缩放、拖动平移', bg=PANEL, fg=ACCENT, anchor='w'); self.preview_header_label.pack(side='left')
         self.html_preview_button = tk.Button(preview_header, text='显示源码 (Ctrl+Shift+H)', command=self.toggle_html, bg='#263b50', fg=FG, relief='flat')
         self.html_network_button = tk.Button(preview_header, text='联网关闭 (Alt+N)', command=self.toggle_html_network, bg='#263b50', fg=FG, relief='flat')
         self.html_navigation_buttons = [tk.Button(preview_header, text=label, command=lambda a=action: self.html_navigation(a), bg='#263b50', fg=FG, relief='flat')
@@ -968,6 +973,15 @@ class App:
         # root sees it.  Preview focus is still file-browsing focus.
         self.preview._reading_back = self.preview_back
         self.preview.bind('<BackSpace>', self.preview_back)
+        self.preview.bind('<Escape>', self.preview_back)
+        self.preview.bind('<Left>', self.preview_back)
+        self.preview.bind('<MouseWheel>', self.preview_image_wheel)
+        self.preview.bind('<ButtonPress-1>', self.preview_image_drag_start, add='+')
+        self.preview.bind('<B1-Motion>', self.preview_image_drag, add='+')
+        for key in ('<Control-plus>', '<Control-equal>', '<Control-KP_Add>'):
+            self.preview.bind(key, lambda event: self.preview_image_zoom(1))
+        for key in ('<Control-minus>', '<Control-KP_Subtract>'):
+            self.preview.bind(key, lambda event: self.preview_image_zoom(-1))
         self.preview.bind('<Tab>', self.switch_pane)
         self.preview.bind('<Shift-Tab>', self.switch_pane)
         self.install_table_shortcuts(self.preview)
@@ -1563,12 +1577,21 @@ class App:
         """Navigate up when the read-only preview (or a table cell) has focus."""
         if self.reading.winfo_manager() == 'pack' or not self.focus_mode:
             return None
-        if event is not None and getattr(event, 'keysym', 'BackSpace') != 'BackSpace':
+        if event is not None and getattr(event, 'keysym', 'BackSpace') not in ('BackSpace', 'Escape', 'Left'):
             return None
         if event is not None and self.navigation_modified(event):
             return None
-        self.active.up()
         self.active.list.focus_set()
+        return 'break'
+
+    def focus_file_preview(self):
+        if self._tabular_view is not None and self._tabular_view.winfo_exists():
+            self._tabular_view.first.focus_set()
+        else:
+            host = getattr(self.preview, '_html_host', None)
+            state = getattr(self.preview, '_html_state', None)
+            if host is not None and state and state.get('mode') == 'page': host.focus()
+            else: self.preview.focus_set()
         return 'break'
 
     def focus_search(self, event=None):
@@ -1586,6 +1609,8 @@ class App:
         self.invalidate_markdown_render(self.preview)
         self.preview.config(state='normal'); self.preview.delete('1.0', 'end')
         self._preview_image = None
+        self._image_preview_source = None
+        self._image_preview_scale = 1.0
         # Folder icons need breathing room; reset when switching to text or code.
         self.preview.configure(wrap='word' if segments is not None else 'none',
                                spacing1=3 if directory else 0,
@@ -1611,10 +1636,44 @@ class App:
                 self.preview.configure(state='normal')
                 self.preview.image_create('end', image=image)
                 self._preview_image = image
+                self._image_preview_source = result.image_png
+                self._image_preview_scale = 1.0
             except tk.TclError as exc:
                 self.preview.insert('end', f'\n图片无法显示：{exc}')
             finally:
                 self.preview.configure(state='disabled')
+
+    def preview_image_zoom(self, direction):
+        data = getattr(self, '_image_preview_source', None)
+        if not data: return None
+        try:
+            from PIL import Image, ImageTk
+            scale = max(0.25, min(4.0, self._image_preview_scale * (1.25 if direction > 0 else 0.8)))
+            with Image.open(io.BytesIO(data)) as source:
+                width, height = max(1, round(source.width * scale)), max(1, round(source.height * scale))
+                image = ImageTk.PhotoImage(source.resize((width, height), Image.Resampling.LANCZOS), master=self.preview)
+            self.preview.configure(state='normal')
+            names = self.preview.image_names()
+            if names: self.preview.image_configure(names[0], image=image)
+            self.preview.configure(state='disabled')
+            self._preview_image = image; self._image_preview_scale = scale
+        except (ImportError, OSError, ValueError, tk.TclError) as exc:
+            self.preview.configure(state='disabled'); self.status.set(f'图片缩放失败：{exc}')
+        return 'break'
+
+    def preview_image_wheel(self, event):
+        if self.root.focus_get() is self.preview and getattr(self, '_image_preview_source', None):
+            return self.preview_image_zoom(1 if event.delta > 0 else -1)
+        return None
+
+    def preview_image_drag_start(self, event):
+        if self.root.focus_get() is self.preview and getattr(self, '_image_preview_source', None):
+            self.preview.scan_mark(event.x, event.y)
+
+    def preview_image_drag(self, event):
+        if self.root.focus_get() is self.preview and getattr(self, '_image_preview_source', None):
+            self.preview.scan_dragto(event.x, event.y, gain=1)
+            return 'break'
 
     @staticmethod
     def invalidate_markdown_render(widget):
@@ -1638,7 +1697,7 @@ class App:
         self.html_preview_button.pack_forget()
         self.html_network_button.pack_forget()
         for button in self.html_navigation_buttons: button.pack_forget()
-        self.preview_header_label.config(text='预览 · Ctrl+C 复制 · Tab 切栏 · Alt+←/→ 选链接')
+        self.preview_header_label.config(text='预览 · ←/Esc 返回列表 · 图片滚轮缩放、拖动平移')
         if self.preview_job:
             self.root.after_cancel(self.preview_job)
             self.preview_job = None
@@ -1666,7 +1725,8 @@ class App:
             # Treeview's class bindings may consume keys before the root, just
             # as Text does. The search Entry is deliberately not bound here.
             for table in (self._tabular_view.first, self._tabular_view.rest):
-                table.bind('<BackSpace>', self.preview_back, add='+')
+                for key in ('<BackSpace>', '<Escape>', '<Left>'):
+                    table.bind(key, self.preview_back)
             self._tabular_view.pack(fill='both', expand=True, padx=8, pady=5)
             self.apply_workspace_colors(self._tabular_view)
             if hasattr(self, 'zoom_controller'): self.zoom_controller.refresh()
