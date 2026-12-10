@@ -6,6 +6,27 @@ from session_store import validate, SessionError
 from tab_exchange import export_data, validate_exchange, merge_import
 
 class MenuCompletionTests(GuiSessionTests):
+    def test_double_click_closes_target_and_confirms_locked(self):
+        app=self.start(); pane=app.left
+        pump(self.root, lambda: pane.current_path is not None and app.right.current_path is not None)
+        child=self.left/'双击目录'; child.mkdir()
+        pane.new_tab(child); pump(self.root, lambda: pane.current_path == child)
+        event=SimpleNamespace(x=1,y=1)
+        with patch.object(pane.tab_bar, 'index', return_value=0), patch('app.messagebox.askyesno') as confirm:
+            pane._tab_drag=('pending',0,0)
+            pane.tab_double_click(event)
+            confirm.assert_not_called(); self.assertIsNone(pane._tab_drag)
+            self.assertEqual(len(pane.tab_states),1)
+        pane.new_tab(self.left); pump(self.root, lambda: pane.current_path == self.left)
+        for mode in ('fixed','changeable'):
+            pane.set_tab_lock(0,mode)
+            with patch.object(pane.tab_bar,'index',return_value=0), patch('app.messagebox.askyesno',return_value=False) as confirm:
+                pane.tab_double_click(event); confirm.assert_called_once(); self.assertEqual(len(pane.tab_states),2)
+        with patch.object(pane.tab_bar,'index',return_value=0), patch('app.messagebox.askyesno',return_value=True) as confirm:
+            pane.tab_double_click(event); confirm.assert_called_once(); self.assertEqual(len(pane.tab_states),1)
+        with patch.object(pane.tab_bar,'index',return_value=0), patch('app.messagebox.askyesno') as confirm:
+            pane.tab_double_click(event); self.assertEqual(len(pane.tab_states),1); confirm.assert_not_called()
+
     def test_lock_modes_and_old_session(self):
         app=self.start(); pane=app.left
         pump(self.root, lambda: pane.current_path is not None and app.right.current_path is not None)

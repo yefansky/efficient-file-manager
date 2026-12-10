@@ -200,6 +200,7 @@ class Pane(tk.Frame):
         self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(Path(start)))
         self.tab_bar.bind('<<NotebookTabChanged>>', self.change_tab)
         self.tab_bar.bind('<Button-3>', self.tab_context_menu)
+        self.tab_bar.bind('<Double-Button-1>', self.tab_double_click)
         self.tab_bar.bind('<ButtonPress-1>', self.tab_drag_start, add='+')
         self.tab_bar.bind('<ButtonRelease-1>', self.tab_drag_end, add='+')
         self._tab_drag = None
@@ -418,6 +419,15 @@ class Pane(tk.Frame):
         self.app.schedule_session_save()
         self.app.status.set('标签锁定状态已更新')
         return 'break'
+
+    def tab_double_click(self, event):
+        # The second press must not leave a pending drag for the release event.
+        self._tab_drag = None
+        try:
+            index = self.tab_bar.index(f'@{event.x},{event.y}')
+        except tk.TclError:
+            return 'break'
+        return self.close_tab_at(index)
 
     def tab_drag_start(self, event):
         try:
