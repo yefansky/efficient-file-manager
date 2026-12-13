@@ -39,6 +39,40 @@ class GuiOperationsTests(unittest.TestCase):
             with patch('app.messagebox.showerror'):
                 pump(self.root, lambda: not self.app.operation_running)
         self.app.close(); self.temp.cleanup()
+    def test_daily_clipboard_and_cancelled_delete(self):
+        pane = self.app.left
+        with patch('app.write_clipboard') as write:
+            self.app.daily_file_action(pane, 'cut')
+            self.assertEqual(write.call_args.args[0], (self.source,))
+            self.assertTrue(write.call_args.kwargs['cut'])
+        for action in ('recycle', 'delete'):
+            for response in (False, None):
+                with patch('app.messagebox.askyesnocancel', return_value=response) as confirm, patch('app.perform') as perform:
+                    self.app.daily_file_action(pane, action)
+                    self.assertEqual(confirm.call_args.kwargs['default'], 'yes')
+                    perform.assert_not_called()
+                    self.assertTrue(self.source.exists())
+
+    def test_daily_paste_cut_uses_frozen_directory_and_refreshes(self):
+        pane = self.app.right
+        with patch('app.read_clipboard', return_value=((self.source,), True, 42)), \
+             patch('app.perform') as perform, patch('app.clear_if_unchanged') as clear:
+            self.app.daily_file_action(pane, 'paste')
+            pump(self.root, lambda: not self.app.operation_running)
+            self.assertEqual(perform.call_args.args[:3], ('move', (self.source,), self.right))
+            clear.assert_called_once_with(42)
+
+    def test_daily_recycle_and_permanent_are_distinct(self):
+        pane = self.app.left
+        for action in ('recycle', 'delete'):
+            with patch('app.messagebox.askyesnocancel', return_value=True) as confirm, patch('app.perform') as perform:
+                self.app.daily_file_action(pane, action)
+                pump(self.root, lambda: not self.app.operation_running)
+                self.assertEqual(perform.call_args.args[0], action)
+                self.assertEqual(confirm.call_args.kwargs['default'], 'yes')
+                pump(self.root, lambda: not pane.nav_pending)
+                pane.list.selection_clear(0, 'end'); pane.list.selection_set(1)
+
     def test_confirmed_copy_shows_source_target_and_preserves_source(self):
         with patch('app.messagebox.askyesnocancel',return_value=True) as confirm, patch('app.messagebox.showerror') as error:
             self.app.operate_active('copy')
@@ -135,7 +169,7 @@ class GuiOperationsTests(unittest.TestCase):
             notice.assert_called_once(); operation.assert_not_called()
         with patch('app.messagebox.showinfo') as notice, patch('app.ContextMenu') as menu:
             self.app.show_context_menu(pane, pane.selected(), SimpleNamespace(x_root=0, y_root=0))
-            notice.assert_called_once(); menu.assert_not_called()
+            notice.assert_not_called(); menu.return_value.show.assert_called_once()
         click(1)
         click(0, 1)
         self.assertNotIn(0, pane.list.curselection())

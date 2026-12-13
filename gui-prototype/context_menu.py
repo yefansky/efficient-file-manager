@@ -362,7 +362,7 @@ class ContextMenu:
                 self._status_pending.discard(key)
             self._status_slots.release()
 
-    def create(self, path=None, is_dir=False):
+    def create(self, path=None, is_dir=False, *, multi=False):
         # Path instance and type are bound now, not looked up from current focus.
         frozen = Path(path) if path is not None else None
         directory = bool(is_dir)
@@ -384,7 +384,7 @@ class ContextMenu:
         def add(label, callback, enabled=True):
             current = getattr(self.parent, '_shortcut_values', DEFAULTS)
             menu.add_command(label=display_shortcuts(label, current), command=callback, state='normal' if enabled else 'disabled')
-        if frozen is not None:
+        if frozen is not None and not multi:
             action = 'enter' if directory else 'open'
             add('打开 / 进入  Enter', lambda: self._callback(action, frozen), action in self.callbacks)
             add('复制到另一侧  F5', lambda: self._callback('copy', frozen), 'copy' in self.callbacks)
@@ -420,13 +420,20 @@ class ContextMenu:
             add('在资源管理器中定位', lambda: self._notice(lambda: reveal_in_explorer(frozen)))
             add('属性', lambda: self._notice(lambda: show_properties(frozen)))
             menu.add_separator()
+        for label, name in (('剪切  Ctrl+X', 'cut_files'), ('复制  Ctrl+C', 'copy_files'),
+                            ('粘贴  Ctrl+V', 'paste_files'), ('删除到回收站  Delete', 'recycle_files'),
+                            ('永久删除  Shift+Delete', 'delete_files')):
+            if name in self.callbacks:
+                add(label, lambda n=name: self._callback(n))
+        if 'paste_files' in self.callbacks:
+            menu.add_separator()
         if 'console_current' in self.callbacks:
             add('在当前目录打开控制台', lambda: self._callback('console_current'))
         add('刷新  Ctrl+R', lambda: self._callback('refresh'), 'refresh' in self.callbacks)
         return menu
 
-    def show(self, x, y, path=None, is_dir=False):
-        menu = self.create(path, is_dir)
+    def show(self, x, y, path=None, is_dir=False, *, multi=False):
+        menu = self.create(path, is_dir, multi=multi)
         # Indices belong to this particular invocation, not to the live selection.
         if path is not None:
             self._status_async(Path(path))

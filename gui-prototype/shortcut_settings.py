@@ -42,6 +42,8 @@ ACTIONS = {
 }
 FIXED = (
     ('打开设置', 'F1'),
+    ('文件复制 / 剪切 / 粘贴', 'Ctrl+C / Ctrl+X / Ctrl+V'),
+    ('文件删除到回收站 / 永久删除', 'Delete / Shift+Delete'),
     ('切换活动栏（未被其他自定义快捷键占用时）', 'F2'),
     ('复制当前标签到对面', 'Ctrl+Shift+Y'),
     ('关闭其他所有标签', 'Ctrl+Shift+W'),

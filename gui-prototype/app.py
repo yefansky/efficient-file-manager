@@ -14,6 +14,7 @@ from pathlib import Path
 from core import locate, read_preview
 from yazi_service import YaziDirectoryService
 from file_operations import plan_operation, execute_operation, OperationError, CrossVolumeMoveResult
+from windows_file_actions import write_clipboard, read_clipboard, clear_if_unchanged, perform, ShellOperationError
 from context_menu import ContextMenu, ComparisonSelection, ExternalToolError, open_console
 from plugin_context.contract import PluginContext
 from plugin_context.runner import PluginRunner, PluginError
@@ -225,6 +226,8 @@ class Pane(tk.Frame):
         self.list.bind('<<ListboxSelect>>', self.selection_changed)
         self.list.bind('<ButtonRelease-1>', self.selection_changed)
         self.list.bind('<Button-3>', self.context_click)
+        for sequence, action in (('<Control-c>', 'copy'), ('<Control-x>', 'cut'), ('<Control-v>', 'paste'), ('<Delete>', 'recycle'), ('<Shift-Delete>', 'delete')):
+            self.list.bind(sequence, lambda event, a=action: self.app.daily_file_action(self, a))
         register_external_drag(self)
         bottom = tk.Frame(self, bg=PANEL); bottom.pack(side='bottom', fill='x', padx=8, pady=(3, 3), before=area)
         self.count = tk.Label(drive_row, text='', fg=MUTED, bg=PANEL); self.count.pack(side='right')
@@ -1323,11 +1326,11 @@ class App:
                 break
             self.operation_running = False
             if getattr(self, 'local_api', None) is not None:
-                self.local_api.record_gui('file_operation', 'backup' if ok == 'backup' else ('ok' if ok else 'error'), text)
+                self.local_api.record_gui('file_operation', 'backup' if ok == 'backup' else ('error' if ok == 'partial' or not ok else 'ok'), text)
             self.status.set(text)
             if ok == 'backup':
                 messagebox.showwarning('跨盘移动：源备份已保留', text, parent=self.root)
-            elif not ok:
+            elif not ok or ok == 'partial':
                 messagebox.showerror('文件操作失败', text, parent=self.root)
             if ok:
                 if source_pane.current_path == source_dir and not source_pane.nav_pending:
@@ -2059,22 +2062,82 @@ class App:
         except ExternalToolError as exc:
             messagebox.showerror('无法打开控制台', str(exc), parent=self.root)
 
+    def selected_file_paths(self, pane):
+        if pane.search_pending or pane.nav_pending or pane.path_error:
+            return ()
+        return tuple(pane.entries[pane.visible_indices[row - 1]].path
+                     for row in pane.list.curselection()
+                     if 0 < row <= len(pane.visible_indices))
+
+    def daily_file_action(self, pane, action, paths=None, target=None):
+        paths = tuple(paths if paths is not None else self.selected_file_paths(pane))
+        target = Path(target) if target is not None else pane.current_path
+        if self.operation_running:
+            messagebox.showwarning('文件操作', '请等待当前文件操作完成。', parent=self.root)
+            return 'break'
+        try:
+            if action in ('copy', 'cut'):
+                write_clipboard(paths, cut=action == 'cut', hwnd=self.root.winfo_id())
+                self.status.set(f'已{"剪切" if action == "cut" else "复制"} {len(paths)} 项到剪贴板')
+                return 'break'
+            sequence = None
+            if action == 'paste':
+                paths, cut, sequence = read_clipboard()
+                action = 'move' if cut else 'copy'
+                if pane.nav_pending or pane.path_error or target is None:
+                    raise ShellOperationError('请等待目标目录加载完成。')
+            elif action in ('recycle', 'delete'):
+                if not paths: raise ShellOperationError('请先选择文件或文件夹。')
+                label = '永久删除' if action == 'delete' else '移到回收站'
+                sample = '\n'.join(str(p) for p in paths[:8])
+                if len(paths) > 8: sample += f'\n……共 {len(paths)} 项'
+                if not messagebox.askyesnocancel('确认' + label, f'{label}以下 {len(paths)} 项？\n\n{sample}', parent=self.root, default='yes'):
+                    return 'break'
+            else:
+                raise ShellOperationError('未知文件操作。')
+        except (ShellOperationError, OSError) as exc:
+            messagebox.showerror('文件操作', str(exc), parent=self.root)
+            return 'break'
+        self.operation_running = True
+        self.status.set('正在执行文件操作…')
+        source_dir = paths[0].parent if paths else None
+        other = self.right if pane is self.left else self.left
+        # Resolve Tk-owned values before entering the worker thread.
+        hwnd = self.root.winfo_id()
+        current = pane.current_path
+        other_current = other.current_path
+        def safe_work():
+            try:
+                perform(action, paths, target if action in ('copy', 'move') else None, hwnd)
+                if sequence is not None and action == 'move': clear_if_unchanged(sequence)
+                self.operation_results.put((True, '文件操作完成', pane, current, other, other_current))
+            except Exception as exc:
+                self.operation_results.put(('partial', str(exc), pane, current, other, other_current))
+        threading.Thread(target=safe_work, daemon=True, name='windows-file-operation').start()
+        return 'break'
+
     def show_context_menu(self, pane, item, event):
-        if len(pane.list.curselection()) > 1:
-            messagebox.showinfo('文件操作', '批量右键操作尚未实现；请先选择单个文件。', parent=self.root)
-            return
+        paths = self.selected_file_paths(pane) if item is not None else ()
         target = self.right if pane is self.left else self.left
         frozen_target = target.current_path
+        current_dir = pane.current_path
         callbacks = {
             'open': self.open_file,
             'enter': lambda path: pane.navigate(path),
             'refresh': lambda: self.refresh_pane(pane),
             'console_current': lambda: self.open_current_console(pane),
             'comparison_changed': lambda path: self.comparison_status.set(f'比较第一项：{path}' if path else '比较：未选择'),
+            'paste_files': lambda: self.daily_file_action(pane, 'paste', (), current_dir),
         }
-        if frozen_target is not None and not target.nav_pending and not target.path_error:
+        if paths:
+            for name, action in (('copy_files', 'copy'), ('cut_files', 'cut'), ('recycle_files', 'recycle'), ('delete_files', 'delete')):
+                callbacks[name] = lambda a=action: self.daily_file_action(pane, a, paths, current_dir)
+        if len(paths) == 1 and frozen_target is not None and not target.nav_pending and not target.path_error:
             callbacks.update(copy=lambda path: self.start_operation('copy', pane, path, frozen_target), move=lambda path: self.start_operation('move', pane, path, frozen_target))
-        ContextMenu(self.root, callbacks, self.comparison).show(event.x_root, event.y_root, item.path if item else None, item.is_dir if item else False)
+        menu = ContextMenu(self.root, callbacks, self.comparison)
+        args = (event.x_root, event.y_root, item.path if item else None, item.is_dir if item else False)
+        if len(paths) > 1: menu.show(*args, multi=True)
+        else: menu.show(*args)
 
     def keyboard_context_menu(self, event=None):
         pane = self.active
