@@ -137,6 +137,12 @@ class ZoomController:
         style.configure('File.TNotebook.Tab', font=scaled)
         selected = self._font(('Microsoft YaHei UI', 10, 'bold'), self.value)
         style.map('File.TNotebook.Tab', font=[('selected', selected)])
+        # Directory tabs measure the shared notebook font to reflow their rows.
+        def reflow(widget):
+            callback = getattr(widget, '_workspace_font_changed', None)
+            if callback: callback()
+            for child in widget.winfo_children(): reflow(child)
+        reflow(self.root)
 
     def _tick(self):
         self._job = None

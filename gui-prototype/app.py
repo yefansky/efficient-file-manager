@@ -28,6 +28,7 @@ from html_preview import render_html_preview
 from interactive_html import InteractiveHtmlHost
 from tabular_preview import TabularPreview
 from zoom import ZoomController
+from wrapped_tabs import WrappedTabs
 from themes import THEMES, DEFAULT_THEME, BASE_ROLES, load_preference, save_preference
 from vcs_status import scan_directory, STATUS_ICONS
 from shortcut_settings import DEFAULTS, ShortcutDialog, ShortcutError, ShortcutStore, display_shortcuts, relabel_shortcuts, tk_sequences
@@ -196,10 +197,10 @@ class Pane(tk.Frame):
         self.drive.pack(side='left', padx=6); self.drive.bind('<<ComboboxSelected>>', self.choose_drive)
         self.drive.bind('<FocusIn>', self.activate)
         self.drive.bind('<BackSpace>', lambda event: self.app.workspace_backspace(event, self))
-        self.tab_bar = ttk.Notebook(self, height=1, style='File.TNotebook')
+        self.tab_bar = WrappedTabs(self, style='File.TNotebook')
         self.tab_bar.pack(fill='x', padx=8)
         self.tab_bar.add(tk.Frame(self.tab_bar), text=self.tab_label(Path(start)))
-        self.tab_bar.bind('<<NotebookTabChanged>>', self.change_tab)
+        self.tab_bar.on_select = self.change_tab
         self.tab_bar.bind('<Button-3>', self.tab_context_menu)
         self.tab_bar.bind('<Double-Button-1>', self.tab_double_click)
         self.tab_bar.bind('<ButtonPress-1>', self.tab_drag_start, add='+')
@@ -1888,6 +1889,9 @@ class App:
         self.root.option_add('*TCombobox*Listbox.selectBackground', self.palette['selected'])
         self.root.option_add('*TCombobox*Listbox.selectForeground', self.palette['on_selected'])
         self.apply_workspace_colors(self.root)
+        if hasattr(self, 'zoom_controller'): self.zoom_controller.refresh()
+        for pane in (getattr(self, 'left', None), getattr(self, 'right', None)):
+            if pane is not None: pane.tab_bar.refresh()
         if hasattr(self, 'active'): self.set_active(self.active)
         for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
             if widget is None:
