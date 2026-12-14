@@ -286,6 +286,15 @@ class Pane(tk.Frame):
                 self.path.set(str(self.current_path))
             return
         resolved, entries = result
+        same_directory = self.current_path is not None and self.path_key(resolved) == self.path_key(self.current_path)
+        previous = None
+        if same_directory:
+            selected = self.selected()
+            remembered = getattr(self, '_last_list_selection', None)
+            if selected is not None:
+                previous = (selected.path, [self.entries[i].path for i in self.visible_indices])
+            elif remembered and remembered[0] == self.path_key(self.current_path):
+                previous = (remembered[1], [self.entries[i].path for i in self.visible_indices])
         existing = None if self.nav_load_existing else self.find_tab(resolved, exclude=self.tab_index)
         if existing is not None:
             # A service may canonicalise a symlink or alias to an existing path.
@@ -320,11 +329,19 @@ class Pane(tk.Frame):
         self.render_entries()
         self.app.submit_vcs_status(self, generation, resolved)
         self.query.set('')
-        saved = self.tab_states[self.tab_index].get('selected')
+        saved = str(previous[0]) if previous else self.tab_states[self.tab_index].get('selected')
+        restored = False
         if saved is not None:
             for index, entry in enumerate(self.entries):
                 if str(entry.path) == saved:
-                    self.list.selection_set(index + 1); self.list.activate(index + 1); self.list.see(index + 1); break
+                    self.list.selection_set(index + 1); self.list.activate(index + 1); self.list.selection_anchor(index + 1); self.list.see(index + 1); restored = True; break
+        if previous and not restored and previous[0] in previous[1]:
+            old_index = previous[1].index(previous[0])
+            candidates = previous[1][old_index + 1:] + list(reversed(previous[1][:old_index]))
+            current = {entry.path: index + 1 for index, entry in enumerate(self.entries)}
+            row = next((current[path] for path in candidates if path in current), None)
+            if row is not None:
+                self.list.selection_set(row); self.list.activate(row); self.list.selection_anchor(row); self.list.see(row)
         self.app.status.set(f'{self.side}侧：{resolved} · {len(entries)} 项（Yazi）')
         self.selection_changed()
         self.app.schedule_session_save()
@@ -674,6 +691,9 @@ class Pane(tk.Frame):
         # The parent row is navigation, never a member of a file selection.
         if len(self.list.curselection()) > 1 and self.list.selection_includes(0):
             self.list.selection_clear(0)
+        item = self.selected()
+        if item is not None and self.current_path is not None:
+            self._last_list_selection = (self.path_key(self.current_path), item.path)
         if hasattr(self.app, 'update_preview'):
             self.app.update_preview(self)
 
@@ -721,7 +741,11 @@ class Pane(tk.Frame):
                 rows = self.list.curselection()
                 active = self.list.index('active')
                 current = active if active in rows else (rows[0] if rows else None)
-                row = (1 if self.list.size() > 1 else 0) if current is None else max(0, min(self.list.size() - 1, current + (1 if event.keysym == 'Down' else -1)))
+                remembered = getattr(self, '_last_list_selection', None)
+                remembered_row = next((row for row, index in enumerate(self.visible_indices, 1)
+                    if remembered and self.current_path is not None and remembered[0] == self.path_key(self.current_path)
+                    and self.entries[index].path == remembered[1]), None)
+                row = (remembered_row if remembered_row is not None else (1 if self.list.size() > 1 else 0)) if current is None else max(0, min(self.list.size() - 1, current + (1 if event.keysym == 'Down' else -1)))
                 self.list.selection_clear(0, 'end'); self.list.selection_set(row)
                 self.list.activate(row); self.list.selection_anchor(row); self.list.see(row)
                 self.selection_changed()
