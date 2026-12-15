@@ -4,6 +4,7 @@ The caller supplies a frozen target and owns selection/focus and confirmations.
 No external process is started until the corresponding menu command is invoked.
 """
 from dataclasses import dataclass
+import base64
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +16,7 @@ import xml.etree.ElementTree as ET
 import tkinter as tk
 from tkinter import messagebox
 from shortcut_settings import DEFAULTS, display_shortcuts
+from vcs_icons import svn_native_icons
 
 
 class ExternalToolError(Exception):
@@ -407,15 +409,36 @@ class ContextMenu:
             menu.add_separator()
             with self._status_lock:
                 cached = self._status_cache.get(str(frozen))
+            try:
+                native_svn = svn_native_icons(find_tortoise())
+            except Exception:
+                native_svn = {}
+            native_photos = {}
+            menu._vcs_native_photos = native_photos
+            def vcs_icon(kind, command=None):
+                if kind == 'svn' and native_svn:
+                    key = command if command is not None else ('__folder__' if directory else '__file__')
+                    data = native_svn.get(key)
+                    if data:
+                        photo = native_photos.get(data)
+                        if photo is None:
+                            try:
+                                photo = tk.PhotoImage(master=menu, data=base64.b64encode(data))
+                            except tk.TclError:
+                                photo = False
+                            native_photos[data] = photo
+                        if photo:
+                            return photo
+                return menu._vcs_icons[kind]
             for kind, actions in (('svn', SVN_ACTIONS), ('git', GIT_ACTIONS)):
                 status = cached[1].get(kind, '状态待更新') if cached else '状态待更新'
                 add(f'{kind.upper()}：{status}', lambda: None, False)
                 submenu = tk.Menu(menu, tearoff=False, **colors)
                 for label, command in actions:
                     enabled = directory or command not in DIRECTORY_ONLY_ACTIONS[kind]
-                    submenu.add_command(label=label, image=menu._vcs_icons[kind], compound='left', state='normal' if enabled else 'disabled', command=lambda k=kind, l=label, c=command:
+                    submenu.add_command(label=label, image=vcs_icon(kind, command), compound='left', state='normal' if enabled else 'disabled', command=lambda k=kind, l=label, c=command:
                                         self._vcs_action(k, frozen, l, c))
-                menu.add_cascade(label=f'{kind.upper()} 操作', image=menu._vcs_icons[kind], compound='left', menu=submenu)
+                menu.add_cascade(label=f'{kind.upper()} 操作', image=vcs_icon(kind), compound='left', menu=submenu)
             menu.add_separator()
             add('在资源管理器中定位', lambda: self._notice(lambda: reveal_in_explorer(frozen)))
             add('属性', lambda: self._notice(lambda: show_properties(frozen)))
