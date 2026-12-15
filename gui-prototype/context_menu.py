@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 import tkinter as tk
 from tkinter import messagebox
 from shortcut_settings import DEFAULTS, display_shortcuts
-from vcs_icons import svn_native_icons
+from vcs_icons import native_icons
 
 
 class ExternalToolError(Exception):
@@ -409,28 +409,31 @@ class ContextMenu:
             menu.add_separator()
             with self._status_lock:
                 cached = self._status_cache.get(str(frozen))
-            try:
-                native_svn = svn_native_icons(find_tortoise())
-            except Exception:
-                native_svn = {}
+            vcs_clients = (('svn', SVN_ACTIONS, find_tortoise),
+                           ('git', GIT_ACTIONS, find_tortoise_git))
+            native_by_kind = {}
+            for kind, _actions, finder in vcs_clients:
+                try:
+                    native_by_kind[kind] = native_icons(kind, finder())
+                except Exception:
+                    native_by_kind[kind] = {}
             native_photos = {}
             menu._vcs_native_photos = native_photos
             def vcs_icon(kind, command=None):
-                if kind == 'svn' and native_svn:
-                    key = command if command is not None else ('__folder__' if directory else '__file__')
-                    data = native_svn.get(key)
-                    if data:
-                        photo = native_photos.get(data)
-                        if photo is None:
-                            try:
-                                photo = tk.PhotoImage(master=menu, data=base64.b64encode(data))
-                            except tk.TclError:
-                                photo = False
-                            native_photos[data] = photo
-                        if photo:
-                            return photo
+                key = command if command is not None else ('__folder__' if directory else '__file__')
+                data = native_by_kind.get(kind, {}).get(key)
+                if data:
+                    photo = native_photos.get(data)
+                    if photo is None:
+                        try:
+                            photo = tk.PhotoImage(master=menu, data=base64.b64encode(data))
+                        except tk.TclError:
+                            photo = False
+                        native_photos[data] = photo
+                    if photo:
+                        return photo
                 return menu._vcs_icons[kind]
-            for kind, actions in (('svn', SVN_ACTIONS), ('git', GIT_ACTIONS)):
+            for kind, actions, _finder in vcs_clients:
                 status = cached[1].get(kind, '状态待更新') if cached else '状态待更新'
                 add(f'{kind.upper()}：{status}', lambda: None, False)
                 submenu = tk.Menu(menu, tearoff=False, **colors)
