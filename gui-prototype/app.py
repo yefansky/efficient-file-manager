@@ -2141,7 +2141,16 @@ class App:
         return 'break'
 
     def show_context_menu(self, pane, item, event):
-        paths = self.selected_file_paths(pane) if item is not None else ()
+        if item is not None:
+            target_path = item.path
+            is_dir = item.is_dir
+            paths = self.selected_file_paths(pane)
+        else:
+            # Blank list area belongs to the directory open in this pane: offer
+            # the same folder menu as right-clicking that directory row.
+            target_path = pane.current_path
+            is_dir = True
+            paths = (target_path,) if target_path is not None else ()
         target = self.right if pane is self.left else self.left
         frozen_target = target.current_path
         current_dir = pane.current_path
@@ -2159,7 +2168,7 @@ class App:
         if len(paths) == 1 and frozen_target is not None and not target.nav_pending and not target.path_error:
             callbacks.update(copy=lambda path: self.start_operation('copy', pane, path, frozen_target), move=lambda path: self.start_operation('move', pane, path, frozen_target))
         menu = ContextMenu(self.root, callbacks, self.comparison)
-        args = (event.x_root, event.y_root, item.path if item else None, item.is_dir if item else False)
+        args = (event.x_root, event.y_root, target_path, is_dir)
         if len(paths) > 1: menu.show(*args, multi=True)
         else: menu.show(*args)
 

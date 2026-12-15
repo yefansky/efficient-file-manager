@@ -271,4 +271,70 @@ class GuiOperationsTests(unittest.TestCase):
             pump(self.root,lambda:(self.right/folder.name/'嵌套'/'文件.txt').exists())
             self.assertFalse((self.other/folder.name).exists()); error.assert_not_called()
 
+    def test_blank_area_context_menu_equals_current_directory_menu(self):
+        from context_menu import ContextMenu
+        pane = self.app.left
+        folder = self.left / '资料目录'; folder.mkdir()
+        pane.navigate(self.left)
+        pump(self.root, lambda: not pane.nav_pending and any(e.name == folder.name for e in pane.entries))
+        index = next(i for i, e in enumerate(pane.entries) if e.name == folder.name)
+        pane.list.selection_clear(0, 'end'); pane.list.selection_set(index + 1); pane.list.activate(index + 1)
+        folder_item = pane.entries[index]
+        captures = []
+        class FakeMenu:
+            def __init__(inner, parent, callbacks, comparison): inner.callbacks = callbacks
+            def show(inner, x, y, path, is_dir, *, multi=False):
+                captures.append({'path': path, 'is_dir': is_dir, 'multi': multi, 'callbacks': inner.callbacks})
+        with patch('app.ContextMenu', FakeMenu):
+            self.app.show_context_menu(pane, folder_item, SimpleNamespace(x_root=2, y_root=3))
+            self.app.show_context_menu(pane, None, SimpleNamespace(x_root=2, y_root=3))
+        folder_capture, blank_capture = captures
+        def describe(capture):
+            menu = ContextMenu(self.root, capture['callbacks'], self.app.comparison).create(
+                capture['path'], capture['is_dir'], multi=capture['multi'])
+            try:
+                rows = []
+                for i in range(menu.index('end') + 1):
+                    kind = menu.type(i)
+                    if kind == 'separator':
+                        rows.append(('separator',))
+                    else:
+                        values = [kind, menu.entrycget(i, 'label')]
+                        if kind == 'command':
+                            values.append(menu.entrycget(i, 'state'))
+                        if kind == 'cascade':
+                            submenu = self.root.nametowidget(menu.entrycget(i, 'menu'))
+                            values.append(tuple(submenu.entrycget(j, 'label') for j in range(submenu.index('end') + 1)))
+                        rows.append(tuple(values))
+                return rows
+            finally:
+                menu.destroy()
+        folder_rows = describe(folder_capture)
+        blank_rows = describe(blank_capture)
+        self.assertEqual(blank_capture['path'], self.left)
+        self.assertTrue(blank_capture['is_dir'])
+        self.assertFalse(blank_capture['multi'])
+        self.assertEqual(blank_rows, folder_rows)
+        labels = [row[1] for row in blank_rows if len(row) > 1]
+        for hint in ('Enter', 'F5', 'F6', 'Ctrl+Shift+1', 'Ctrl+Shift+2', 'Ctrl+X', 'Ctrl+C', 'Delete', 'Shift+Delete', 'Ctrl+R'):
+            with self.subTest(hint=hint):
+                self.assertTrue(any(hint in label for label in labels), hint)
+        svn = next(row for row in blank_rows if len(row) > 1 and row[1] == 'SVN 操作')
+        self.assertIn('更新…', svn[2])
+        self.assertIn('提交…', svn[2])
+
+    def test_blank_click_and_keyboard_context_menu_without_selection_target_current_directory(self):
+        pane = self.app.left
+        captured = []
+        class FakeMenu:
+            def __init__(inner, parent, callbacks, comparison): pass
+            def show(inner, x, y, path, is_dir, *, multi=False):
+                captured.append((path, is_dir, multi))
+        pane.list.selection_clear(0, 'end')
+        with patch.object(pane.list, 'nearest', return_value=-1), \
+             patch.object(pane.list, 'bbox', return_value=None), patch('app.ContextMenu', FakeMenu):
+            self.assertEqual(pane.context_click(SimpleNamespace(y=9999, x_root=1, y_root=2)), 'break')
+            self.assertEqual(self.app.keyboard_context_menu(), 'break')
+        self.assertEqual(captured, [(self.left, True, False), (self.left, True, False)])
+
 if __name__=='__main__':unittest.main(verbosity=2)
