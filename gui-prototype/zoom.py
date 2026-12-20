@@ -102,7 +102,7 @@ class ZoomController:
             if isinstance(widget, tk.Text):
                 # Dynamic link tags may number in the thousands; only the
                 # renderer's semantic tags define fonts and need scaling.
-                font_tags = {f'h{i}' for i in range(1, 7)} | {'strong', 'em', 'code', 'codeblock'}
+                font_tags = {f'h{i}' for i in range(1, 7)} | {'markdown_body', 'strong', 'em', 'code', 'codeblock'}
                 for tag in font_tags.intersection(widget.tag_names()):
                     spec = widget.tag_cget(tag, 'font')
                     if not spec: continue

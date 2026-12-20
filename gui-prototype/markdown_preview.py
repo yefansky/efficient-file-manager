@@ -311,6 +311,12 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
     from themes import THEMES, DEFAULT_THEME
     p = palette or THEMES[DEFAULT_THEME]
     apply_highlight(widget, [], p)
+    # Both readers use this base tag instead of inheriting their Text widget's
+    # font (the preview defaults to TkFixedFont). Tag only rendered content so
+    # reusing the preview for plain text or folders keeps its original style.
+    widget.tag_configure('markdown_body', font=('Microsoft YaHei UI', 10),
+                         spacing1=2, spacing2=4, spacing3=2)
+    widget.tag_lower('markdown_body')
     for level, size in enumerate((21, 18, 16, 14, 13, 12), 1):
         widget.tag_configure(f'h{level}', font=('Microsoft YaHei UI', size, 'bold'), foreground=p['text'], spacing1=8)
     widget.tag_configure('strong', font=('Microsoft YaHei UI', 10, 'bold'))
@@ -417,7 +423,9 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
         if old_state == 'disabled': widget.configure(state='normal')
         try:
             end = min(start + (40 if incremental else len(segments)), len(segments))
+            body_start = widget.index('end-1c')
             for block in segments[start:end]: insert_block(block)
+            widget.tag_add('markdown_body', body_start, 'end-1c')
         finally:
             if old_state == 'disabled' and widget.winfo_exists(): widget.configure(state='disabled')
         if end < len(segments): widget._body_render_job = widget.after(1, lambda: render_batch(end))
