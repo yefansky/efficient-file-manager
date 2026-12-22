@@ -1,9 +1,9 @@
 """Semantic palettes for the file workspace; values describe purpose, not widgets."""
 THEMES = {
-    '石墨': dict(page='#171a1c', surface='#202427', field='#171c1e', text='#edf1ed', muted='#bac6bf',
-               accent='#70c7a6', control='#303a37', primary='#365b4f', selected='#315d50', on_selected='#ffffff',
-               status='#111815', border='#51675c', tab='#303a37', tab_text='#c7d3cb', hover='#40534a',
-               error='#ffb8a9', code='#f4d49b', codeblock='#2b3530', link='#a9dcd1'),
+    '石墨': dict(page='#10171f', surface='#19232e', field='#121c26', text='#e7eff6', muted='#a2b6c7',
+               accent='#70e1d0', control='#243444', primary='#203f46', selected='#245765', on_selected='#ffffff',
+               status='#0d151e', border='#3b5364', tab='#243444', tab_text='#b9ccdb', hover='#223b4c',
+               error='#ffb8a9', code='#f4d49b', codeblock='#2b3530', link='#85c6ff'),
     '纸白': dict(page='#e9edeb', surface='#ffffff', field='#f5f7f6', text='#182620', muted='#475c52',
                accent='#126b50', control='#e3ebe6', primary='#c6dfd1', selected='#c8e4d3', on_selected='#173c2c',
                status='#dae5df', border='#829d8e', tab='#dbe5de', tab_text='#40564a', hover='#cedfd3',

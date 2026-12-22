@@ -28,6 +28,7 @@ from html_preview import render_html_preview
 from interactive_html import InteractiveHtmlHost
 from tabular_preview import TabularPreview
 from zoom import ZoomController
+from folder_shelf import FolderShelf
 from themes import THEMES, DEFAULT_THEME, BASE_ROLES, load_preference, save_preference
 from vcs_status import scan_directory, STATUS_ICONS
 from shortcut_settings import DEFAULTS, ShortcutDialog, ShortcutError, ShortcutStore, display_shortcuts, relabel_shortcuts, tk_sequences
@@ -81,6 +82,10 @@ def configure_workspace_style(root, palette=None):
               selectforeground=[('readonly', p['text'])])
     style.configure('File.Vertical.TScrollbar', background=p['control'], troughcolor=p['field'], bordercolor=p['surface'], arrowcolor=p['text'])
     style.configure('File.Horizontal.TScrollbar', background=p['control'], troughcolor=p['field'], bordercolor=p['surface'], arrowcolor=p['text'])
+    for axis in ('Vertical', 'Horizontal'):
+        key = f'File.{axis}.TScrollbar'
+        style.configure(key, lightcolor=p['control'], darkcolor=p['control'], arrowsize=12)
+        style.map(key, background=[('active', p['border']), ('!active', p['control'])])
     return style
 
 
@@ -119,15 +124,24 @@ class FlowRow(tk.Frame):
             return
         gap = 4
         x = y = line_height = 0
+        row = []
+
+        def place_row():
+            for child, left, width, height in row:
+                child.place(x=left, y=y+(line_height-height)//2, width=width, height=height)
+            row.clear()
+
         for widget in self.items:
             width = min(available, widget.winfo_reqwidth())
             height = widget.winfo_reqheight()
             if x and x + width > available:
+                place_row()
                 y += line_height + gap
                 x = line_height = 0
-            widget.place(x=x, y=y, width=width, height=height)
+            row.append((widget, x, width, height))
             x += width + gap
             line_height = max(line_height, height)
+        place_row()
         required = y + line_height
         if int(self.cget('height')) != required:
             self.configure(height=required)
@@ -162,7 +176,7 @@ def choose_plugin(parent, names):
 
 class Pane(tk.Frame):
     def __init__(self, app, parent, side, start):
-        super().__init__(parent, bg=PANEL, width=1, height=1, highlightthickness=2, highlightbackground=PANEL)
+        super().__init__(parent, bg=PANEL, width=1, height=1, highlightthickness=1, highlightbackground=PANEL)
         # The panes share available width instead of expanding to fit labels.
         self.pack_propagate(False)
         self.app, self.side = app, side
@@ -190,9 +204,9 @@ class Pane(tk.Frame):
         tab_menu.configure(postcommand=lambda: [tab_menu.entryconfigure(i, label=self.app.shortcut_text(label)) for i, label in enumerate(('新建标签 (Ctrl+T)', '关闭标签 (Ctrl+W)'))])
         tab_actions.configure(menu=tab_menu)
         header.add(tab_actions)
-        drive_row = tk.Frame(self, bg=PANEL); drive_row.pack(fill='x', padx=8, pady=(0, 3))
+        drive_row = tk.Frame(self, bg=PANEL)
         tk.Label(drive_row, text='盘符 (Alt+D)', bg=PANEL, fg=MUTED).pack(side='left')
-        self.drive = ttk.Combobox(drive_row, state='readonly', width=12, values=self.available_drives(), style='File.TCombobox')
+        self.drive = ttk.Combobox(drive_row, state='readonly', width=7, values=self.available_drives(), style='File.TCombobox')
         self.drive.pack(side='left', padx=6); self.drive.bind('<<ComboboxSelected>>', self.choose_drive)
         self.drive.bind('<FocusIn>', self.activate)
         self.drive.bind('<BackSpace>', lambda event: self.app.workspace_backspace(event, self))
@@ -208,12 +222,19 @@ class Pane(tk.Frame):
         self.tab_menu = tk.Menu(self.tab_bar, tearoff=False)
         self.path = tk.StringVar(value=str(start))
         self.path_entry = tk.Entry(self, textvariable=self.path, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat', font=('Microsoft YaHei UI', 10))
-        self.path_entry.pack(fill='x', padx=8, ipady=4); self.path_entry.bind('<Return>', lambda e: self.navigate(self.path.get()))
+        drive_row.pack(fill='x', padx=8, pady=(5, 6))
+        self.path_entry.pack(in_=drive_row, side='left', fill='x', expand=True, ipady=4); self.path_entry.bind('<Return>', lambda e: self.navigate(self.path.get()))
         self.path_entry.bind('<FocusIn>', self.activate)
         self.error_text = tk.StringVar(value='')
-        tk.Label(self, textvariable=self.error_text, bg=PANEL, fg='#ffb4a9', anchor='w', wraplength=400).pack(fill='x', padx=12)
+        error_label = tk.Label(self, textvariable=self.error_text, bg=PANEL, fg='#ffb4a9', anchor='w', wraplength=400)
+        def show_error(*_):
+            if self.error_text.get():
+                error_label.pack(before=area, fill='x', padx=12)
+            else:
+                error_label.pack_forget()
+        self.error_text.trace_add('write', show_error)
         area = tk.Frame(self, bg=PANEL); area.pack(fill='both', expand=True, padx=8)
-        self.list = tk.Listbox(area, bg='#111e2d', fg=FG, selectbackground='#24596a', selectforeground='white', activestyle='none', relief='flat', font=('Microsoft YaHei UI', 10), exportselection=False, selectmode='extended')
+        self.list = tk.Listbox(area, bd=0, bg='#111e2d', fg=FG, selectbackground='#24596a', selectforeground='white', activestyle='none', relief='flat', font=('Microsoft YaHei UI', 10), exportselection=False, selectmode='extended')
         bar = ttk.Scrollbar(area, orient='vertical', command=self.list.yview, style='File.Vertical.TScrollbar'); self.list.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); self.list.pack(fill='both', expand=True)
         self.list.bind('<FocusIn>', self.activate); self.list.bind('<Button-1>', self.activate)
         self.list.bind('<Double-Button-1>', self.open_selected); self.list.bind('<Return>', self.open_selected)
@@ -226,8 +247,9 @@ class Pane(tk.Frame):
         self.list.bind('<Button-3>', self.context_click)
         register_external_drag(self)
         bottom = tk.Frame(self, bg=PANEL); bottom.pack(side='bottom', fill='x', padx=8, pady=(3, 3), before=area)
-        self.count = tk.Label(drive_row, text='', fg=MUTED, bg=PANEL); self.count.pack(side='right')
+        self.count = tk.Label(bottom, text='', fg=MUTED, bg=PANEL); self.count.pack(side='right')
         search_row = tk.Frame(bottom, bg=PANEL); search_row.pack(fill='x')
+        tk.Label(search_row, text='查找', bg=PANEL, fg=MUTED, padx=6).pack(side='left')
         self.query = tk.StringVar(); self.query.trace_add('write', self.on_query)
         self.search = tk.Entry(search_row, textvariable=self.query, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat')
         self.search.pack(side='left', fill='x', expand=True, padx=(0, 3), ipady=2)
@@ -236,6 +258,7 @@ class Pane(tk.Frame):
         self.search.bind('<Down>', lambda e: self.move_match(1)); self.search.bind('<Up>', lambda e: self.move_match(-1))
         self.filter_button = tk.Button(search_row, text='过滤 (Ctrl+S)', command=self.toggle_filter, relief='flat', bg='#263b50', fg=FG)
         self.filter_button.pack(side='right', before=self.search)
+        self.shelf = FolderShelf(self, header, area)
         self.navigate(start)
 
     def activate(self, event=None):
@@ -307,6 +330,7 @@ class Pane(tk.Frame):
         self.path_error = None
         self.error_text.set('')
         self.current_path = resolved; self.path.set(str(resolved)); self.entries = entries
+        self.drive.set(resolved.anchor if resolved.anchor in self.drive['values'] else '')
         self.vcs_status = {}
         self.tab_states[self.tab_index]['path'] = resolved
         self.tab_bar.tab(self.tab_index, text=self.state_label(self.tab_states[self.tab_index]))
@@ -632,6 +656,8 @@ class Pane(tk.Frame):
         self.entries = []
         self.visible_indices = []
         self.list.delete(0, 'end')
+        self.shelf.reset()
+        self.drive.set('')
         self.query.set('')
         self.path.set(str(self.tab_states[index]['path']))
         state = self.tab_states[index]
@@ -670,6 +696,7 @@ class Pane(tk.Frame):
         # The parent row is navigation, never a member of a file selection.
         if len(self.list.curselection()) > 1 and self.list.selection_includes(0):
             self.list.selection_clear(0)
+        self.shelf.sync()
         if hasattr(self.app, 'update_preview'):
             self.app.update_preview(self)
 
@@ -774,6 +801,7 @@ class Pane(tk.Frame):
         for index in self.visible_indices:
             item = self.entries[index]
             self.list.insert('end', self.entry_text(item))
+        self.shelf.reset()
 
     def entry_text(self, item):
         icon = STATUS_ICONS.get(self.vcs_status.get(item.name, self.vcs_status.get('\0')), '')
@@ -825,6 +853,8 @@ class Pane(tk.Frame):
             if index in self.visible_indices:
                 row = self.visible_indices.index(index) + 1
                 self.list.selection_set(row); self.list.activate(row); self.list.see(row)
+
+        self.shelf.sync()
 
     def move_match(self, delta):
         if self.matches:
@@ -937,7 +967,8 @@ class App:
                                            values=tuple(THEMES), style='File.TCombobox')
         top.add(self.theme_selector)
         self.theme_selector.bind('<<ComboboxSelected>>', self.on_theme_chosen)
-        actions = FlowRow(root, bg=BG); actions.pack(fill='x', padx=10, pady=(0, 4))
+        actions = top
+        actions.add(tk.Frame(top, width=1, height=18, bg=MUTED))
         for label, action in [('复制至另一侧 F5', 'copy'), ('移动至另一侧 F6', 'move')]:
             actions.add(tk.Button(actions, text=label, command=lambda a=action: self.operate_active(a), bg='#263b50', fg=FG, relief='flat', padx=7, pady=3))
         compare_button = tk.Menubutton(actions, text='比较 ▾', bg='#263b50', fg=FG, relief='flat', padx=7, pady=3, takefocus=True)
@@ -1888,6 +1919,25 @@ class App:
         self.root.option_add('*TCombobox*Listbox.selectBackground', self.palette['selected'])
         self.root.option_add('*TCombobox*Listbox.selectForeground', self.palette['on_selected'])
         self.apply_workspace_colors(self.root)
+        for button in self.toolbar.items:
+            if isinstance(button, (tk.Button, tk.Menubutton)):
+                emphasized = button is self.mode_button
+                button.configure(bd=0, cursor='hand2', font=('Microsoft YaHei UI', 9),
+                                 bg=self.palette['primary' if emphasized else 'page'],
+                                 fg=self.palette['accent' if emphasized else 'text'],
+                                 activebackground=self.palette['hover'],
+                                 activeforeground=self.palette['text'], padx=10, pady=7)
+        for pane in (self.left, self.right):
+            pane.shelf.restyle()
+            pane.list.configure(highlightthickness=1, highlightbackground=self.palette['field'],
+                                highlightcolor=self.palette['border'])
+            for button in pane.title.master.items + [pane.filter_button]:
+                if isinstance(button, (tk.Button, tk.Menubutton)):
+                    if button is not pane.shelf.toggle_button:
+                        button.configure(bg=self.palette['surface'], padx=8)
+                    button.configure(bd=0, cursor='hand2', font=('Microsoft YaHei UI', 9),
+                                     activebackground=self.palette['hover'],
+                                     activeforeground=self.palette['text'], pady=5)
         if hasattr(self, 'active'): self.set_active(self.active)
         for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
             if widget is None:
