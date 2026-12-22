@@ -35,9 +35,9 @@ class ViewSwitch(tk.Frame):
         p = self.app.palette
         for mode, button in enumerate(self.buttons):
             selected = mode == self.floating
-            button.configure(bg=p['selected' if selected else 'control'],
-                             fg=p['on_selected' if selected else 'muted'],
-                             activebackground=p['hover'], activeforeground=p['text'])
+            button.configure(bg='#406461' if selected else '#243e43',
+                             fg='#f2fffc' if selected else '#bcd1cf',
+                             activebackground='#34545a', activeforeground='white')
 
     def select(self, floating):
         self.floating = floating
@@ -86,13 +86,15 @@ class FolderShelf(tk.Canvas):
     def restyle(self):
         self.clear_hover()
         self.sprites.clear()
-        self.config(bg='#f5f2eb' if self.pane.app.theme_name == '暖纸' else '#f3f3ef')
+        self.config(bg=self.pane.app.palette['field'] if self.pane.app.theme_name != '石墨' else '#f3f3ef')
         self.draw()
 
     def clear_hover(self, event=None):
         if self.hover_row is not None and self.hover_row < self.pane.list.size():
             self.pane.list.itemconfigure(self.hover_row, background='')
         self.hover_row = None
+        if hasattr(self.pane, "margins"):
+            self.pane.margins.refresh()
 
     def highlight(self, event):
         box = self.pane.list
@@ -113,6 +115,8 @@ class FolderShelf(tk.Canvas):
         box = self.pane.list
         if enabled:
             self.clear_hover()
+            self.pane.margins.show(False)
+            self.pane.columns.pack_forget()
             box.pack_forget()
             self.bar.pack_forget()
             self.pack(fill='both', expand=True)
@@ -124,6 +128,8 @@ class FolderShelf(tk.Canvas):
             self.pack_forget()
             self.bar.pack(side='right', fill='y')
             box.pack(fill='both', expand=True)
+            self.pane.margins.show(True)
+            self.pane.columns.pack(before=self.area,fill='x',padx=14,pady=(4,3))
             if box.curselection():
                 box.see(box.curselection()[0])
 
@@ -137,6 +143,7 @@ class FolderShelf(tk.Canvas):
         self.sync()
 
     def sync(self):
+        self.pane.margins.refresh()
         box = self.pane.list
         rows = box.curselection()
         row = box.index('active')
