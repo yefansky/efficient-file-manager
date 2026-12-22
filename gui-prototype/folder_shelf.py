@@ -30,7 +30,6 @@ class FolderShelf(tk.Canvas):
                                                   command=self.toggle, padx=9))
         self.bind('<Configure>', self.draw)
         self.bind('<Map>', self.draw)
-        self.bind('<Destroy>', self.stop)
         self.bind('<MouseWheel>', self.wheel)
         self.bind('<Button-1>', self.click)
         self.bind('<Double-Button-1>', self.open_card)
@@ -113,7 +112,15 @@ class FolderShelf(tk.Canvas):
         if rows and row in self.positions:
             self.move_to(self.positions[row])
 
-    def stop(self, event=None):
+    def destroy(self):
+        # Release Tcl resources on the GUI thread, before interpreter teardown.
+        self.stop()
+        self.delete('all')
+        self.sprites.clear()
+        self.faces.clear()
+        super().destroy()
+
+    def stop(self):
         if self.job is not None:
             self.after_cancel(self.job)
             self.job = None
