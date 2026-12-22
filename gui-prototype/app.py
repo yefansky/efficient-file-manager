@@ -28,6 +28,7 @@ from html_preview import render_html_preview
 from interactive_html import InteractiveHtmlHost
 from tabular_preview import TabularPreview
 from zoom import ZoomController
+from soft_edges import corners
 from workspace_ui import AddressTrail, signature, Heading, RowMargins, tab_class, command as tool_button, style_tools
 from folder_shelf import FolderShelf, WorkspaceList, ViewSwitch
 from themes import THEMES, DEFAULT_THEME, BASE_ROLES, load_preference, save_preference
@@ -205,8 +206,8 @@ class Pane(tk.Frame):
         self.tab_index = 0
         self.tab_switching = False
         header = tk.Frame(self, bg=PANEL)
-        header.pack(fill='x', padx=15, pady=(12, 10))
-        self.title = tk.Label(header, bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 9, 'bold'), padx=8, pady=5)
+        header.pack(fill='x', padx=18, pady=(13, 10))
+        self.title = tk.Label(header, bg=PANEL, fg=ACCENT, font=('Microsoft YaHei UI', 9, 'bold'), padx=13, pady=4)
         self.title.pack(side='left', pady=3, padx=(0,6))
         tab_actions = self.tab_actions = tool_button(tk.Menubutton(header, text='标签 ▾', relief='flat', bg=PANEL, fg=FG, takefocus=True), 0xe712, True)
         tab_menu = tk.Menu(tab_actions, tearoff=False)
@@ -217,7 +218,7 @@ class Pane(tk.Frame):
         tab_actions.pack(side='right', pady=3)
         drive_row = self.path_row = tk.Frame(self, bg=PANEL)
         self.up_button = tool_button(tk.Button(drive_row, text='↑ 上级 (Alt+↑)', command=self.up, relief='flat'), 0xe74a, True)
-        self.up_button.pack(side='left')
+        self.up_button.pack(side='left',padx=(10,0))
         self.drive = ttk.Combobox(drive_row, state='readonly', width=4, values=self.available_drives(), style='File.TCombobox')
         self.drive.pack(side='left', padx=(3,8)); self.drive.bind('<<ComboboxSelected>>', self.choose_drive)
         self.drive.bind('<FocusIn>', self.activate)
@@ -236,7 +237,7 @@ class Pane(tk.Frame):
         self.path = tk.StringVar(value=str(start))
         self.path_entry = tk.Entry(self, textvariable=self.path, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat', font=('Microsoft YaHei UI', 10))
         drive_row.pack(fill='x', padx=14, pady=(1, 5))
-        self.path_entry.pack(in_=drive_row, side='left', fill='x', expand=True, ipady=4); self.path_entry.bind('<Return>', lambda e: self.navigate(self.path.get()))
+        self.path_entry.pack(in_=drive_row, side='left', fill='x', expand=True, padx=(0,14), ipady=6); self.path_entry.bind('<Return>', lambda e: self.navigate(self.path.get()))
         self.path_entry.bind('<FocusIn>', self.activate)
         self.trail = AddressTrail(self)
         self.error_text = tk.StringVar(value='')
@@ -266,19 +267,19 @@ class Pane(tk.Frame):
         self.list.bind('<ButtonRelease-1>', self.selection_changed)
         self.list.bind('<Button-3>', self.context_click)
         register_external_drag(self)
-        bottom = tk.Frame(self, bg=PANEL); bottom.pack(side='bottom', fill='x', padx=14, pady=(9, 12), before=area)
+        bottom = tk.Frame(self, bg=PANEL); bottom.pack(side='bottom', fill='x', padx=16, pady=(9, 20), before=area)
         self.count = tk.Label(bottom, text='', fg=MUTED, bg=PANEL); self.count.pack(side='right')
-        search_row = tk.Frame(bottom, bg=PANEL); search_row.pack(fill='x')
+        search_row = self.search_row = tk.Frame(bottom, bg=PANEL); search_row.pack(fill='x')
         self.find_icon = tk.Label(search_row, text='查找', bg=PANEL, fg=MUTED, padx=7, pady=4, compound='left')
-        self.find_icon.pack(side='left', fill='y')
+        self.find_icon.pack(side='left', fill='y', padx=(8,0))
         self.query = tk.StringVar(); self.query.trace_add('write', self.on_query)
         self.search = tk.Entry(search_row, textvariable=self.query, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat')
-        self.search.pack(side='left', fill='x', expand=True, padx=(0, 3), ipady=5)
+        self.search.pack(side='left', fill='x', expand=True, padx=(0, 3), ipady=7)
         self.search.bind('<FocusIn>', self.activate)
         self.search.bind('<Escape>', self.clear_search); self.search.bind('<Return>', self.open_selected)
         self.search.bind('<Down>', lambda e: self.move_match(1)); self.search.bind('<Up>', lambda e: self.move_match(-1))
         self.filter_button = tk.Button(search_row, text='过滤 (Ctrl+S)', command=self.toggle_filter, relief='flat', bg='#263b50', fg=FG)
-        self.filter_button.pack(side='right', before=self.search)
+        self.filter_button.pack(side='right', before=self.search, padx=(0,12))
         tool_button(self.filter_button,0xe71c,True)
         self.shelf = FolderShelf(self, area, bar)
         self.margins = RowMargins(self, area, bar)
@@ -359,7 +360,7 @@ class Pane(tk.Frame):
         self.tab_states[self.tab_index]['path'] = resolved
         self.tab_bar.tab(self.tab_index, text=self.state_label(self.tab_states[self.tab_index]))
         self.filter_active = False
-        self.filter_button.config(bg=self.app.palette['primary' if self.filter_active else 'surface'], text=self.app.shortcut_text('过滤 (Ctrl+S)'))
+        self.filter_button.config(bg=self.app.palette['primary' if self.filter_active else 'control'], text=self.app.shortcut_text('过滤 (Ctrl+S)'))
         self.visible_indices = list(range(len(entries)))
         self.render_entries()
         self.app.submit_vcs_status(self, generation, resolved)
@@ -861,7 +862,7 @@ class Pane(tk.Frame):
 
     def toggle_filter(self, event=None):
         self.filter_active = not self.filter_active
-        self.filter_button.config(bg=self.app.palette['primary' if self.filter_active else 'surface'], text=self.app.shortcut_text('显示全部 (Ctrl+S)' if self.filter_active else '过滤 (Ctrl+S)'))
+        self.filter_button.config(bg=self.app.palette['primary' if self.filter_active else 'control'], text=self.app.shortcut_text('显示全部 (Ctrl+S)' if self.filter_active else '过滤 (Ctrl+S)'))
         if not self.search_pending:
             self.visible_indices = list(self.matches) if self.filter_active and self.query.get() else list(range(len(self.entries)))
             self.render_entries()
@@ -894,7 +895,7 @@ class Pane(tk.Frame):
         selected = self.selected()
         self.query.set('')
         self.filter_active = False
-        self.filter_button.config(bg=self.app.palette['primary' if self.filter_active else 'surface'], text=self.app.shortcut_text('过滤 (Ctrl+S)'))
+        self.filter_button.config(bg=self.app.palette['primary' if self.filter_active else 'control'], text=self.app.shortcut_text('过滤 (Ctrl+S)'))
         if selected is not None:
             for row, index in enumerate(self.visible_indices, 1):
                 if self.entries[index].path == selected.path:
@@ -978,9 +979,9 @@ class App:
         self.status = tk.StringVar(value='只读原型')
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.poll_job = root.after(30, self.poll_results)
-        rail = tk.Frame(root,bg='#1b3035')
-        rail.pack(fill='x',pady=(0,9))
-        top = FlowRow(rail, bg='#1b3035'); top.pack(fill='x', padx=14, pady=9)
+        rail = tk.Frame(root,bg=PANEL)
+        rail.pack(fill='x',padx=12,pady=(11,8))
+        top = FlowRow(rail, bg=PANEL); top.pack(fill='x', padx=19, pady=8)
         top.add(signature(top))
         self.toolbar = top
         self.views = top.add(ViewSwitch(top, self))
@@ -994,7 +995,7 @@ class App:
                                            values=tuple(THEMES), style='Rail.TCombobox')
         self.theme_selector.bind('<<ComboboxSelected>>', self.on_theme_chosen)
         actions = top
-        actions.add(tk.Frame(top, width=1, height=18, bg='#53676c'))
+        actions.add(tk.Frame(top, width=1, height=18, bg=BG))
         for label, action in [('复制  F5', 'copy'), ('移动  F6', 'move')]:
             actions.add(tool_button(tk.Button(actions, text=label, command=lambda a=action: self.operate_active(a), relief='flat'), 0xe8c8 if action=='copy' else 0xe8de))
         compare_button = tk.Menubutton(actions, text='比较 ▾', bg='#263b50', fg=FG, relief='flat', padx=7, pady=3, takefocus=True)
@@ -2174,6 +2175,7 @@ class App:
                 current.title.config(text='来源' if active else '目标',
                                      bg=self.palette['primary' if active else 'control'],
                                      fg=self.palette['accent' if active else 'muted'])
+                corners(current.title, self.palette['surface'], 13)
 
     def switch_active_button(self):
         other = self.right if self.active is self.left else self.left

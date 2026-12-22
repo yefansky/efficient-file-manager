@@ -70,3 +70,24 @@ class WorkspaceUITests(unittest.TestCase):
         self.root.update()
         self.assertEqual(pane.list.curselection(),(row,))
         self.assertEqual(pane.selected().name, f'条目{row-1:02}.md')
+
+    def test_rounded_controls_follow_theme_and_focus(self):
+        pane = self.pane
+        for name in ('暖纸', '石墨', '纸白'):
+            self.app.apply_theme(name)
+            self.root.update()
+            palette = self.app.palette
+            self.assertEqual(pane._corner_style[:2], (palette['page'],palette['surface']))
+            self.assertEqual(pane.search_row._corner_style[:2], (palette['surface'],palette['control']))
+            self.app.set_active(self.app.right)
+            self.assertEqual(pane.title._corner_style[1], palette['control'])
+            self.app.set_active(pane)
+            self.assertEqual(pane.title._corner_style[1], palette['primary'])
+            self.assertEqual(len(pane._edges), 4)
+        self.app.views.buttons[1]._edges[0].event_generate('<ButtonRelease-1>')
+        self.root.update()
+        self.assertTrue(pane.shelf.winfo_ismapped())
+        self.app.views.buttons[0].invoke()
+        self.root.update()
+        self.assertTrue(pane.shelf.bar.winfo_ismapped())
+        self.assertFalse(self.app.right.shelf.bar.winfo_ismapped())

@@ -3,6 +3,7 @@ try:
     from PIL import Image, ImageDraw, ImageTk
 except ImportError:
     Image = None
+from soft_edges import corners
 import time
 import tkinter as tk
 from tkinter import font
@@ -25,19 +26,21 @@ class ViewSwitch(tk.Frame):
         self.buttons = []
         for mode, label in enumerate(('清单', '浮览')):
             button = tk.Button(self, text=label, command=lambda value=bool(mode): self.select(value),
-                               relief='flat', bd=0, padx=11, pady=6, cursor='hand2',
+                               relief='flat', bd=0, padx=15, pady=6, cursor='hand2',
                                font=('Microsoft YaHei UI', 9))
-            button.pack(side='left')
+            button.pack(side='left',padx=2,pady=2)
             self.buttons.append(button)
         self.restyle()
 
     def restyle(self):
         p = self.app.palette
+        self.configure(bg=p['surface'])
         for mode, button in enumerate(self.buttons):
             selected = mode == self.floating
-            button.configure(bg='#406461' if selected else '#243e43',
-                             fg='#f2fffc' if selected else '#bcd1cf',
-                             activebackground='#34545a', activeforeground='white')
+            fill = p['primary' if selected else 'surface']
+            button.configure(bg=fill, fg=p['accent' if selected else 'muted'],
+                             activebackground=fill, activeforeground=p['accent'])
+            corners(button, p['surface'], 16)
 
     def select(self, floating):
         self.floating = floating

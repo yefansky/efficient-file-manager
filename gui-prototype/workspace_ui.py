@@ -1,4 +1,5 @@
 """Visual components for the two-pane desktop workspace."""
+from soft_edges import corners, row_end, rounded_image
 import os
 import tkinter as tk
 from pathlib import Path
@@ -11,9 +12,19 @@ except ImportError:
 
 
 def signature(parent):
-    mark = tk.Canvas(parent,width=43,height=32,bg='#1b3035',bd=0,highlightthickness=0)
-    for x, y, color in [(16,2,'#619a99'),(10,5,'#90ccc1'),(4,8,'#faf3da')]:
-        mark.create_polygon(x,y,x+16,y+5,x+16,y+21,x,y+16,fill=color,outline='#1b3035')
+    mark = tk.Canvas(parent,width=38,height=32,bg='#18273a',bd=0,highlightthickness=0)
+    if Image:
+        tile = Image.new('RGBA', (152,128))
+        for x, y, color, angle in [(58,12,'#6ba194',-12),(35,20,'#317972',0),(14,26,'#efb468',12)]:
+            leaf = Image.new('RGBA',(88,96))
+            brush = ImageDraw.Draw(leaf)
+            brush.rounded_rectangle((10,7,76,87),radius=16,fill=color)
+            brush.rounded_rectangle((21,24,54,30),radius=3,fill='#ffffff')
+            tile.alpha_composite(leaf.rotate(angle, resample=Image.BICUBIC), (x,y))
+        mark._image = ImageTk.PhotoImage(tile.resize((38,32),Image.LANCZOS),master=mark)
+        mark.create_image(19,16,image=mark._image)
+    else:
+        mark.create_text(19,16,text='◉',fill='#6ba194')
     return mark
 
 
@@ -154,16 +165,18 @@ def tab_class(base):
                 return
             self.configure(bg=palette['surface'])
             rects = [i for i in self.find_all() if self.type(i) == 'rectangle']
+            self._chip = None
             for rect, tab, box in zip(rects, self._tabs, self._boxes):
                 current = tab['window'] == self._selected
                 x, y, width, height = box
                 self.coords(rect, x+1, y+2, x+width-2, y+height-2)
                 self.itemconfigure(rect, outline='', fill=palette['primary' if current else 'surface'])
-                if current:
-                    self.create_rectangle(x+1,y+height-3,x+width-2,y+height-1,
-                                          fill=palette['accent'], outline='')
-                else:
-                    self.create_line(x+width-1,y+9,x+width-1,y+height-9,fill=palette['page'])
+                if current and Image and width > 6:
+                    self._chip = rounded_image(self, width-4, height-4, 11,
+                                               palette['primary'], palette['surface'])
+                    self.itemconfigure(rect, fill='')
+                    chip = self.create_image(x+2, y+2, anchor='nw',image=self._chip)
+                    self.tag_lower(chip,rect)
     return DirectoryTabs
 
 
@@ -173,11 +186,11 @@ def file_art(master, kind):
     tile = Image.new('RGBA', (80, 80))
     d = ImageDraw.Draw(tile)
     if kind == 'folder':
-        d.rounded_rectangle((4, 13, 38, 34), 6, fill='#cc872e')
-        d.rounded_rectangle((4, 20, 76, 67), 7, fill='#d99b42')
+        d.rounded_rectangle((4, 13, 38, 34), 6, fill='#c48847')
+        d.rounded_rectangle((4, 20, 76, 67), 7, fill='#d8964c')
         d.rounded_rectangle((11, 25, 69, 49), 3, fill='#fff0cc')
-        d.rounded_rectangle((4, 30, 76, 68), 7, fill='#f3b74f')
-        d.line((11, 31, 69, 31), fill='#ffd589', width=2)
+        d.rounded_rectangle((4, 30, 76, 68), 12, fill='#efb56a')
+        d.line((11, 31, 69, 31), fill='#ffdaa0', width=2)
     else:
         color = {'md':'#5082c0', 'csv':'#36977b', 'image':'#9975b5',
                  'code':'#568eb2', 'pdf':'#c15b56'}.get(kind,'#82919c')
@@ -245,6 +258,12 @@ class RowMargins:
             strip.configure(bg=p['field'])
         if not box.size() or not self.left.winfo_manager():
             return
+        start, end = box.yview()
+        if start <= 0 and end >= 1:
+            if self.bar.winfo_manager():
+                self.bar.pack_forget()
+        elif not self.bar.winfo_manager():
+            self.bar.pack(side='right', fill='y', before=self.right)
         first, last = box.nearest(0), box.nearest(box.winfo_height())
         for row in range(first, last+1):
             bounds = box.bbox(row)
@@ -256,7 +275,8 @@ class RowMargins:
             selected = box.selection_includes(row)
             if selected or row == pane.shelf.hover_row:
                 for strip in (self.left,self.right):
-                    strip.create_rectangle(0,y,100,y+height+1,fill=p['selected' if selected else 'hover'],outline='')
+                    row_end(strip, strip is self.right, y, height+1,
+                            p['selected' if selected else 'hover'], p['field'])
             if row == 0:
                 self.left.create_text(21,cy,text='↑',font=('Segoe UI',13),fill=p['muted'])
                 continue
@@ -277,23 +297,27 @@ class RowMargins:
             else:
                 self.left.create_text(21,cy,text='▰' if item.is_dir else '▤',fill=p['accent'])
             label = '文件夹' if item.is_dir else (ext[:8].upper() or '文件')
-            self.right.create_text(75,cy,anchor='e',text=label,font=('Microsoft YaHei UI',9),
+            self.right.create_text(75 if self.bar.winfo_manager() else 65,cy,anchor='e',text=label,font=('Microsoft YaHei UI',9),
                                    fill=p['on_selected' if selected else 'muted'])
 
 def style_tools(app):
     p = app.palette
+    app.toolbar.master.configure(bg=p['surface'])
+    app.toolbar.configure(bg=p['surface'])
+    corners(app.toolbar.master,p['page'],22)
     app.views.restyle()
     for n,button in enumerate(app.views.buttons):
-        decorate(button,(0xe8fd,0xe91b)[n],'#c4e3dd')
+        decorate(button,(0xe8fd,0xe91b)[n],p['accent'])
     for button in app.toolbar.items:
         if not isinstance(button, (tk.Button,tk.Menubutton)):
             continue
         button.configure(bd=0, cursor='hand2', font=('Microsoft YaHei UI',10),
-                         bg='#1b3035', fg='#edf4f3', activebackground='#354e52',
-                         activeforeground='#ffffff', padx=9, pady=8)
+                         bg=p['surface'], fg=p['text'], activebackground=p['surface'],
+                         activeforeground=p['accent'], padx=9, pady=8)
         if hasattr(button,'_tool_icon'):
-            decorate(button,button._tool_icon,'#d9e7e6',button._compact)
+            decorate(button,button._tool_icon,p['muted'],button._compact)
     for pane in (app.left,app.right):
+        corners(pane,p['page'],20,p['surface'])
         pane.shelf.restyle()
         pane.list.configure(highlightthickness=0, selectborderwidth=0)
         pane.heading.button.configure(bg=p['surface'],fg=p['muted'],activebackground=p['control'],activeforeground=p['accent'])
@@ -311,15 +335,22 @@ def style_tools(app):
         pane.path_entry.configure(bg=p['control'])
         pane.path_row.configure(bg=p['control'])
         pane.trail.paint()
-        pane.filter_button.configure(bg=p['primary' if pane.filter_active else 'surface'])
+        pane.filter_button.configure(bg=p['primary' if pane.filter_active else 'control'])
         pane.columns.configure(bg=p['surface'])
+        pane.search_row.configure(bg=p['control'])
+        corners(pane.search_row,p['surface'],16)
+        corners(pane.path_row,p['surface'],15)
+        pane.heading.button.configure(bg=p['control'],padx=14)
+        corners(pane.heading.button,p['surface'],14)
+    corners(app.preview_frame,p['page'],10,p['surface'])
+    corners(app.reading,p['page'],10,p['surface'])
     style=ttk.Style(app.root)
-    style.configure('Rail.TCombobox',background='#2b4449',fieldbackground='#2b4449',
-                    bordercolor='#2b4449',lightcolor='#2b4449',darkcolor='#2b4449',
-                    arrowcolor='#deebe9',arrowsize=12,padding=4)
-    style.map('Rail.TCombobox',fieldbackground=[('readonly','#2b4449')],
-              selectbackground=[('readonly','#2b4449')],foreground=[('readonly','#eaf5f3')],
-              selectforeground=[('readonly','#eaf5f3')])
+    style.configure('Rail.TCombobox',background=p['surface'],fieldbackground=p['surface'],
+                    bordercolor=p['surface'],lightcolor=p['surface'],darkcolor=p['surface'],
+                    arrowcolor=p['muted'],arrowsize=12,padding=4)
+    style.map('Rail.TCombobox',fieldbackground=[('readonly',p['surface'])],
+              selectbackground=[('readonly',p['surface'])],foreground=[('readonly',p['muted'])],
+              selectforeground=[('readonly',p['text'])])
     style.configure('File.TCombobox',background=p['control'],fieldbackground=p['control'],
                     bordercolor=p['control'],lightcolor=p['control'],darkcolor=p['control'],
                     arrowcolor=p['muted'],arrowsize=12,padding=4)
