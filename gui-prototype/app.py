@@ -28,7 +28,7 @@ from html_preview import render_html_preview
 from interactive_html import InteractiveHtmlHost
 from tabular_preview import TabularPreview
 from zoom import ZoomController
-from folder_shelf import FolderShelf
+from folder_shelf import FolderShelf, WorkspaceList, ViewSwitch
 from themes import THEMES, DEFAULT_THEME, BASE_ROLES, load_preference, save_preference
 from vcs_status import scan_directory, STATUS_ICONS
 from shortcut_settings import DEFAULTS, ShortcutDialog, ShortcutError, ShortcutStore, display_shortcuts, relabel_shortcuts, tk_sequences
@@ -234,7 +234,7 @@ class Pane(tk.Frame):
                 error_label.pack_forget()
         self.error_text.trace_add('write', show_error)
         area = tk.Frame(self, bg=PANEL); area.pack(fill='both', expand=True, padx=8)
-        self.list = tk.Listbox(area, bd=0, bg='#111e2d', fg=FG, selectbackground='#24596a', selectforeground='white', activestyle='none', relief='flat', font=('Microsoft YaHei UI', 10), exportselection=False, selectmode='extended')
+        self.list = WorkspaceList(area, bd=0, bg='#111e2d', fg=FG, selectbackground='#24596a', selectforeground='white', activestyle='none', relief='flat', font=('Microsoft YaHei UI', 10), exportselection=False, selectmode='extended')
         bar = ttk.Scrollbar(area, orient='vertical', command=self.list.yview, style='File.Vertical.TScrollbar'); self.list.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); self.list.pack(fill='both', expand=True)
         self.list.bind('<FocusIn>', self.activate); self.list.bind('<Button-1>', self.activate)
         self.list.bind('<Double-Button-1>', self.open_selected); self.list.bind('<Return>', self.open_selected)
@@ -258,7 +258,7 @@ class Pane(tk.Frame):
         self.search.bind('<Down>', lambda e: self.move_match(1)); self.search.bind('<Up>', lambda e: self.move_match(-1))
         self.filter_button = tk.Button(search_row, text='过滤 (Ctrl+S)', command=self.toggle_filter, relief='flat', bg='#263b50', fg=FG)
         self.filter_button.pack(side='right', before=self.search)
-        self.shelf = FolderShelf(self, header, area)
+        self.shelf = FolderShelf(self, area, bar)
         self.navigate(start)
 
     def activate(self, event=None):
@@ -954,6 +954,7 @@ class App:
         self.poll_job = root.after(30, self.poll_results)
         top = FlowRow(root, bg=BG); top.pack(fill='x', padx=10, pady=(7, 4))
         self.toolbar = top
+        self.views = top.add(ViewSwitch(top, self))
         self.comparison_status = tk.StringVar(value='比较：未选择')
         self.mode_button = tk.Button(top, text='单栏预览 (F3)', command=self.mode_button_action, bg='#24596a', fg=FG, relief='flat', padx=9, pady=4)
         top.add(self.mode_button)
@@ -1919,6 +1920,7 @@ class App:
         self.root.option_add('*TCombobox*Listbox.selectBackground', self.palette['selected'])
         self.root.option_add('*TCombobox*Listbox.selectForeground', self.palette['on_selected'])
         self.apply_workspace_colors(self.root)
+        self.views.restyle()
         for button in self.toolbar.items:
             if isinstance(button, (tk.Button, tk.Menubutton)):
                 emphasized = button is self.mode_button
@@ -1933,8 +1935,7 @@ class App:
                                 highlightcolor=self.palette['border'])
             for button in pane.title.master.items + [pane.filter_button]:
                 if isinstance(button, (tk.Button, tk.Menubutton)):
-                    if button is not pane.shelf.toggle_button:
-                        button.configure(bg=self.palette['surface'], padx=8)
+                    button.configure(bg=self.palette['surface'], padx=8)
                     button.configure(bd=0, cursor='hand2', font=('Microsoft YaHei UI', 9),
                                      activebackground=self.palette['hover'],
                                      activeforeground=self.palette['text'], pady=5)
@@ -2126,8 +2127,8 @@ class App:
         pane = self.active
         class Position: pass
         pos = Position()
-        pos.x_root = pane.list.winfo_rootx() + 20
-        pos.y_root = pane.list.winfo_rooty() + 20
+        pos.x_root = pane.list.master.winfo_rootx() + 20
+        pos.y_root = pane.list.master.winfo_rooty() + 20
         self.show_context_menu(pane, pane.selected(), pos)
         return 'break'
 

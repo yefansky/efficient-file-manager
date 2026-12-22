@@ -43,12 +43,12 @@ class ShelfTests(unittest.TestCase):
         pane.visible_indices = [next(i for i,e in enumerate(pane.entries) if e.name == name)
                                 for name in ('file.txt', 'gamma', 'beta')]
         pane.render_entries()
-        self.assertEqual(shelf.rows, [2, 3])
-        shelf.cards = [(1, 200, 65, 40, 25)]
+        self.assertEqual(list(shelf.rows), [1, 2, 3])
+        shelf.cards = [(2, 200, 65, 40, 25)]
         event = SimpleNamespace(x=200, y=65)
         shelf.click(event)
         self.assertEqual(pane.selected().name, 'beta')
-        self.assertEqual(shelf.target, 1)
+        self.assertEqual(shelf.target, 2)
         shelf.open_card(event)
         pump(self.root, lambda: pane.current_path == self.base/'beta')
         self.assertFalse(shelf.rows)
@@ -59,7 +59,7 @@ class ShelfTests(unittest.TestCase):
 
     def test_pending_navigation_and_tab_reset(self):
         pane, shelf = self.pane, self.shelf
-        shelf.cards = [(1, 200, 65, 40, 25)]
+        shelf.cards = [(2, 200, 65, 40, 25)]
         before = pane.list.curselection()
         pane.nav_pending = True
         shelf.click(SimpleNamespace(x=200, y=65))
@@ -68,4 +68,31 @@ class ShelfTests(unittest.TestCase):
         pane.load_tab(0)
         self.assertFalse(shelf.rows)
         pump(self.root, lambda: pane.current_path == self.base)
-        self.assertEqual(len(shelf.rows), 4)
+        self.assertEqual(len(shelf.rows), 5)
+
+    def test_views_replace_each_other_and_preserve_selection(self):
+        for pane in (self.app.left, self.app.right):
+            pane.list.selection_clear(0, 'end')
+            pane.list.selection_set(5)
+        for floating in (True, False, True, False):
+            self.app.views.select(floating)
+            for pane in (self.app.left, self.app.right):
+                self.assertEqual(bool(pane.shelf.winfo_manager()), floating)
+                self.assertEqual(bool(pane.list.winfo_manager()), not floating)
+                self.assertEqual(bool(pane.shelf.bar.winfo_manager()), not floating)
+                self.assertEqual(pane.selected().name, 'file.txt')
+                self.assertEqual(pane.shelf.entry(pane.shelf.target).name, 'file.txt')
+
+    def test_file_activation_and_range_in_floating_view(self):
+        from unittest.mock import patch
+        self.app.views.select(True)
+        shelf = self.shelf
+        shelf.choose(1)
+        shelf.key(SimpleNamespace(keysym="Right", state=1))
+        self.assertEqual(self.pane.list.curselection(), (2, 3))
+        shelf.key(SimpleNamespace(keysym="End", state=0))
+        with patch.object(self.app, "open_file") as open_file:
+            shelf.enter(SimpleNamespace(keysym="Return"))
+            open_file.assert_called_once_with(self.base / "file.txt")
+        self.app.views.select(False)
+        self.assertEqual(self.pane.list.curselection(), (5,))

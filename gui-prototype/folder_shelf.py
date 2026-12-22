@@ -1,4 +1,4 @@
-"""A bounded, non-modal folder browser over the pane's visible rows."""
+"""Mutually exclusive views sharing the pane selection and file operations."""
 try:
     from PIL import Image, ImageDraw, ImageTk
 except ImportError:
@@ -8,27 +8,70 @@ import tkinter as tk
 from tkinter import font
 
 
-def blend(a, b, amount):
-    return '#' + ''.join(f'{round(int(a[i:i+2],16)*(1-amount)+int(b[i:i+2],16)*amount):02x}'
-                         for i in (1, 3, 5))
+class WorkspaceList(tk.Listbox):
+    """Route focus requests from tabs, preview and navigation to the visible view."""
+    def focus_set(self):
+        shelf = getattr(self.master.master, 'shelf', None)
+        if shelf is not None and shelf.enabled:
+            return shelf.focus_set()
+        return super().focus_set()
+
+
+class ViewSwitch(tk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent, bd=0)
+        self.app = app
+        self.floating = False
+        self.buttons = []
+        for mode, label in enumerate(('清单', '浮览')):
+            button = tk.Button(self, text=label, command=lambda value=bool(mode): self.select(value),
+                               relief='flat', bd=0, padx=11, pady=6, cursor='hand2',
+                               font=('Microsoft YaHei UI', 9))
+            button.pack(side='left')
+            self.buttons.append(button)
+        self.restyle()
+
+    def restyle(self):
+        p = self.app.palette
+        for mode, button in enumerate(self.buttons):
+            selected = mode == self.floating
+            button.configure(bg=p['selected' if selected else 'control'],
+                             fg=p['on_selected' if selected else 'muted'],
+                             activebackground=p['hover'], activeforeground=p['text'])
+
+    def select(self, floating):
+        self.floating = floating
+        self.restyle()
+        for pane in (self.app.left, self.app.right):
+            pane.shelf.show(floating)
+        self.app.active.list.focus_set()
 
 
 class FolderShelf(tk.Canvas):
-    def __init__(self, pane, header, area):
-        super().__init__(pane, height=152, highlightthickness=0, bd=0)
+    def __init__(self, pane, area, bar):
+        super().__init__(area, width=1, height=1, highlightthickness=0, bd=0, takefocus=True)
         self.pane, self.area = pane, area
         self.faces = [font.Font(self, family='Microsoft YaHei UI', size=-size, weight=weight)
                       for size, weight in [(12, 'normal'), (14, 'bold')]]
         self.sprites = {}
-        self.enabled = pane.side == '左'
-        self.rows, self.positions = [], {}
+        self.enabled = False
+        self.bar = bar
+        self.rows = range(0)
         self.target = self.position = 0
         self.offset = 0
         self.weights = {0: 1.0}
         self.job = self.hover_row = self.last_click = None
         self.cards = []
-        self.toggle_button = header.add(tk.Button(header, text='浮览', relief='flat',
-                                                  command=self.toggle, padx=9))
+        self.labels = []
+        self.title_face = font.Font(self, family='Microsoft YaHei UI', size=-21, weight='bold')
+        self.bind('<FocusIn>', pane.activate)
+        self.bind('<KeyPress>', self.key)
+        self.bind('<Return>', self.enter)
+        self.bind('<BackSpace>', pane.on_list_backspace)
+        self.bind('<Button-3>', self.context)
+        for sequence, action in (('<Control-c>', 'copy'), ('<Control-x>', 'cut'),
+                                 ('<Control-v>', 'paste'), ('<Delete>', 'recycle'), ('<Shift-Delete>', 'delete')):
+            self.bind(sequence, lambda event, a=action: pane.app.daily_file_action(pane, a))
         self.bind('<Configure>', self.draw)
         self.bind('<Map>', self.draw)
         self.bind('<MouseWheel>', self.wheel)
@@ -38,19 +81,12 @@ class FolderShelf(tk.Canvas):
         self.bind('<Leave>', lambda e: self.config(cursor=''))
         pane.list.bind('<Motion>', self.highlight, add='+')
         pane.list.bind('<Leave>', self.clear_hover, add='+')
-        area.bind('<Configure>', self.layout, add='+')
         self.restyle()
 
     def restyle(self):
         self.clear_hover()
-        p = self.pane.app.palette
         self.sprites.clear()
-        self.config(bg=p['field'])
-        self.toggle_button.config(disabledforeground=p['muted'],
-                                  fg=p['accent'] if self.enabled else p['text'],
-                                  bg=p['primary'] if self.enabled else p['control'],
-                                  activebackground=p['hover'], activeforeground=p['text'])
-        self.layout()
+        self.config(bg='#f5f2eb' if self.pane.app.theme_name == '暖纸' else '#f3f3ef')
         self.draw()
 
     def clear_hover(self, event=None):
@@ -70,41 +106,35 @@ class FolderShelf(tk.Canvas):
                 box.itemconfigure(row, background=self.pane.app.palette['hover'])
                 self.hover_row = row
 
-    def toggle(self):
-        self.enabled = not self.enabled
-        self.restyle()
-        self.pane.activate()
-        self.pane.list.focus_set()
-
-    def layout(self, event=None):
-        # Keep the list usable even after tabs wrap or text is enlarged.
-        space = self.area.winfo_height() + (self.winfo_height()+4 if self.winfo_manager() else 0)
-        visible = self.enabled and self.rows and space >= 280
-        label = ('收起浮览' if visible else '浮览 · 暂收') if self.enabled else '展开浮览'
-        if not self.rows:
-            label = '无子目录'
-        if self.toggle_button['text'] != label:
-            self.toggle_button.config(text=label, state='normal' if self.rows else 'disabled')
-        if visible:
-            if not self.winfo_manager():
-                self.pack(before=self.area, fill='x', padx=8, pady=(0, 4))
-        elif self.winfo_manager():
+    def show(self, enabled):
+        if enabled == self.enabled:
+            return
+        self.enabled = enabled
+        box = self.pane.list
+        if enabled:
+            self.clear_hover()
+            box.pack_forget()
+            self.bar.pack_forget()
+            self.pack(fill='both', expand=True)
+            self.sync()
+        else:
             self.stop()
-            self.position = self.target
+            self.weights = {self.target: 1.0}
+            self.offset = max(self.target-6, min(self.target, round(self.offset)))
             self.pack_forget()
+            self.bar.pack(side='right', fill='y')
+            box.pack(fill='both', expand=True)
+            if box.curselection():
+                box.see(box.curselection()[0])
 
     def reset(self):
         self.stop()
         self.last_click = self.hover_row = None
-        self.rows = [row for row, idx in enumerate(self.pane.visible_indices, 1)
-                     if self.pane.entries[idx].is_dir]
-        self.positions = {row: i for i, row in enumerate(self.rows)}
+        self.rows = range(1, len(self.pane.visible_indices)+1)
         self.target = self.position = 0
         self.offset = 0
         self.weights = {0: 1.0}
         self.sync()
-        self.layout()
-        self.draw()
 
     def sync(self):
         box = self.pane.list
@@ -112,8 +142,12 @@ class FolderShelf(tk.Canvas):
         row = box.index('active')
         if rows and row not in rows:
             row = rows[0]
-        if rows and row in self.positions:
-            self.move_to(self.positions[row])
+        if rows and row in self.rows:
+            if self.target != row-1:
+                self.move_to(row-1)
+                return
+        if self.enabled:
+            self.draw()
 
     def destroy(self):
         # Release Tcl resources on the GUI thread, before interpreter teardown.
@@ -121,6 +155,7 @@ class FolderShelf(tk.Canvas):
         self.delete('all')
         self.sprites.clear()
         self.faces.clear()
+        self.title_face = None
         super().destroy()
 
     def stop(self):
@@ -158,10 +193,21 @@ class FolderShelf(tk.Canvas):
     def wheel(self, event):
         if event.state & 4:
             return
-        self.move_to(self.target + (-1 if event.delta > 0 else 1))
+        if not self.rows or self.pane.nav_pending or self.pane.search_pending:
+            return 'break'
+        self.pane.activate()
+        self.focus_set()
+        target = max(0,min(len(self.rows)-1,self.target + (-1 if event.delta > 0 else 1)))
+        if len(self.pane.list.curselection()) <= 1:
+            self.choose(target)
+        else:
+            self.move_to(target)
         return 'break'
 
     def hit(self, event):
+        for i, x, y, right in reversed(self.labels):
+            if x <= event.x <= right and y <= event.y <= y+17:
+                return i
         for i, x, y, a, h in reversed(self.cards):
             if abs(event.x-x) <= a+2 and abs(event.y-y-.50*(event.x-x)) <= h+2:
                 return i
@@ -177,16 +223,56 @@ class FolderShelf(tk.Canvas):
         if i is None or pane.nav_pending or pane.search_pending:
             return
         self.last_click = i
+        self.choose(i, getattr(event, 'state', 0))
+
+    def choose(self, index, state=0):
+        pane = self.pane
         pane.activate()
         box = pane.list
-        row = self.rows[i]
+        row = self.rows[index]
         box.focus_set()
-        box.selection_clear(0, 'end')
-        box.selection_set(row)
-        box.selection_anchor(row)
+        if state & 1:
+            anchor = max(1, box.index('anchor'))
+            box.selection_clear(0, 'end')
+            box.selection_set(min(anchor,row), max(anchor,row))
+        elif state & 4 and box.selection_includes(row):
+            box.selection_clear(row)
+        else:
+            if not state & 4:
+                box.selection_clear(0, 'end')
+            box.selection_set(row)
+            box.selection_anchor(row)
         box.activate(row)
-        box.see(row)
         pane.selection_changed()
+
+    def key(self, event):
+        if event.keysym in ('Left', 'Right', 'Up', 'Down', 'Home', 'End', 'Prior', 'Next'):
+            if self.rows and not self.pane.nav_pending and not self.pane.search_pending:
+                last = len(self.rows)-1
+                delta = {'Left':-1, 'Right':1, 'Up':-1, 'Down':1, 'Home':-self.target,
+                         'End':last-self.target, 'Prior':-7, 'Next':7}[event.keysym]
+                self.choose(max(0, min(last, self.target+delta)), event.state & 1)
+            return 'break'
+        return self.pane.on_list_key(event)
+
+    def enter(self, event):
+        if self.rows and not self.pane.nav_pending and not self.pane.search_pending:
+            self.choose(self.target)
+            return self.pane.open_selected(event)
+        return 'break'
+
+    def context(self, event):
+        if self.pane.nav_pending or self.pane.search_pending:
+            return 'break'
+        i = self.hit(event)
+        self.pane.activate()
+        if i is not None and not self.pane.list.selection_includes(self.rows[i]):
+            self.choose(i)
+        self.pane.app.show_context_menu(self.pane, self.entry(i) if i is not None else None, event)
+        return 'break'
+
+    def entry(self, index):
+        return self.pane.entries[self.pane.visible_indices[index]]
 
     def open_card(self, event):
         # The card can travel between the two presses.
@@ -198,57 +284,97 @@ class FolderShelf(tk.Canvas):
             self.click(event)
         self.last_click = None
 
+    @staticmethod
+    def fit(name, face, width):
+        if face.measure(name) <= width:
+            return name
+        limit = min(60, len(name)//2)
+        while limit and face.measure(name[:limit]+'…'+name[-limit:]) > width:
+            limit -= 1
+        return name[:limit]+'…'+name[-limit:] if limit else '…'
+
     def draw(self, event=None):
         self.cards.clear()
+        self.labels.clear()
         self.delete('all')
-        w = self.winfo_width()
-        if not self.rows or w < 10:
+        w, h = self.winfo_width(), self.winfo_height()
+        if not self.enabled or min(w,h) < 10:
             return
-        p = self.pane.app.palette
+        ink, muted = '#252b32', '#555e64'
         count = len(self.rows)
-        name = self.pane.entries[self.pane.visible_indices[self.rows[self.target]-1]].name
-        side = min(200, int(w*.32))
-        tint = (p['link'], p['accent'], p['code'], p['accent'], p['link'], p['code'])
-        color = tint[self.target % len(tint)]
-        self.create_text(16, 30, anchor='w', text=f'目录    {self.target+1:02}  /  {count:02}',
-                         fill=color, font=self.faces[0])
-        title = name
-        if self.faces[1].measure(title) > side-24:
-            title = name[:20]
-            while title and self.faces[1].measure(title+'…') > side-24:
-                title = title[:-1]
-            title += '…'
-        self.create_text(16, 65, anchor='w', text=title, fill=p['text'], font=self.faces[1])
-        self.create_rectangle(16, 85, 44, 87, fill=color, outline='')
-        self.create_text(16, 117, anchor='w', text='滚轮翻看  ·  双击进入' if side>=144 else '双击进入',
-                         fill=p['muted'], font=self.faces[0])
-        pitch = max(1, min(48, (w-side-16)/7.7))
+        if not count:
+            label = '没有匹配项' if self.pane.filter_active else '此目录为空'
+            if self.pane.nav_pending or self.pane.path_error:
+                label = '正在读取…' if self.pane.nav_pending else '无法读取目录'
+            self.create_text(w/2,h/2,text=label,fill=muted,font=self.faces[1])
+            return
+        item = self.entry(self.target)
+        selected = self.pane.list.curselection()
+        colors = ('#254186','#3357ac','#da9118','#dfb22a','#ab3444','#387d89','#139995')
+        def marker(i):
+            return colors[i % len(colors)] if self.entry(i).is_dir else '#456a78'
+        kind = '文件夹' if item.is_dir else (item.path.suffix[1:10].upper() or '文件')
+        small = h < 260
+        if not small:
+            detail = f'已选 {len(selected)} 项' if len(selected)>1 else kind
+            self.create_text(22, 24, anchor='w', text=detail, fill=muted, font=self.faces[0])
+            self.create_text(w-22,24,anchor='e', text=f'{self.target+1:02}  /  {count:02}',
+                             fill=muted, font=('Consolas', -13))
+        face = self.faces[1] if small else self.title_face
+        self.create_text(w/2,h-(18 if small else 62), text=self.fit(item.name,face,w-28),
+                         fill=ink, font=face)
+        if not small:
+            self.create_text(w/2,h-27, text='←  →  浏览     ·     双击打开     ·     退格返回',
+                             fill=muted, font=self.faces[0])
+        available = h-(40 if small else 125)
+        pitch = max(4,min(100,(w-28)/8.8,available/5.2 if not small else available/3.95))
         span = min(count-1, 6)
-        center = (w+side)/2
+        center = (h-38)/2
         first = int(self.offset)
-        visible = range(first, min(count, first+7+int(self.offset>first)))
-        # Draw the far end first. Each sheet has the same fixed projection.
-        for i in sorted(visible, key=lambda j: (self.weights.get(j, 0), -j)):
-            f = self.weights.get(i, 0)
+        visible = range(first,min(count,first+7+int(self.offset>first)))
+        for i in sorted(visible,key=lambda j:(self.weights.get(j,0),-j)):
+            f = self.weights.get(i,0)
             slot = i-self.offset-span/2
-            x = center + slot*pitch + f*5
-            y = 75 - slot*(8-4*f) + f*3
-            a = pitch*(.52+.29*f)
-            h = a*1.03
-            self.cards.append((i,x,y,a,h))
-            edge = tint[i % len(tint)]
-            self.sheet(x, y, a, h, edge, f, p)
-            if f>.55 or pitch>=40:
-                self.create_text(x+.17*a, y+.05*a, text=f'{i+1:02}', fill=p['text'],
-                                 font=('Consolas', -max(10,round(a*.40)), 'bold'))
-            if f>.55:
-                self.create_rectangle(x+a, y+h+.5*a-2, x+a+min(24,w-x-a-4), y+h+.5*a,
-                                      fill=edge, outline='')
+            x = w/2 + slot*pitch + f*.07*pitch
+            y = center - slot*pitch*(.34-.15*f) + .06*pitch*f
+            a = pitch*(.58+.33*f)
+            half = a*1.03
+            self.cards.append((i,x,y,a,half))
+            entry = self.entry(i)
+            color = marker(i)
+            self.sheet(x,y,a,half,color,f,entry.is_dir)
+            if a>=19:
+                label = f'{i+1:02}' if entry.is_dir else (entry.path.suffix[1:5].upper() or 'FILE')
+                self.create_text(x+.05*a,y+.06*a,text=label,fill='#ffffff',
+                                 font=('Consolas',-max(9,round(a*.32)),'bold'))
+            if len(selected)>1 and self.rows[i] in selected:
+                self.create_text(x-.53*a,y+.32*a,text='✓',fill='white',font=self.faces[1])
+            if f>.55 and (pitch<50 or small):
+                length = min(w-5-x-a, max(8, .62*a))
+                self.create_rectangle(x+a,y+half+.5*a-3,x+a+length,y+half+.5*a,
+                                      fill=color,outline='')
 
-    def sheet(self, x, y, a, h, tint, focus, p):
+        # Leave a clear band below the sheets for names. A common slope
+        # keeps labels parallel even when the selected sheet comes forward.
+        if pitch >= 50 and not small:
+            for i,x,y,a,half in self.cards:
+                slot = i-self.offset-span/2
+                left = w/2 + (slot-.39)*pitch
+                top = center + (1.66-.27*slot)*pitch
+                width = .90*pitch
+                name = self.entry(i).name
+                text = self.fit(name,self.faces[0],width-4)
+                if not self.entry(i).is_dir and text != name:
+                    text = name[:2]+'…'
+                fill = marker(i)
+                fg = '#25242b' if fill in ('#da9118','#dfb22a','#139995') else 'white'
+                self.create_rectangle(left,top,left+width,top+17,outline='',fill=fill)
+                self.create_text(left+width/2,top+8,text=text,fill=fg,font=self.faces[0])
+                self.labels.append((i,left,top,left+width))
+
+    def sheet(self, x, y, a, h, tint, focus, folder):
         # Rasterize at 3x for clean, translucent edges. Only scale and translate.
-        bg, ink = p['field'], p['text']
-        key = (round(a), tint, round(focus*10))
+        key = (round(a), tint, round(focus*10), folder)
         if key in self.sprites:
             self.create_image(x, y, image=self.sprites[key])
             return
@@ -266,16 +392,19 @@ class FolderShelf(tk.Canvas):
             else:
                 self.create_polygon([(x+u,y+v) for u,v in uv], fill=color, outline=stroke or '')
 
-        face = blend(bg,ink,.13+.04*focus)
-        rim = blend(bg,tint,.46+.50*focus)
-        plane([(-1,-.93),(-.92,-1),(.75,-1),(1,-.81),(1,1),(-1,1)],
-              face, 190, rim)
-        plane([(-.99,-.92),(-.91,-.98),(.73,-.98),(.98,-.79),(.98,-.30),(-.99,.18)],
-              blend(bg,ink,.21), 160)
-        plane([(-.99,.15),(.98,-.33),(.98,-.26),(-.99,.22)], blend(bg,ink,.24), 180)
-        plane([(.65,.49),(.91,.49),(.91,.92),(.65,.92)], tint)
-        plane([(-.74,-.63),(.36,-.63),(.36,-.58),(-.74,-.58)], rim)
-        plane([(-.74,-.48),(-.11,-.48),(-.11,-.44),(-.74,-.44)], rim)
+        face = '#35363e' if folder else '#526471'
+        rim = '#55555c' if folder else '#687882'
+        alpha = int(174 + 55*focus)
+        contour = [(-1,-.93),(-.92,-1),(.59,-1),(1,-.65),(1,1),(-1,1)]
+        plane(contour,face,alpha,rim)
+        if folder:
+            plane([(-.99,-.92),(-.91,-.98),(.58,-.98),(.98,-.64),(.98,-.47),(-.99,-.47)],
+                  '#46454c',alpha-52)
+        else:
+            plane([(.59,-1),(.59,-.65),(1,-.65)],'#e0e7e7',230)
+        plane([(.62,.45),(.95,.45),(.95,.94),(.62,.94)],tint)
+        for y0,length in [(-.37,.65),(-.24,.31)]:
+            plane([(-.65,y0),(length,y0),(length,y0+.04),(-.65,y0+.04)],'#f6f5ef',165)
         if Image:
             sprite = ImageTk.PhotoImage(tile.resize((size,size),Image.LANCZOS), master=self)
             if len(self.sprites)>=96:
