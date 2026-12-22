@@ -10,11 +10,38 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from PIL import Image
-from mermaid_render import MermaidCancelled, MermaidError, render_mermaid
+from mermaid_render import (MermaidCancelled, MermaidError, locate_mermaid_js,
+                            render_mermaid, _is_trusted_mermaid_js)
 
 ROOT = Path(os.environ['PROTOTYPE_TEST_ROOT']).resolve()
 
 class MermaidTests(unittest.TestCase):
+    def test_locate_installed_preview_enhanced_bundle(self):
+        path = locate_mermaid_js()
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.name, 'mermaid.min.js')
+        self.assertTrue(_is_trusted_mermaid_js(path))
+        self.assertGreater(path.stat().st_size, 100_000)
+
+    def test_locate_prefers_newest_trusted_bundle_and_rejects_outsiders(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            base = Path(folder)
+            older = base / 'vscode' / 'shd101wyy.markdown-preview-enhanced-0.8.40' / 'crossnote' / 'dependencies' / 'mermaid'
+            newer = base / 'cursor' / 'shd101wyy.markdown-preview-enhanced-0.8.44-universal' / 'crossnote' / 'dependencies' / 'mermaid'
+            outsider = base / 'other' / 'mermaid.min.js'
+            for directory in (older, newer, outsider.parent):
+                directory.mkdir(parents=True)
+            for directory in (older, newer):
+                (directory / 'mermaid.min.js').write_bytes(b'mermaid' + b'x' * 100_000)
+            outsider.write_bytes(b'mermaid-outsider')
+            os.utime(older / 'mermaid.min.js', (1_700_000_000, 1_700_000_000))
+            os.utime(newer / 'mermaid.min.js', (1_800_000_000, 1_800_000_000))
+            chosen = locate_mermaid_js([base / 'vscode', base / 'cursor'])
+            self.assertEqual(chosen, newer / 'mermaid.min.js')
+            self.assertFalse(_is_trusted_mermaid_js(outsider, [base / 'vscode', base / 'cursor']))
+            with self.assertRaises(MermaidError):
+                locate_mermaid_js([base / 'missing'])
+
     def test_real_flowchart_and_sequence(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
             for src in ('flowchart LR\n A[开始] --> B[完成]',

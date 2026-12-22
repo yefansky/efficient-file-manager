@@ -1,11 +1,10 @@
-"""Render a bounded Mermaid diagram offline using a trusted, pinned local asset.
+"""Render a bounded Mermaid diagram offline using a trusted local asset.
 
 The document is passed as data to Mermaid, not inserted as JavaScript. Chrome is
 run in an isolated G-drive temporary profile. This is not a general browser.
 """
 from __future__ import annotations
 import base64
-import hashlib
 import json
 import os
 import re
@@ -15,8 +14,12 @@ import sys
 import tempfile
 import time
 
-MERMAID_JS = Path(r'C:\Users\yefan1\.vscode\extensions\shd101wyy.markdown-preview-enhanced-0.8.40\crossnote\dependencies\mermaid\mermaid.min.js')
-MERMAID_SHA256 = '28fca7ae6ebc7ed7bb63bde63136a74bfef14f296a57e403657eeb8b32836073'
+# Markdown Preview Enhanced stores Mermaid here; the version suffix changes
+# whenever the editor updates the extension, so the path cannot be pinned.
+MERMAID_RELATIVE = Path('crossnote') / 'dependencies' / 'mermaid' / 'mermaid.min.js'
+MERMAID_EXTENSION_PREFIX = 'shd101wyy.markdown-preview-enhanced-'
+MIN_SCRIPT_BYTES = 100_000
+MAX_SCRIPT_BYTES = 20 * 1024 * 1024
 CHROME = Path(r'C:\Program Files\Google\Chrome\Application\chrome.exe')
 TEMP_ROOT = Path(r'G:\private_brain\私人文件夹\mission\2026-11-26-我的私有文件管理器\tasks\2026-11-27-图形原型实施与验证\测试临时\vfs\tmp')
 MAX_SOURCE_BYTES = 20000
@@ -28,6 +31,62 @@ class MermaidError(RuntimeError):
 
 class MermaidCancelled(MermaidError):
     """The caller no longer needs this diagram."""
+
+
+def mermaid_search_roots():
+    home = Path.home()
+    return (
+        home / '.vscode' / 'extensions',
+        home / '.cursor' / 'extensions',
+    )
+
+
+def _is_trusted_mermaid_js(path: Path, search_roots=None) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    if resolved.name != 'mermaid.min.js' or not resolved.is_file():
+        return False
+    relative = MERMAID_RELATIVE.as_posix()
+    if not resolved.as_posix().replace('\\', '/').endswith(relative):
+        return False
+    roots = tuple(Path(root) for root in (search_roots or mermaid_search_roots()))
+    for root in roots:
+        try:
+            relative_to_root = resolved.relative_to(root.resolve())
+        except (OSError, ValueError):
+            continue
+        parts = relative_to_root.parts
+        if parts and parts[0].startswith(MERMAID_EXTENSION_PREFIX):
+            return True
+    return False
+
+
+def locate_mermaid_js(search_roots=None) -> Path:
+    """Return the newest trusted local Mermaid bundle, or raise MermaidError."""
+    roots = tuple(Path(root) for root in (search_roots or mermaid_search_roots()))
+    found = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for folder in root.glob(MERMAID_EXTENSION_PREFIX + '*'):
+            candidate = folder / MERMAID_RELATIVE
+            if _is_trusted_mermaid_js(candidate, roots):
+                found.append(candidate)
+    if not found:
+        raise MermaidError('缺少本机 Mermaid 资源或 Chrome，无法离线渲染')
+    found.sort(key=lambda item: item.stat().st_mtime, reverse=True)
+    return found[0]
+
+
+def _read_mermaid_script(path: Path) -> bytes:
+    if not _is_trusted_mermaid_js(path):
+        raise MermaidError('本机 Mermaid 资源路径不受信任，拒绝执行')
+    script = path.read_bytes()
+    if not (MIN_SCRIPT_BYTES <= len(script) <= MAX_SCRIPT_BYTES) or b'mermaid' not in script:
+        raise MermaidError('本机 Mermaid 资源无效，拒绝执行')
+    return script
 
 
 class _TemporaryProfile(tempfile.TemporaryDirectory):
@@ -68,9 +127,7 @@ def _worker():
     from playwright.sync_api import sync_playwright
     wire = json.loads(sys.stdin.buffer.read(MAX_SOURCE_BYTES * 3).decode('utf-8'))
     source = wire['source']
-    script = MERMAID_JS.read_bytes()
-    if hashlib.sha256(script).hexdigest() != MERMAID_SHA256:
-        raise MermaidError('本机 Mermaid 资源版本已变化，拒绝执行；请重新核验')
+    script = _read_mermaid_script(Path(wire['mermaid_js']))
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=str(CHROME), headless=True,
                                      args=['--disable-background-networking', '--disable-breakpad', '--disable-crash-reporter', '--no-first-run'])
@@ -121,7 +178,8 @@ def render_mermaid(source: str, *, temp_root: Path | str = TEMP_ROOT, timeout: f
             or re.search(r'(?im)^\s*click\s+', source)
             or re.search(r'(?i)<\s*/?\s*(?:script|img|iframe|object|svg|style|link)\b|javascript\s*:', source)):
         raise MermaidError('图中包含配置指令、点击动作或不安全 HTML，已停止预览')
-    if not MERMAID_JS.is_file() or not CHROME.is_file():
+    mermaid_js = locate_mermaid_js()
+    if not mermaid_js.is_file() or not CHROME.is_file():
         raise MermaidError('缺少本机 Mermaid 资源或 Chrome，无法离线渲染')
     root = Path(temp_root).resolve()
     if root.drive.upper() != 'G:':
@@ -133,7 +191,8 @@ def render_mermaid(source: str, *, temp_root: Path | str = TEMP_ROOT, timeout: f
         env = os.environ.copy()
         env.pop('YAZI_GUI_API_TOKEN', None); env.pop('YAZI_GUI_API_PORT', None)
         env.update(TEMP=tmp, TMP=tmp, PYTHONDONTWRITEBYTECODE='1')
-        wire = json.dumps({'source': source}, ensure_ascii=False).encode('utf-8')
+        wire = json.dumps({'source': source, 'mermaid_js': str(mermaid_js.resolve())},
+                          ensure_ascii=False).encode('utf-8')
         if cancelled is not None and cancelled():
             raise MermaidCancelled('Mermaid 预览已取消')
         child = subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), '--worker'],
