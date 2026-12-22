@@ -1,5 +1,4 @@
 """A bounded, non-modal folder browser over the pane's visible rows."""
-import math
 try:
     from PIL import Image, ImageDraw, ImageTk
 except ImportError:
@@ -24,6 +23,8 @@ class FolderShelf(tk.Canvas):
         self.enabled = pane.side == '左'
         self.rows, self.positions = [], {}
         self.target = self.position = 0
+        self.offset = 0
+        self.weights = {0: 1.0}
         self.job = self.hover_row = self.last_click = None
         self.cards = []
         self.toggle_button = header.add(tk.Button(header, text='浮览', relief='flat',
@@ -99,6 +100,8 @@ class FolderShelf(tk.Canvas):
                      if self.pane.entries[idx].is_dir]
         self.positions = {row: i for i, row in enumerate(self.rows)}
         self.target = self.position = 0
+        self.offset = 0
+        self.weights = {0: 1.0}
         self.sync()
         self.layout()
         self.draw()
@@ -131,20 +134,25 @@ class FolderShelf(tk.Canvas):
             return
         self.stop()
         self.target = index
-        if not self.winfo_ismapped():
-            self.position = index
-            self.draw()
-            return
+        # The rack stays put until the cursor crosses a visible end.
+        origin = self.offset
+        end = max(index-6, min(index, round(origin)))
+        previous = self.weights.copy()
+        previous.setdefault(index, 0.0)
         start = time.monotonic()
-        origin = max(index-3, min(index+3, self.position))
 
         def step():
             self.job = None
-            t = min(1, (time.monotonic()-start)/.265)
-            self.position = index + (origin-index)*(1-t)**3
+            t = min(1, (time.monotonic()-start)/.22) if self.winfo_ismapped() else 1
+            progress = t*t*(3-2*t)
+            self.offset = origin + (end-origin)*progress
+            self.weights = {i: v*(1-progress) for i,v in previous.items()
+                            if i != index and v*(1-progress) > .001}
+            self.weights[index] = previous[index]+(1-previous[index])*progress
+            self.position = max(self.weights, key=self.weights.get)
             self.draw()
             if t < 1:
-                self.job = self.after(16, step)
+                self.job = self.after(15, step)
         step()
 
     def wheel(self, event):
@@ -155,9 +163,7 @@ class FolderShelf(tk.Canvas):
 
     def hit(self, event):
         for i, x, y, a, h in reversed(self.cards):
-            if abs(event.x-x) <= a+3 and abs(event.y-y) <= h+8:
-                return i
-            if abs(event.x-x) <= a+4 and abs(event.y-131) <= 10:
+            if abs(event.x-x) <= a+2 and abs(event.y-y-.50*(event.x-x)) <= h+2:
                 return i
         return None
 
@@ -199,79 +205,80 @@ class FolderShelf(tk.Canvas):
         if not self.rows or w < 10:
             return
         p = self.pane.app.palette
-        ink, bg, accent = p['text'], p['field'], p['accent']
-        pitch = min(104, w*.18)
-        mid = w/2
-        # Let the first and last folders occupy the outer slots.
-        if len(self.rows) >= 5:
-            mid += pitch * (max(0, 2-(len(self.rows)-1-self.position)) - max(0, 2-self.position)) * .78
-        self.create_text(13, 15, anchor='w', text=f'目录    {self.target+1:02} / {len(self.rows):02}',
-                         fill=p['muted'], font=('Microsoft YaHei UI', -12))
-        self.create_text(w-13, 15, anchor='e', text='滚轮翻看   ·   双击进入', fill=p['muted'],
-                         font=('Microsoft YaHei UI', -12))
-        near = round(self.position)
-        indices = range(max(0, near-5), min(len(self.rows), near+6))
-        for i in sorted(indices, key=lambda k: -abs(k-self.position)):
-            d = i-self.position
-            depth = abs(d)
-            lift = max(0, 1-depth)
-            x = mid + pitch*d + (1-lift)*math.copysign(26, d)
-            y = 78 - lift*9 - min(depth, 4)*3
-            a = 34 + lift*23
-            h = 25 + lift*9
-            skew = -d/(1+depth)*21
-            tag = f'card{i}'
-            tint = (accent, p['link'], p['code'], accent, p['muted'])[i%5]
-            edge = blend(bg, tint, max(.24, .77-depth*.13)+lift*.21)
-            if x < -65 or x > w+65:
-                continue
+        count = len(self.rows)
+        name = self.pane.entries[self.pane.visible_indices[self.rows[self.target]-1]].name
+        side = min(200, int(w*.32))
+        tint = (p['link'], p['accent'], p['code'], p['accent'], p['link'], p['code'])
+        color = tint[self.target % len(tint)]
+        self.create_text(16, 30, anchor='w', text=f'目录    {self.target+1:02}  /  {count:02}',
+                         fill=color, font=self.faces[0])
+        title = name
+        if self.faces[1].measure(title) > side-24:
+            title = name[:20]
+            while title and self.faces[1].measure(title+'…') > side-24:
+                title = title[:-1]
+            title += '…'
+        self.create_text(16, 65, anchor='w', text=title, fill=p['text'], font=self.faces[1])
+        self.create_rectangle(16, 85, 44, 87, fill=color, outline='')
+        self.create_text(16, 117, anchor='w', text='滚轮翻看  ·  双击进入' if side>=144 else '双击进入',
+                         fill=p['muted'], font=self.faces[0])
+        pitch = max(1, min(48, (w-side-16)/7.7))
+        span = min(count-1, 6)
+        center = (w+side)/2
+        first = int(self.offset)
+        visible = range(first, min(count, first+7+int(self.offset>first)))
+        # Draw the far end first. Each sheet has the same fixed projection.
+        for i in sorted(visible, key=lambda j: (self.weights.get(j, 0), -j)):
+            f = self.weights.get(i, 0)
+            slot = i-self.offset-span/2
+            x = center + slot*pitch + f*5
+            y = 75 - slot*(8-4*f) + f*3
+            a = pitch*(.52+.29*f)
+            h = a*1.03
             self.cards.append((i,x,y,a,h))
-            key = (i%5, round(d*12), d % 1 == 0)
-            cached = self.sprites.get(key)
-            if not cached:
-                cached = self.folder_sprite(x, y, a, h, skew, bg, edge, ink, tag)
-                if cached:
-                    if len(self.sprites) >= 144:
-                        self.sprites.pop(next(iter(self.sprites)))
-                    self.sprites[key] = cached
-            if cached:
-                self.create_image(x, y, image=cached, tags=tag)
-            self.create_text(x, y+6, text=f'{i+1:02}', font=('Consolas', -15, 'bold'),
-                             fill=ink if lift>.5 else edge, tags=tag)
-            row = self.rows[i]
-            name = self.pane.entries[self.pane.visible_indices[row-1]].name
-            face = self.faces[int(lift>.5)]
-            limit = pitch-10+lift*35
-            if face.measure(name)>limit:
-                short = name[:18]
-                while short and face.measure(short+'…')>limit:
-                    short = short[:-1]
-                name = short+'…'
-            self.create_text(x, 131, text=name, fill=ink if lift>.5 else p['muted'],
-                             font=face, tags=tag)
+            edge = tint[i % len(tint)]
+            self.sheet(x, y, a, h, edge, f, p)
+            if f>.55 or pitch>=40:
+                self.create_text(x+.17*a, y+.05*a, text=f'{i+1:02}', fill=p['text'],
+                                 font=('Consolas', -max(10,round(a*.40)), 'bold'))
+            if f>.55:
+                self.create_rectangle(x+a, y+h+.5*a-2, x+a+min(24,w-x-a-4), y+h+.5*a,
+                                      fill=edge, outline='')
 
-    def folder_sprite(self, x, y, a, h, skew, bg, edge, ink, tag):
+    def sheet(self, x, y, a, h, tint, focus, p):
+        # Rasterize at 3x for clean, translucent edges. Only scale and translate.
+        bg, ink = p['field'], p['text']
+        key = (round(a), tint, round(focus*10))
+        if key in self.sprites:
+            self.create_image(x, y, image=self.sprites[key])
+            return
+        radius = int(a*1.6)+3
+        size = radius*2
         if Image:
-            tile = Image.new('RGBA', (390, 312))
+            tile = Image.new('RGBA', (size*3, size*3))
             brush = ImageDraw.Draw(tile)
-            brush.ellipse(((65-a)*3, (58+h)*3, (65+a)*3, (63+h)*3), fill=blend(bg,edge,.12))
-        else:
-            self.create_oval(x-a, y+h+6, x+a, y+h+11, fill=blend(bg,edge,.12), outline='', tags=tag)
 
-        def shape(points, fill, line=''):
+        def plane(points, color, alpha=255, stroke=None):
+            uv = [(u*a, v*h+.5*u*a) for u,v in points]
             if Image:
-                coords = [(round((65+u*a)*3), round((52+v*h+u*skew)*3)) for u,v in points]
-                brush.polygon(coords, fill=fill, outline=line or None, width=3)
+                coords = [(round((radius+u)*3), round((radius+v)*3)) for u,v in uv]
+                brush.polygon(coords, fill=color+f'{alpha:02x}', outline=stroke, width=2)
             else:
-                coords = [(x+u*a, y+v*h+u*skew) for u,v in points]
-                self.create_polygon(coords, fill=fill, outline=line, tags=tag)
-        shape([(-1,.88),(-1,-1),(-.34,-1),(-.15,-.77),(1,-.77),(1,.88)],
-              blend(bg, edge,.42), edge)
-        for n in range(2):
-            top = -.64+n*.13
-            shape([(-.9,0),(-.9,top),(.9,top),(.9,0)], blend(bg,edge,.66), blend(bg,ink,.5))
-        shape([(-.98,.91),(-1.06,-.36),(1.06,-.36),(.98,.91)], blend(bg,edge,.32), edge)
-        shape([(-.96,.88),(-1.02,-.32),(.88,-.32),(-.12,.88)], blend(bg,edge,.41))
-        shape([(-.98,.78),(.98,.78),(.98,.91),(-.98,.91)], edge)
+                self.create_polygon([(x+u,y+v) for u,v in uv], fill=color, outline=stroke or '')
+
+        face = blend(bg,ink,.13+.04*focus)
+        rim = blend(bg,tint,.46+.50*focus)
+        plane([(-1,-.93),(-.92,-1),(.75,-1),(1,-.81),(1,1),(-1,1)],
+              face, 190, rim)
+        plane([(-.99,-.92),(-.91,-.98),(.73,-.98),(.98,-.79),(.98,-.30),(-.99,.18)],
+              blend(bg,ink,.21), 160)
+        plane([(-.99,.15),(.98,-.33),(.98,-.26),(-.99,.22)], blend(bg,ink,.24), 180)
+        plane([(.65,.49),(.91,.49),(.91,.92),(.65,.92)], tint)
+        plane([(-.74,-.63),(.36,-.63),(.36,-.58),(-.74,-.58)], rim)
+        plane([(-.74,-.48),(-.11,-.48),(-.11,-.44),(-.74,-.44)], rim)
         if Image:
-            return ImageTk.PhotoImage(tile.resize((130,104), Image.LANCZOS), master=self)
+            sprite = ImageTk.PhotoImage(tile.resize((size,size),Image.LANCZOS), master=self)
+            if len(self.sprites)>=96:
+                self.sprites.pop(next(iter(self.sprites)))
+            self.sprites[key] = sprite
+            self.create_image(x, y, image=sprite)
