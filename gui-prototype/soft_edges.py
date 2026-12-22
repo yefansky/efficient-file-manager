@@ -16,7 +16,7 @@ def rounded_image(master, width, height, radius, fill, background):
     return ImageTk.PhotoImage(picture.resize((width, height), Image.LANCZOS), master=master)
 
 
-def corners(widget, outside, radius, inside=None):
+def corners(widget, outside, radius, inside=None, *, behind=False):
     """Only paint in the content-free margins, without resizing the native widget."""
     if not Image:
         return
@@ -43,7 +43,11 @@ def corners(widget, outside, radius, inside=None):
         icon = ImageTk.PhotoImage(base.crop((x,y,x+radius,y+radius)),master=widget)
         patch.configure(image=icon)
         patch._corner = icon
-        patch.lift()
+        # Only unused corner pixels belong to the frame. Keep its children clickable.
+        if behind:
+            patch.lower()
+        else:
+            patch.lift()
 
 
 def row_end(strip, right, top, height, fill, bg):

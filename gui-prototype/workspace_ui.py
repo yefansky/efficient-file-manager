@@ -1,54 +1,52 @@
 """Visual components for the two-pane desktop workspace."""
-from soft_edges import corners, row_end, rounded_image
 import os
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
 
+from wrapped_tabs import WrappedTabs
+from soft_edges import corners, row_end, rounded_image
+from workspace_icons import (artwork, badge, file_kind, paint_control, paint_text, scale_for,
+                             symbol, text_tile, type_name)
+
 try:
-    from PIL import Image, ImageDraw, ImageFont, ImageTk
+    from PIL import Image, ImageTk
 except ImportError:
     Image = None
 
 
+# All offsets are relative to a pane's shared content edge.
+INSET = 16
+NAME_X = 48
+GAP = 8
+
+
 def signature(parent):
-    mark = tk.Canvas(parent,width=38,height=32,bg='#18273a',bd=0,highlightthickness=0)
+    mark = tk.Label(parent, bd=0, highlightthickness=0, bg='#18273a', padx=0, pady=0)
     if Image:
-        tile = Image.new('RGBA', (152,128))
-        for x, y, color, angle in [(58,12,'#6ba194',-12),(35,20,'#317972',0),(14,26,'#efb468',12)]:
-            leaf = Image.new('RGBA',(88,96))
-            brush = ImageDraw.Draw(leaf)
-            brush.rounded_rectangle((10,7,76,87),radius=16,fill=color)
-            brush.rounded_rectangle((21,24,54,30),radius=3,fill='#ffffff')
-            tile.alpha_composite(leaf.rotate(angle, resample=Image.BICUBIC), (x,y))
-        mark._image = ImageTk.PhotoImage(tile.resize((38,32),Image.LANCZOS),master=mark)
-        mark.create_image(19,16,image=mark._image)
+        mark._image = ImageTk.PhotoImage(artwork('brand', 34), master=mark)
+        mark.configure(image=mark._image)
     else:
-        mark.create_text(19,16,text='◉',fill='#6ba194')
+        mark.configure(text='文件', font=('Microsoft YaHei UI', 11, 'bold'))
     return mark
 
 
-def glyph(widget, symbol, color, size=16):
-    """Use Windows' own glyphs, with the text command as fallback."""
-    if not Image:
-        return None
-    try:
-        face = ImageFont.truetype(str(Path(os.environ.get('WINDIR', 'C:/Windows')) /
-                                      'Fonts' / 'segmdl2.ttf'), size*3)
-    except OSError:
-        return None
-    tile = Image.new('RGBA', ((size+6)*3, (size+2)*3))
-    brush = ImageDraw.Draw(tile)
-    left, top, right, bottom = brush.textbbox((0, 0), symbol, font=face)
-    brush.text(((size*3+3-left-right)/2, (tile.height-top-bottom)/2), symbol, font=face, fill=color)
-    return ImageTk.PhotoImage(tile.resize((size+6, size+2), Image.LANCZOS), master=widget)
-
-
-def decorate(button, icon, color, compact=False):
-    image = glyph(button, chr(icon), color)
-    if image:
-        button.configure(image=image, compound='none' if compact else 'left')
-        button._icon = image
+def elide(text, available, measure):
+    """Preserve both the recognizable prefix and the version/extension at the end."""
+    if measure(text) <= available:
+        return text
+    lo, hi = 0, len(text)-1
+    def short(n):
+        tail = (n+1)//2
+        return text[:n-tail] + '…' + (text[-tail:] if tail else '')
+    while lo < hi:
+        mid = (lo+hi+1)//2
+        if measure(short(mid)) <= available:
+            lo = mid
+        else:
+            hi = mid-1
+    return short(lo)
 
 
 def hint(button):
@@ -66,9 +64,19 @@ def hint(button):
         tip = button._tip = tk.Toplevel(button)
         tip.overrideredirect(True)
         tip.attributes('-topmost', True)
-        tk.Label(tip, text=button.cget('text'), font=('Microsoft YaHei UI', 9),
-                 bg='#273133', fg='white', padx=9, pady=5).pack()
-        tip.geometry(f'+{button.winfo_rootx()}+{button.winfo_rooty()+button.winfo_height()+4}')
+        tip.withdraw()
+        label = tk.Label(tip, text=getattr(button, '_hint', None) or button.cget('text'),
+                         font=('Microsoft YaHei UI', 10), justify='left', wraplength=420,
+                         bg='#273133', fg='white', padx=12, pady=8)
+        label.pack()
+        window = button.winfo_toplevel()
+        right = window.winfo_rootx() + window.winfo_width()
+        x = min(button.winfo_rootx(), right-label.winfo_reqwidth()-8)
+        y = button.winfo_rooty() + button.winfo_height() + 4
+        if y+label.winfo_reqheight() > window.winfo_rooty()+window.winfo_height():
+            y = button.winfo_rooty() - label.winfo_reqheight() - 4
+        tip.geometry(f'+{x}+{y}')
+        tip.deiconify()
 
     def enter(event):
         cancel()
@@ -80,8 +88,8 @@ def hint(button):
 
 def command(button, icon, compact=False):
     button._tool_icon = icon
+    button._round_hover = icon != 'filter'
     button._compact = compact
-    button._responsive = not compact
     hint(button)
     return button
 
@@ -94,12 +102,29 @@ class Heading(tk.Frame):
         self.expanded = False
         self.button = tk.Button(self, relief='flat', bd=0, padx=8, pady=5, cursor='hand2',
                                 font=('Microsoft YaHei UI',9),command=self.toggle)
-        self.button.pack(side='right')
+        self.button.pack(side='right', padx=(4, 0))
+        self.button._round_hover = True
+        hint(self.button)
         self.label = tk.Label(self, anchor='w', bg='#18273a', fg='#e6edf7',
-                              font=('Microsoft YaHei UI',14,'bold'),cursor='hand2')
-        self.label.pack(side='left',fill='x',expand=True,padx=(4,8))
+                              font=('Microsoft YaHei UI', 14, 'bold'), padx=0, bd=0, cursor='hand2')
+        self.label.pack(side='left', fill='x', expand=True, padx=(0, GAP))
+        self.label.bind('<Configure>', self._fit_title)
+        self.bind('<Configure>', self._resize)
+        hint(self.label)
         self.label.bind('<Button-1>',lambda e:self.toggle())
         self.label.bind('<Double-Button-1>',lambda e:'break')
+
+    def _fit_title(self, event=None):
+        title = getattr(self.label, '_hint', '')
+        available = self.label.winfo_width()-2
+        if available > 4:
+            font = self.label.cget('font')
+            title = elide(title, available, lambda s: int(self.tk.call('font', 'measure', font, s)))
+        p = self.pane.app.palette
+        paint_text(self.label, title, p['text'], round(19*scale_for(self)), bold=True)
+
+    def _resize(self, event=None):
+        self.update_caption()
 
     def toggle(self):
         pane = self.pane
@@ -107,10 +132,9 @@ class Heading(tk.Frame):
         if self.expanded:
             pane.tab_bar.pack_forget()
         else:
-            pane.tab_bar.pack(before=pane.path_row,fill='x',padx=12,pady=(0,6))
-            if hasattr(pane.tab_bar,'refresh'):
-                pane.tab_bar._ensure_selected = True
-                pane.tab_bar.refresh()
+            pane.tab_bar.pack(before=pane.path_row, fill='x', padx=INSET, pady=(0, GAP))
+            pane.tab_bar._ensure_selected = True
+            pane.tab_bar.refresh()
         self.expanded = not self.expanded
         self.update_caption()
         pane.list.focus_set()
@@ -121,142 +145,223 @@ class Heading(tk.Frame):
             return
         selected = bar.select()
         title = bar.tab(selected,'text') if selected else ''
-        self.label.config(text=title)
-        marker = '▴' if self.expanded else '▾'
-        self.button.config(text=f'{len(bar.tabs())} 标签  {marker}')
+        self.label._hint = title
+        self._fit_title()
+        count = len(bar.tabs())
+        if self.button.cget('text') != f'{count} 个标签':
+            self.button.configure(text=f'{count} 个标签')
+        self.button._hint = ('收起' if self.expanded else '展开') + f' {count} 个标签'
+        p = self.pane.app.palette
+        scale = min(scale_for(self), max(1, round(self.winfo_width()/230, 2)))
+        caption = str(count) if self.winfo_width() < 340*scale else f'{count} 个标签'
+        paint_control(self.button, 'tabs', p['accent' if self.expanded else 'muted'],
+                      caption, scale=scale, arrow='collapse' if self.expanded else 'expand')
 
 
-def tab_class(base):
-    class DirectoryTabs(base):
-        def _caption(self):
+class DirectoryTabs(WrappedTabs):
+    """Reuse WrappedTabs geometry and scrolling, including the original hit boxes."""
+    def refresh(self, event=None):
+        if hasattr(self.master, 'heading'):
             self.master.heading.update_caption()
+        if self.winfo_manager():
+            super().refresh(event)
 
-        def add(self, *args, **kwargs):
-            result = super().add(*args, **kwargs)
-            self._caption()
-            return result
+    def _workspace_font_changed(self):
+        # ZoomController visits every widget periodically. Avoid repainting a
+        # shelf of hundreds of labels when neither its font nor its area changed.
+        spec = str(ttk.Style(self).lookup('File.TNotebook.Tab', 'font'))
+        if spec != getattr(self, '_tab_font', None):
+            self._tab_font = spec
+            self.refresh()
 
-        def insert(self, *args, **kwargs):
-            result = super().insert(*args, **kwargs)
-            self._caption()
-            return result
+    def _draw(self, available, normal, bold, palette):
+        self.configure(bg=palette['surface'])
+        self._tab_art = []
+        self._tab_pixels = round(13*scale_for(self))
+        super()._draw(available, normal, bold, palette)
 
-        def forget(self, *args, **kwargs):
-            result = super().forget(*args, **kwargs)
-            self._caption()
-            return result
-
-        def tab(self, *args, **kwargs):
-            result = super().tab(*args, **kwargs)
-            if kwargs:
-                self._caption()
-            return result
-
-        def select(self, *args, **kwargs):
-            result = super().select(*args, **kwargs)
-            if args or kwargs:
-                self._caption()
-            return result
-
-        def _draw(self, available, normal, bold, palette):
-            # Reuse the original text wrapping, scroll positions and drag hit boxes.
-            super()._draw(available, normal, bold, palette)
-            if not palette:
-                return
-            self.configure(bg=palette['surface'])
-            rects = [i for i in self.find_all() if self.type(i) == 'rectangle']
-            self._chip = None
-            for rect, tab, box in zip(rects, self._tabs, self._boxes):
-                current = tab['window'] == self._selected
-                x, y, width, height = box
-                self.coords(rect, x+1, y+2, x+width-2, y+height-2)
-                self.itemconfigure(rect, outline='', fill=palette['primary' if current else 'surface'])
-                if current and Image and width > 6:
-                    self._chip = rounded_image(self, width-4, height-4, 11,
-                                               palette['primary'], palette['surface'])
-                    self.itemconfigure(rect, fill='')
-                    chip = self.create_image(x+2, y+2, anchor='nw',image=self._chip)
-                    self.tag_lower(chip,rect)
-    return DirectoryTabs
-
-
-def file_art(master, kind):
-    if not Image:
-        return None
-    tile = Image.new('RGBA', (80, 80))
-    d = ImageDraw.Draw(tile)
-    if kind == 'folder':
-        d.rounded_rectangle((4, 13, 38, 34), 6, fill='#c48847')
-        d.rounded_rectangle((4, 20, 76, 67), 7, fill='#d8964c')
-        d.rounded_rectangle((11, 25, 69, 49), 3, fill='#fff0cc')
-        d.rounded_rectangle((4, 30, 76, 68), 12, fill='#efb56a')
-        d.line((11, 31, 69, 31), fill='#ffdaa0', width=2)
-    else:
-        color = {'md':'#5082c0', 'csv':'#36977b', 'image':'#9975b5',
-                 'code':'#568eb2', 'pdf':'#c15b56'}.get(kind,'#82919c')
-        d.polygon([(15,7),(49,7),(66,24),(66,73),(15,73)],fill=color)
-        d.polygon([(48,7),(48,25),(66,25)],fill='#dae7ea')
-        for i in range(3):
-            d.line((25,36+10*i,52-6*(i==2),36+10*i),fill='white',width=4)
-    return ImageTk.PhotoImage(tile.resize((20,20),Image.LANCZOS),master=master)
+    def _draw_tab(self, x, y, width, height, selected, lines, face, palette):
+        if not Image or width < 8:
+            return super()._draw_tab(x, y, width, height, selected, lines, face, palette)
+        if selected:
+            chip = rounded_image(self, width-4, height-4, 11, palette['primary'], palette['surface'])
+            self._tab_art.append(chip)
+            self.create_image(x+2, y+2, anchor='nw', image=chip)
+        ink = palette['accent' if selected else 'tab_text']
+        text = '\n'.join(lines)
+        tile = text_tile(text, ink, self._tab_pixels, selected)
+        if tile and tile.width <= width-6:
+            photo = ImageTk.PhotoImage(tile, master=self)
+            self._tab_art.append(photo)
+            self.create_image(x+width/2, y+height/2, image=photo)
+        else:
+            self.create_text(x+width/2, y+height/2, text=text, fill=ink, font=face, justify='center')
 
 
 class RowMargins:
-    """Decorate only the visible Listbox rows. No directory or metadata I/O."""
+    """Paint visible rows only. The native Listbox owns input, selection and scroll."""
     def __init__(self, pane, area, bar):
         self.pane, self.box, self.bar = pane, pane.list, bar
-        self.left = tk.Canvas(area, width=42, bd=0, highlightthickness=0)
-        self.right = tk.Canvas(area, width=88, bd=0, highlightthickness=0)
+        self.left = tk.Canvas(area, width=NAME_X, bd=0, highlightthickness=0)
+        self.right = tk.Canvas(area, width=96, bd=0, highlightthickness=0)
         self.icons = {}
+        self.lines = {}
         self.job = None
+        self.last_press = None
+        self.double_ms = 500
+        self.body = self._text_layer()
         self.show(True)
         self.box.configure(yscrollcommand=self.scroll)
+        self.box.on_selection = self.refresh
+        area.bind('<Configure>', self.refresh, add='+')
         self.box.bind('<Configure>', self.refresh, add='+')
         self.box.bind('<<ListboxSelect>>', self.refresh, add='+')
         self.box.bind('<Destroy>', self.dispose, add='+')
         for strip in (self.left, self.right):
             for event in ('<ButtonPress-1>', '<ButtonRelease-1>', '<Button-3>',
                           '<Motion>', '<MouseWheel>'):
-                strip.bind(event, lambda e, seq=event: self.forward(e,seq))
+                strip.bind(event, lambda e, seq=event: self.forward(e, seq))
             strip.bind('<Leave>', pane.shelf.clear_hover, add='+')
 
-    def forward(self,event,seq):
-        opts = dict(x=3,y=event.y,state=event.state)
+    def _text_layer(self):
+        """Use extra leading without changing Tk's hit regions or drawing a raised selection.
+
+        On Windows a disabled child HWND passes mouse input to its parent, including
+        native drag initiation. Other platforms keep the original Listbox renderer.
+        """
+        if os.name != 'nt':
+            return None
+        import ctypes
+        layer = tk.Canvas(self.box, bd=0, highlightthickness=0, takefocus=False)
+        user32 = ctypes.windll.user32
+        self.double_ms = user32.GetDoubleClickTime()
+        handle = ctypes.c_void_p(layer.winfo_id())
+        user32.EnableWindow(handle, False)
+        if user32.IsWindowEnabled(handle):
+            layer.destroy()
+            return None
+        layer.place(x=0, y=0, relwidth=1, relheight=1)
+        # Tk uses the list font to compute row geometry, including keyboard paging.
+        self.box.configure(font=('Microsoft YaHei UI', 16))
+        return layer
+
+    def double_press(self, event):
+        # Synthetic Listbox events interleave with the original Canvas events,
+        # so Tk cannot match its usual two consecutive presses on one widget.
+        previous, self.last_press = self.last_press, None
+        box, pane = self.box, self.pane
+        if event.state & 5 or pane.nav_pending or pane.search_pending or not box.size():
+            return False
+        row = box.nearest(event.y)
+        bounds = box.bbox(row)
+        if not bounds or not bounds[1] <= event.y < bounds[1]+bounds[3]:
+            return False
+        stamp = event.time or int(time.monotonic()*1000)
+        target = (event.widget, pane.row_epoch, row)
+        if previous:
+            old_target, x, y, old_stamp = previous
+            if (target == old_target and 0 <= stamp-old_stamp <= self.double_ms
+                    and max(abs(x-event.x), abs(y-event.y)) <= 4
+                    and box.curselection() == (row,)):
+                return True
+        self.last_press = (target, event.x, event.y, stamp)
+        return False
+
+    def forward(self, event, seq):
+        if seq == '<ButtonPress-1>' and self.double_press(event):
+            return self.pane.open_selected(event)
+        if seq in ('<MouseWheel>', '<Button-3>'):
+            self.last_press = None
+        elif seq == '<Motion>' and self.last_press:
+            _, x, y, _ = self.last_press
+            if max(abs(x-event.x), abs(y-event.y)) > 4:
+                self.last_press = None
+        opts = dict(x=3, y=event.y, state=event.state, time=event.time,
+                    rootx=event.x_root, rooty=event.y_root)
         if seq == '<MouseWheel>':
             opts['delta'] = event.delta
         self.box.event_generate(seq, **opts)
         return 'break'
 
     def show(self, visible):
+        self.last_press = None
         if visible:
-            self.left.pack(side='left',fill='y',before=self.box)
-            self.right.pack(side='right',fill='y',before=self.box)
+            self._extra = None
+            self.left.pack(side='left', fill='y', before=self.box)
+            self.right.pack(side='right', fill='y', before=self.box)
             self.refresh()
         else:
             self.left.pack_forget()
             self.right.pack_forget()
 
-    def dispose(self,event):
+    def dispose(self, event):
         if self.job:
             self.box.after_cancel(self.job)
+        self.box.on_selection = None
         self.icons.clear()
+        self.lines.clear()
 
     def scroll(self, first, last):
-        self.bar.set(first,last)
+        self.bar.set(first, last)
         self.refresh()
 
-    def refresh(self,event=None):
+    def refresh(self, event=None):
         if self.job is None and self.left.winfo_manager():
             self.job = self.box.after_idle(self.paint)
+
+    def _image(self, canvas, x, y, kind, size, color=None):
+        key = kind, size, color
+        if key not in self.icons:
+            tile = symbol(kind, color, size) if color else artwork(kind, size)
+            self.icons[key] = ImageTk.PhotoImage(tile, master=canvas)
+        canvas.create_image(x, y, image=self.icons[key])
+
+    def _text(self, canvas, x, y, text, color, pixels, anchor='w'):
+        # Local, bounded photo cache. Never put private names into a global cache.
+        key = text, color, pixels
+        if key not in self.lines:
+            tile = text_tile(*key)
+            self.lines[key] = ImageTk.PhotoImage(tile, master=canvas) if tile else None
+        photo = self.lines[key]
+        if photo:
+            canvas.create_image(x, y, anchor=anchor, image=photo)
+        else:
+            canvas.create_text(x, y, anchor=anchor, text=text, fill=color, font=('Microsoft YaHei UI', -pixels))
+
+    def _metrics(self):
+        """Keep the same text and summary axes whether a scrollbar is visible or not."""
+        scale = scale_for(self.left)
+        width = self.left.master.winfo_width()
+        name_x = round(NAME_X * min(1.45, scale))
+        compact = width < 420 * scale
+        bar_w = self.bar.winfo_reqwidth() if self.bar.winfo_manager() else 0
+        end = round((40 if compact else 112) * scale)
+        right_width = max(24, end - bar_w)
+        if int(self.left.cget('width')) != name_x:
+            self.left.configure(width=name_x)
+        if int(self.right.cget('width')) != right_width:
+            self.right.configure(width=right_width)
+        summary = getattr(self.pane.column_count, 'summary', '')
+        if summary and width < 320*scale:
+            summary = f'{len(self.pane.visible_indices)} 项'
+        ink = self.pane.app.palette['muted']
+        paint_text(self.pane.column_name, '名称', ink, round(13*scale))
+        paint_text(self.pane.column_count, summary, ink, round(13*scale))
+        if getattr(self, '_column_scale', None) != scale:
+            self._column_scale = scale
+            self.pane.column_name.pack_configure(padx=(name_x, 0))
+            self.pane.column_count.pack_configure(padx=(0, round(20*scale)))
+        return scale, name_x, end - round(20*scale), compact
 
     def paint(self):
         self.job = None
         box, pane = self.box, self.pane
         p = pane.app.palette
-        for strip in (self.left,self.right):
-            strip.delete('all')
-            strip.configure(bg=p['field'])
-        if not box.size() or not self.left.winfo_manager():
+        for strip in (self.left, self.right, self.body):
+            if strip is not None:
+                strip.delete('all')
+                strip.configure(bg=p['field'])
+        if not self.left.winfo_manager():
             return
         start, end = box.yview()
         if start <= 0 and end >= 1:
@@ -264,87 +369,206 @@ class RowMargins:
                 self.bar.pack_forget()
         elif not self.bar.winfo_manager():
             self.bar.pack(side='right', fill='y', before=self.right)
+        scale, name_x, meta_x, compact = self._metrics()
+        if not box.size():
+            return
         first, last = box.nearest(0), box.nearest(box.winfo_height())
+        # Stop the hit area at the last fully visible row. Otherwise a sliver
+        # of a clipped row could open a file whose name is not visible.
+        bounds = box.bbox(first)
+        if bounds and self.body is not None:
+            row_height = bounds[3]+1
+            available = box.master.winfo_height()
+            extra = available % row_height if available >= row_height else 0
+            if getattr(self, '_extra', None) != extra:
+                self._extra = extra
+                for strip in (self.left, box, self.right):
+                    strip.pack_configure(pady=(0, extra))
+        face = ('Microsoft YaHei UI', -round(15*scale))
+        if len(self.lines) > 192:
+            self.lines.clear()
+        width = box.winfo_width()
+        icon_x = round(name_x*.46)
+        def measure(text):
+            return int(box.tk.call('font', 'measure', face, text))
+
         for row in range(first, last+1):
             bounds = box.bbox(row)
             if not bounds or row > len(pane.visible_indices):
                 continue
-            _, y, _, height = bounds
-            cy = y+height/2
-
+            _, top, _, height = bounds
+            if top+height > box.winfo_height()+1 and top > 0 and self.body is not None:
+                break
+            cy = top + height/2
             selected = box.selection_includes(row)
             if selected or row == pane.shelf.hover_row:
-                for strip in (self.left,self.right):
-                    row_end(strip, strip is self.right, y, height+1,
-                            p['selected' if selected else 'hover'], p['field'])
-            if row == 0:
-                self.left.create_text(21,cy,text='↑',font=('Segoe UI',13),fill=p['muted'])
-                continue
-            item = pane.entries[pane.visible_indices[row-1]]
-            ext = item.path.suffix[1:].lower()
-            kind = 'folder' if item.is_dir else ext
-            if not item.is_dir:
-                if ext in ('jpg','png','webp','jpeg','gif','svg'):
-                    kind = 'image'
-                elif ext in ('py','js','cpp','rs','ts','json'):
-                    kind = 'code'
-                elif ext not in ('md','csv','pdf'):
-                    kind = 'file'
-            if kind not in self.icons:
-                self.icons[kind] = file_art(self.left,kind)
-            if self.icons[kind]:
-                self.left.create_image(21,cy,image=self.icons[kind])
+                fill = p['selected' if selected else 'hover']
+                for strip in (self.left, self.right):
+                    row_end(strip, strip is self.right, top, height+1, fill, p['field'])
+                if self.body is not None:
+                    self.body.create_rectangle(0, top, width, top+height+1, fill=fill, outline='')
+            item = pane.entries[pane.visible_indices[row-1]] if row else None
+            muted = p['on_selected' if selected else 'muted']
+            kind = file_kind(item) if item else 'parent'
+            if Image:
+                self._image(self.left, icon_x, cy, kind, min(height, round(22*scale)),
+                            muted if not row else None)
             else:
-                self.left.create_text(21,cy,text='▰' if item.is_dir else '▤',fill=p['accent'])
-            label = '文件夹' if item.is_dir else (ext[:8].upper() or '文件')
-            self.right.create_text(75 if self.bar.winfo_manager() else 65,cy,anchor='e',text=label,font=('Microsoft YaHei UI',9),
-                                   fill=p['on_selected' if selected else 'muted'])
+                mark = '↰' if not row else ('▰' if item.is_dir else '▤')
+                self.left.create_text(icon_x, cy, text=mark, fill=p['accent'])
+            if self.body is not None:
+                label = item.name if item else '上一级'
+                status = pane.vcs_status.get(label, pane.vcs_status.get('\0')) if item else None
+                if status and Image:
+                    size = round(14*scale)
+                    key = ('badge', status, size)
+                    if key not in self.icons:
+                        self.icons[key] = ImageTk.PhotoImage(badge(status, size), master=self.left)
+                    self.left.create_image(icon_x+round(8*scale), cy+round(6*scale), image=self.icons[key])
+                elif status:
+                    label = box.get(row)
+                label = elide(label, width-GAP, measure)
+                ink = p['on_selected' if selected else 'text'] if row else muted
+                self._text(self.body, 0, cy, label, ink, round(15*scale))
+            if item and item.is_dir and Image:
+                self._image(self.right, meta_x-round(5*scale), cy, 'right', round(14*scale),
+                            p['accent' if selected else 'border'])
+            elif item and not compact:
+                self._text(self.right, meta_x, cy, type_name(item), muted, round(13*scale), 'e')
+
+
+def style_role(pane, active):
+    p = pane.app.palette
+    ink = p['accent' if active else 'muted']
+    scale = min(1.45, scale_for(pane))
+    label = pane.title
+    label.configure(bg=p['primary' if active else 'control'], fg=ink)
+    frame = (round(NAME_X*scale)-GAP, round(26*scale))
+    paint_text(label, '来源' if active else '目标', ink, round(12*scale), bold=True, frame=frame)
+    corners(label, p['surface'], max(5, (frame[0]-round(24*scale))//2))
+
+
+def style_filter(pane):
+    p = pane.app.palette
+    active = pane.filter_active
+    button = pane.filter_button
+    fill = p['primary' if active else 'control']
+    button.configure(bg=fill, activebackground=fill)
+    paint_control(button, 'filter', p['accent' if active else 'muted'], scale=min(1.5, scale_for(button)))
+    if Image:
+        corners(button, p['control'], 10)
+
+
+_CAPTIONS = {'preview': '预览', 'switch': '换栏', 'copy': '复制', 'move': '移动',
+             'compare': '比较', 'console': '终端', 'plugins': '插件', 'settings': '设置'}
+
+
+def fit_toolbar(row, available):
+    """Collapse secondary labels first, keeping related actions in one row."""
+    p = row.winfo_toplevel()._workspace_palette
+    scale = min(scale_for(row), max(1, round((available-190)/472, 2)))
+    if row.views._paint_scale != scale:
+        row.views.restyle(scale)
+    for widget in row.items:
+        icon = getattr(widget, '_tool_icon', None)
+        if not icon:
+            continue
+        compact = available < (1080 if widget._compact else 880)*scale
+        caption = _CAPTIONS[icon]
+        if icon == 'preview' and widget.cget('text').startswith('返回'):
+            icon, caption = 'return', '返回'
+        paint_control(widget, icon, p['muted' if compact else 'text'],
+                      '' if compact else caption, scale=scale,
+                      arrow='expand' if icon == 'compare' else '')
+
+
+def refresh_art(app):
+    """Called on theme or zoom changes, never on a timer or per directory entry."""
+    p = app.palette
+    scale = max(.75, min(1.15, round(.75*scale_for(app.toolbar), 2)))
+    app.key_help.configure(bg=p['status'], fg=p['muted'], activebackground=p['status'])
+    paint_control(app.key_help, 'keyboard', p['muted'], '快捷键', scale=scale)
+    app.views.restyle()
+    app.toolbar._schedule_layout()
+    app.preview_heading.draw()
+    directory = getattr(app.preview, '_directory_view', None)
+    if directory and app.focus_mode:
+        position = app.preview.yview()[0]
+        app.set_preview(directory, directory=True)
+        app.preview.yview_moveto(position)
+    for pane in (app.left, app.right):
+        pane.tab_bar.refresh()
+        style_role(pane, getattr(app, 'active', None) is pane)
+        pane.margins.icons.clear()
+        pane.margins.lines.clear()
+        pane.margins.refresh()
+        pane.trail.paint()
+        scale = min(1.5, scale_for(pane))
+        paint_control(pane.tab_actions, 'more', p['muted'], scale=1)
+        paint_control(pane.up_button, 'up', p['muted'], scale=scale)
+        paint_control(pane.find_icon, 'search', p['muted'], '查找', scale=scale)
+        style_filter(pane)
+
+
+def style_scrollbar(app, style):
+    # Retain ttk thumb drag, trough paging, and keyboard behavior.
+    if not Image:
+        return
+    p = app.palette
+    name = 'Workspace.Vertical.Scrollbar.thumb'
+    if not hasattr(app, '_scroll_images'):
+        app._scroll_images = [tk.PhotoImage(master=app.root, width=14, height=18) for _ in range(3)]
+    for target, color in zip(app._scroll_images, (p['border'], p['muted'], p['accent'])):
+        source = rounded_image(app.root, 6, 18, 3, color, p['field'])
+        target.tk.call(target, 'copy', source, '-to', 4, 0)
+    if name not in style.element_names():
+        normal, hot, pressed = app._scroll_images
+        style.element_create(name, 'image', normal, ('pressed', pressed), ('active', hot),
+                             border=(0, 4, 0, 4), sticky='ns')
+    key = 'Workspace.Vertical.TScrollbar'
+    style.layout(key, [('Vertical.Scrollbar.trough', {'sticky': 'ns', 'children': [
+        (name, {'expand': '1', 'sticky': 'ns'})]})])
+    style.configure(key, troughcolor=p['field'], bordercolor=p['field'], borderwidth=0)
+    app.preview._html_scrollbars[0].configure(style=key)
+    for pane in (app.left, app.right):
+        pane.margins.bar.configure(style=key)
+        pane.tab_bar._scrollbar.configure(style=key)
+
 
 def style_tools(app):
     p = app.palette
     app.toolbar.master.configure(bg=p['surface'])
     app.toolbar.configure(bg=p['surface'])
-    corners(app.toolbar.master,p['page'],22)
-    app.views.restyle()
-    for n,button in enumerate(app.views.buttons):
-        decorate(button,(0xe8fd,0xe91b)[n],p['accent'])
+    corners(app.toolbar.master, p['page'], 22)
     for button in app.toolbar.items:
-        if not isinstance(button, (tk.Button,tk.Menubutton)):
-            continue
-        button.configure(bd=0, cursor='hand2', font=('Microsoft YaHei UI',10),
-                         bg=p['surface'], fg=p['text'], activebackground=p['surface'],
-                         activeforeground=p['accent'], padx=9, pady=8)
-        if hasattr(button,'_tool_icon'):
-            decorate(button,button._tool_icon,p['muted'],button._compact)
-    for pane in (app.left,app.right):
-        corners(pane,p['page'],20,p['surface'])
+        if isinstance(button, (tk.Button, tk.Menubutton)):
+            button.configure(bd=0, highlightthickness=0, cursor='hand2', font=('Microsoft YaHei UI', 10),
+                             bg=p['surface'], fg=p['text'], activebackground=p['surface'],
+                             activeforeground=p['accent'], padx=8, pady=6)
+        elif button is not app.views and isinstance(button, tk.Frame):
+            button.configure(bg=p['control'])
+    for pane in (app.left, app.right):
+        corners(pane, p['page'], 20, p['surface'], behind=True)
         pane.shelf.restyle()
         pane.list.configure(highlightthickness=0, selectborderwidth=0)
-        pane.heading.button.configure(bg=p['surface'],fg=p['muted'],activebackground=p['control'],activeforeground=p['accent'])
-        pane.heading.label.configure(bg=p['surface'],fg=p['text'])
+        pane.heading.button.configure(bg=p['surface'], fg=p['muted'], activebackground=p['hover'],
+                                      activeforeground=p['accent'], highlightthickness=0)
+        pane.heading.label.configure(bg=p['surface'], fg=p['text'])
         pane.heading.configure(bg=p['surface'])
-        pane.heading.update_caption()
-        pane.margins.refresh()
-        for button in (pane.up_button,pane.tab_actions,pane.filter_button):
-            button.configure(bg=p['control'] if button is pane.up_button else p['surface'],fg=p['muted'],bd=0,cursor='hand2',padx=6,
-                             activebackground=p['hover'],activeforeground=p['text'],pady=4)
-            decorate(button,button._tool_icon,p['muted'],True)
-        decorate(pane.find_icon,0xe721,p['muted'])
-        pane.search.configure(bg=p['control'])
-        pane.find_icon.configure(bg=p['control'])
-        pane.path_entry.configure(bg=p['control'])
-        pane.path_row.configure(bg=p['control'])
-        pane.trail.paint()
-        pane.filter_button.configure(bg=p['primary' if pane.filter_active else 'control'])
+        for button in (pane.up_button, pane.tab_actions, pane.filter_button):
+            button.configure(bg=p['surface' if button is pane.tab_actions else 'control'],
+                             fg=p['muted'], bd=0, highlightthickness=0, cursor='hand2',
+                             activebackground=p['hover'], activeforeground=p['text'])
+        for widget in (pane.search, pane.find_icon, pane.path_entry, pane.path_row, pane.search_row, pane.count):
+            widget.configure(bg=p['control'])
         pane.columns.configure(bg=p['surface'])
-        pane.search_row.configure(bg=p['control'])
-        corners(pane.search_row,p['surface'],16)
-        corners(pane.path_row,p['surface'],15)
-        pane.heading.button.configure(bg=p['control'],padx=14)
-        corners(pane.heading.button,p['surface'],14)
-    corners(app.preview_frame,p['page'],10,p['surface'])
+        corners(pane.search_row, p['surface'], 14)
+        corners(pane.path_row, p['surface'], 14)
+    refresh_art(app)
+    corners(app.preview_frame, p['page'], 20, p['surface'], behind=True)
     corners(app.reading,p['page'],10,p['surface'])
-    style=ttk.Style(app.root)
+    style = ttk.Style(app.root)
+    style_scrollbar(app, style)
     style.configure('Rail.TCombobox',background=p['surface'],fieldbackground=p['surface'],
                     bordercolor=p['surface'],lightcolor=p['surface'],darkcolor=p['surface'],
                     arrowcolor=p['muted'],arrowsize=12,padding=4)
@@ -392,6 +616,7 @@ class AddressTrail(tk.Canvas):
         self.configure(bg=p['control'])
         self.delete('all')
         self.segments.clear()
+        self._labels = []
         path = Path(self.pane.path.get())
         if not path.parts:
             return
@@ -400,7 +625,7 @@ class AddressTrail(tk.Canvas):
             segments.pop(0)
         size = self.entry.cget('font')
         def measure(text):
-            return int(self.tk.call('font','measure',size,text))
+            return round(int(self.tk.call('font', 'measure', size, text))*1.08)
         width = self.winfo_width()-12
         keep = []
         for segment in reversed(segments):
@@ -420,12 +645,30 @@ class AddressTrail(tk.Canvas):
             x += 20
         for segment,label in reversed(keep):
             last = segment==path
-            item = self.create_text(x,y,anchor='w',text=label,font=size,
-                                    fill=p['text' if last else 'muted'])
+            ink = p['text' if last else 'muted']
+            pixels = round(14*scale_for(self))
+            tile = text_tile(label, ink, pixels)
+            if tile:
+                photo = ImageTk.PhotoImage(tile, master=self)
+                self._labels.append(photo)
+                if not last:
+                    hot = ImageTk.PhotoImage(text_tile(label, p['accent'], pixels), master=self)
+                    self._labels.append(hot)
+                item = self.create_image(x, y, anchor='w', image=photo,
+                                         activeimage=hot if not last else '')
+            else:
+                item = self.create_text(x, y, anchor='w', text=label, font=size, fill=ink)
             end = x + measure(label)
             if not last:
                 self.segments.append((x,end,segment,item))
-                self.create_text(end+12,y,text='›',font=('Segoe UI',13),fill=p['muted'])
+                if Image:
+                    key = p['muted'], round(13*min(1.5, scale_for(self)))
+                    if getattr(self, '_arrow_key', None) != key:
+                        self._arrow = ImageTk.PhotoImage(symbol('right', *key), master=self)
+                        self._arrow_key = key
+                    self.create_image(end+12, y, image=self._arrow)
+                else:
+                    self.create_text(end+12, y, text='›', fill=p['muted'])
             x = end+24
 
     def hover(self,event):
@@ -433,7 +676,8 @@ class AddressTrail(tk.Canvas):
         pointer = False
         for left,right,path,item in self.segments:
             hot = event is not None and left<=event.x<=right
-            self.itemconfigure(item,fill=p['accent' if hot else 'muted'])
+            if self.type(item) == 'text':
+                self.itemconfigure(item, fill=p['accent' if hot else 'muted'])
             pointer |= hot
         self.config(cursor='hand2' if pointer else 'xterm')
 
@@ -448,3 +692,109 @@ class AddressTrail(tk.Canvas):
         self.entry.focus_set()
         self.entry.selection_range(0,'end')
         self.entry.icursor('end')
+
+
+class PreviewHeading(tk.Frame):
+    """A title aligned with the file pane and a short path for folder previews."""
+    def __init__(self, parent, app):
+        super().__init__(parent, bg='#18273a')
+        self.app = app
+        self.item = None
+        self.count = None
+        head = tk.Frame(self, bg='#18273a')
+        head.pack(fill='x')
+        self.badge = tk.Label(head, text='预览', bd=0, padx=8, pady=4)
+        self.badge.pack(side='left', padx=(0, GAP))
+        self.help = tk.Label(head, text='预览 · ←/Esc 返回 · Alt+←/→ 选链接 · 图片滚轮缩放、拖动平移',
+                             cursor='question_arrow', bd=0)
+        self.help.pack(side='right')
+        hint(self.help)
+        self.title = tk.Label(head, anchor='w', bd=0, padx=0, font=('Microsoft YaHei UI', 14, 'bold'))
+        self.title.pack(side='left', fill='x', expand=True, padx=(0, GAP))
+        self.title.bind('<Configure>', self.draw)
+        hint(self.title)
+        self.summary = tk.Frame(self, bg='#263b50')
+        self.total = tk.Label(self.summary, bd=0)
+        self.total.pack(side='right', padx=(GAP, INSET))
+        self.location = tk.Label(self.summary, bd=0, anchor='w', font=('Microsoft YaHei UI', 10))
+        self.location.pack(side='left', fill='x', expand=True, padx=(INSET, 0), pady=7)
+        self.location.bind('<Configure>', self.draw)
+        hint(self.location)
+
+    def select(self, item):
+        self.item = item
+        self.count = None
+        if item and item.is_dir:
+            self.summary.pack(fill='x', pady=(GAP, 0))
+        else:
+            self.summary.pack_forget()
+        self.draw()
+
+    def draw(self, event=None):
+        p = self.app.palette
+        scale = scale_for(self)
+        small = min(1.45, scale)
+        self.badge.configure(bg=p['control'], fg=p['muted'])
+        frame = (round(NAME_X*small)-GAP, round(26*small))
+        paint_text(self.badge, '预览', p['muted'], round(12*small), bold=True, frame=frame)
+        corners(self.badge, p['surface'], max(5, (frame[0]-round(24*small))//2))
+        self.help.configure(bg=p['surface'], fg=p['muted'])
+        paint_control(self.help, 'info', p['muted'], scale=min(1.5, scale))
+        self.title.configure(bg=p['surface'], fg=p['text'])
+        self.title._hint = self.item.name if self.item else '选择文件查看预览'
+        def fit(widget):
+            font = widget.cget('font')
+            return elide(widget._hint, widget.winfo_width()-GAP,
+                         lambda s: int(self.tk.call('font', 'measure', font, s)))
+        paint_text(self.title, fit(self.title), p['text'], round(19*scale), bold=True)
+        if not self.item or not self.item.is_dir:
+            return
+        self.summary.configure(bg=p['control'])
+        corners(self.summary, p['surface'], 14)
+        self.total.configure(bg=p['control'], fg=p['accent'])
+        self.location.configure(bg=p['control'], fg=p['muted'])
+        self.location._hint = str(self.item.path)
+        paint_text(self.location, fit(self.location), p['muted'], round(13*scale))
+        paint_text(self.total, '' if self.count is None else f'{self.count} 项', p['accent'], round(13*scale))
+
+
+class DirectoryPreview:
+    """Bound the worker result. Create and retain native images only on the GUI thread."""
+    def __init__(self, path, entries):
+        self.count = len(entries)
+        self.items = entries[:200]
+        lines = [f'目录：{path}  ·  {self.count} 项', '按 Enter 进入。', '']
+        lines.extend(entry.name for entry in self.items)
+        self.note = ''
+        if not self.count:
+            self.note = '空目录'
+        elif self.count > len(self.items):
+            self.note = f'仅显示前 {len(self.items)} 项，请进入目录查看更多'
+        if self.note:
+            lines.append(self.note)
+        self.text = '\n'.join(lines)
+
+    def render(self, app):
+        widget = app.preview
+        p = app.palette
+        scale = scale_for(widget)
+        app.preview_heading.count = self.count
+        app.preview_heading.draw()
+        widget.tag_configure('directory_hint', foreground=p['muted'],
+                             font=('Microsoft YaHei UI', -round(13*scale)), lmargin1=12,
+                             spacing1=6, spacing3=8)
+        widget.tag_configure('directory_name', foreground=p['text'],
+                             font=('Microsoft YaHei UI', -round(15*scale)),
+                             lmargin2=round(NAME_X*scale))
+        widget.insert('end', '按 Enter 进入目录\n', 'directory_hint')
+        icons = widget._directory_icons = {}
+        size = round(22*scale)
+        for item in self.items:
+            kind = file_kind(item)
+            if Image:
+                if kind not in icons:
+                    icons[kind] = ImageTk.PhotoImage(artwork(kind, size), master=widget)
+                widget.image_create('end', image=icons[kind], padx=round(12*scale), align='center')
+            widget.insert('end', item.name+'\n', 'directory_name')
+        if self.note:
+            widget.insert('end', self.note, 'directory_hint')

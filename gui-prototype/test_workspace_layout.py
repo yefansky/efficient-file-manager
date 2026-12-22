@@ -5,6 +5,7 @@ exercised without posting a native popup; physical menu opening is not tested.
 """
 import ctypes
 from ctypes import wintypes
+import gc
 import os
 import queue
 import tempfile
@@ -54,7 +55,7 @@ class WorkspaceLayoutTests(unittest.TestCase):
         if not desktop: self.fail(f'CreateDesktopW failed: {ctypes.get_last_error()}')
         results = queue.Queue()
 
-        def work():
+        def check_workspace():
             root = None
             try:
                 if not user32.SetThreadDesktop(desktop):
@@ -77,6 +78,9 @@ class WorkspaceLayoutTests(unittest.TestCase):
                                         for pane in (app.left, app.right):
                                             assert pane.search.winfo_ismapped(), (theme, width, zoom, 'search hidden')
                                             assert pane.list.winfo_height() >= 50, (theme, width, zoom, pane.list.winfo_height())
+                                        x = pane.list.winfo_rootx()
+                                        assert pane.heading.label.winfo_rootx() == x == pane.column_name.winfo_rootx(), (theme, width, zoom, 'name alignment')
+                                        assert pane.path_row.winfo_width() == pane.search_row.winfo_width(), (theme, width, zoom, 'rail widths')
                                     for child in descendants(root):
                                         if not child.winfo_ismapped() or not isinstance(child, (tk.Button, tk.Menubutton, ttk.Combobox)):
                                             continue
@@ -120,6 +124,16 @@ class WorkspaceLayoutTests(unittest.TestCase):
                     try: root.destroy()
                     except Exception: pass
 
+        # A destroyed Tk root may still be part of a reference cycle. Collect
+        # each interpreter's cycles on its owner thread, including earlier
+        # tests' roots, before handing control to another thread.
+        def work():
+            try:
+                check_workspace()
+            finally:
+                gc.collect()
+
+        gc.collect()
         thread = threading.Thread(target=work, daemon=True)
         thread.start(); thread.join(30)
         try:

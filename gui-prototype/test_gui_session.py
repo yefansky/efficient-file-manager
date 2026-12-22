@@ -111,6 +111,11 @@ class GuiSessionTests(unittest.TestCase):
         pump(self.root, lambda: app.left.current_path is not None and app.right.current_path is not None)
         self.root.deiconify(); self.root.update()
         pane = app.left
+        # The daily workspace starts with a collapsed directory tab strip.
+        pane.heading.button.invoke()
+        self.root.update()
+        self.assertTrue(pane.tab_bar.winfo_ismapped())
+        x, y, width, height = pane.tab_bar.bbox(0)
         events = []
 
         def descendants(widget):
@@ -137,7 +142,8 @@ class GuiSessionTests(unittest.TestCase):
 
         self.root.after(50, choose)
         self.root.after(100, fill_dialog)
-        pane.tab_context_menu(SimpleNamespace(x=10, y=10, x_root=200, y_root=200))
+        pane.tab_context_menu(SimpleNamespace(x=int(x+width/2), y=int(y+height/2),
+                                               x_root=200, y_root=200))
         pump(self.root, lambda: pane.tab_states[0]['name'] == '常用目录')
         self.assertEqual(events, ['重命名/锁定此标签…', 'input'])
         self.assertEqual(pane.tab_bar.tab(0, 'text'), '常用目录')
@@ -157,7 +163,24 @@ class GuiSessionTests(unittest.TestCase):
         app.save_session(); app.close()
         store = SessionStore(self.session); store.acquire()
         try:
-            self.assertEqual(store.load(), original)
+            saved = store.load()
+            # Saving upgrades v1 to v2. Check the added lock fields and every
+            # original path, alias, pin and active position, including the offline tab.
+            expected = {'version': 2}
+            for side in ('left', 'right'):
+                legacy = original[side]
+                expected[side] = {'active': legacy['active'], 'tabs': [
+                    dict(tab, lock_mode=None, lock_root=None) for tab in legacy['tabs']]}
+            self.assertEqual(saved, expected)
+        finally:
+            store.close()
+        # Further loads of the current schema must preserve the entire snapshot.
+        app = self.start()
+        pump(self.root, lambda: app.left.path_error and app.right.current_path)
+        app.save_session(); app.close()
+        store = SessionStore(self.session); store.acquire()
+        try:
+            self.assertEqual(store.load(), saved)
         finally:
             store.close()
 

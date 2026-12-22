@@ -3,7 +3,8 @@ try:
     from PIL import Image, ImageDraw, ImageTk
 except ImportError:
     Image = None
-from soft_edges import corners
+from soft_edges import corners, rounded_image
+from workspace_icons import paint_control, scale_for, type_name
 import time
 import tkinter as tk
 from tkinter import font
@@ -11,6 +12,18 @@ from tkinter import font
 
 class WorkspaceList(tk.Listbox):
     """Route focus requests from tabs, preview and navigation to the visible view."""
+    on_selection = None
+
+    def selection_set(self, first, last=None):
+        super().selection_set(first, last)
+        if self.on_selection:
+            self.on_selection()
+
+    def selection_clear(self, first, last=None):
+        super().selection_clear(first, last)
+        if self.on_selection:
+            self.on_selection()
+
     def focus_set(self):
         shelf = getattr(self.master.master, 'shelf', None)
         if shelf is not None and shelf.enabled:
@@ -28,19 +41,23 @@ class ViewSwitch(tk.Frame):
             button = tk.Button(self, text=label, command=lambda value=bool(mode): self.select(value),
                                relief='flat', bd=0, padx=15, pady=6, cursor='hand2',
                                font=('Microsoft YaHei UI', 9))
-            button.pack(side='left',padx=2,pady=2)
+            button.pack(side='left', padx=(0, 4) if not mode else 0, pady=3)
             self.buttons.append(button)
         self.restyle()
 
-    def restyle(self):
+    def restyle(self, scale=None):
         p = self.app.palette
         self.configure(bg=p['surface'])
+        scale = scale or getattr(self, '_paint_scale', None) or scale_for(self)
+        self._paint_scale = scale
         for mode, button in enumerate(self.buttons):
             selected = mode == self.floating
-            fill = p['primary' if selected else 'surface']
-            button.configure(bg=fill, fg=p['accent' if selected else 'muted'],
-                             activebackground=fill, activeforeground=p['accent'])
-            corners(button, p['surface'], 16)
+            fill = p['accent' if selected else 'control']
+            ink = p['surface' if selected else 'muted']
+            button.configure(bg=fill, fg=ink, activebackground=fill,
+                             activeforeground=ink, highlightthickness=0)
+            paint_control(button, ('list', 'shelf')[mode], ink, button.cget('text'), scale=scale)
+            corners(button, p['surface'], min(15, round(12*scale)))
 
     def select(self, floating):
         self.floating = floating
@@ -57,6 +74,7 @@ class FolderShelf(tk.Canvas):
         self.faces = [font.Font(self, family='Microsoft YaHei UI', size=-size, weight=weight)
                       for size, weight in [(12, 'normal'), (14, 'bold')]]
         self.sprites = {}
+        self._caption_chip = None
         self.enabled = False
         self.bar = bar
         self.rows = range(0)
@@ -89,7 +107,8 @@ class FolderShelf(tk.Canvas):
     def restyle(self):
         self.clear_hover()
         self.sprites.clear()
-        self.config(bg=self.pane.app.palette['field'] if self.pane.app.theme_name != '石墨' else '#f3f3ef')
+        self._caption_chip = None
+        self.config(bg=self.pane.app.palette['field'])
         self.draw()
 
     def clear_hover(self, event=None):
@@ -132,7 +151,7 @@ class FolderShelf(tk.Canvas):
             self.bar.pack(side='right', fill='y')
             box.pack(fill='both', expand=True)
             self.pane.margins.show(True)
-            self.pane.columns.pack(before=self.area,fill='x',padx=14,pady=(4,3))
+            self.pane.show_columns(before=self.area)
             if box.curselection():
                 box.see(box.curselection()[0])
 
@@ -164,6 +183,7 @@ class FolderShelf(tk.Canvas):
         self.stop()
         self.delete('all')
         self.sprites.clear()
+        self._caption_chip = None
         self.faces.clear()
         self.title_face = None
         super().destroy()
@@ -310,7 +330,8 @@ class FolderShelf(tk.Canvas):
         w, h = self.winfo_width(), self.winfo_height()
         if not self.enabled or min(w,h) < 10:
             return
-        ink, muted = '#252b32', '#555e64'
+        p = self.pane.app.palette
+        ink, muted = p['text'], p['muted']
         count = len(self.rows)
         if not count:
             label = '没有匹配项' if self.pane.filter_active else '此目录为空'
@@ -320,10 +341,9 @@ class FolderShelf(tk.Canvas):
             return
         item = self.entry(self.target)
         selected = self.pane.list.curselection()
-        colors = ('#254186','#3357ac','#da9118','#dfb22a','#ab3444','#387d89','#139995')
         def marker(i):
-            return colors[i % len(colors)] if self.entry(i).is_dir else '#456a78'
-        kind = '文件夹' if item.is_dir else (item.path.suffix[1:10].upper() or '文件')
+            return '#f3bb63' if self.entry(i).is_dir else '#91d2d2'
+        kind = type_name(item)
         small = h < 260
         if not small:
             detail = f'已选 {len(selected)} 项' if len(selected)>1 else kind
@@ -376,10 +396,14 @@ class FolderShelf(tk.Canvas):
                 text = self.fit(name,self.faces[0],width-4)
                 if not self.entry(i).is_dir and text != name:
                     text = name[:2]+'…'
-                fill = marker(i)
-                fg = '#25242b' if fill in ('#da9118','#dfb22a','#139995') else 'white'
-                self.create_rectangle(left,top,left+width,top+17,outline='',fill=fill)
-                self.create_text(left+width/2,top+8,text=text,fill=fg,font=self.faces[0])
+                current = i == self.target
+                if current and Image:
+                    chip_size = round(width)
+                    if not self._caption_chip or self._caption_chip.width() != chip_size:
+                        self._caption_chip = rounded_image(self, chip_size, 23, 10, p['primary'], p['field'])
+                    self.create_image(left+width/2, top+8, image=self._caption_chip)
+                self.create_text(left+width/2, top+8, text=text,
+                                 fill=p['accent'] if current else muted, font=self.faces[0])
                 self.labels.append((i,left,top,left+width))
 
     def sheet(self, x, y, a, h, tint, focus, folder):
@@ -402,19 +426,37 @@ class FolderShelf(tk.Canvas):
             else:
                 self.create_polygon([(x+u,y+v) for u,v in uv], fill=color, outline=stroke or '')
 
-        face = '#35363e' if folder else '#526471'
-        rim = '#55555c' if folder else '#687882'
-        alpha = int(174 + 55*focus)
-        contour = [(-1,-.93),(-.92,-1),(.59,-1),(1,-.65),(1,1),(-1,1)]
-        plane(contour,face,alpha,rim)
+        def soft(points, amount=.12):
+            # Blend each corner on the original screen plane. Motion never changes its angle.
+            result = []
+            for i, (u, v) in enumerate(points):
+                x0, y0 = points[i-1]
+                x1, y1 = points[(i+1) % len(points)]
+                for step in range(6):
+                    t = step/5
+                    a0, a1 = amount*(1-t)**2, amount*t**2
+                    result.append((u+(x0-u)*a0+(x1-u)*a1, v+(y0-v)*a0+(y1-v)*a1))
+            return result
+
+        dark = self.pane.app.theme_name == '石墨'
+        idle = '#627f91' if dark else '#687f89'
+        active = '#278c83' if dark else '#176b65'
+        face = '#' + ''.join(f'{round(int(idle[k:k+2], 16)*(1-focus)+int(active[k:k+2], 16)*focus):02x}'
+                             for k in (1, 3, 5))
+        alpha = int(174 + 65*focus)
         if folder:
-            plane([(-.99,-.92),(-.91,-.98),(.58,-.98),(.98,-.64),(.98,-.47),(-.99,-.47)],
-                  '#46454c',alpha-52)
+            # A tab, a sheet of paper and a translucent front cover.
+            plane(soft([(-1,-1),(-.18,-1),(.08,-.8),(1,-.8),(1,1),(-1,1)]), face, alpha)
+            plane(soft([(-.88,-.66),(.88,-.66),(.88,.48),(-.88,.48)]), '#f2f5ef', 222)
+            contour = [(-1,-.51),(1,-.51),(1,1),(-1,1)]
         else:
-            plane([(.59,-1),(.59,-.65),(1,-.65)],'#e0e7e7',230)
-        plane([(.62,.45),(.95,.45),(.95,.94),(.62,.94)],tint)
-        for y0,length in [(-.37,.65),(-.24,.31)]:
-            plane([(-.65,y0),(length,y0),(length,y0+.04),(-.65,y0+.04)],'#f6f5ef',165)
+            contour = [(-1,-1),(.46,-1),(1,-.52),(1,1),(-1,1)]
+        plane(soft(contour), face, alpha, '#87abae' if dark else '#617e83')
+        if not folder:
+            plane(soft([(.45,-1),(.45,-.5),(1,-.5)]), '#deeaea', 210)
+        plane(soft([(.34,.65),(.8,.65),(.8,.8),(.34,.8)], .35), tint)
+        for y0, length in [(-.29, .48), (-.14, .12)]:
+            plane([(-.68, y0), (length, y0), (length, y0+.045), (-.68, y0+.045)], '#f4f7f5', 170)
         if Image:
             sprite = ImageTk.PhotoImage(tile.resize((size,size),Image.LANCZOS), master=self)
             if len(self.sprites)>=96:

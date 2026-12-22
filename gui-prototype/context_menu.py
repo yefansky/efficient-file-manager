@@ -17,6 +17,7 @@ import tkinter as tk
 from tkinter import messagebox
 from shortcut_settings import DEFAULTS, display_shortcuts
 from vcs_icons import native_icons
+from workspace_icons import menu_art
 
 
 class ExternalToolError(Exception):
@@ -383,29 +384,30 @@ class ContextMenu:
             if kind == 'git':
                 icon.put('#ffffff', to=(7, 4, 9, 12))
             menu._vcs_icons[kind] = icon
-        def add(label, callback, enabled=True):
+        def add(label, callback, enabled=True, *, icon=None):
             current = getattr(self.parent, '_shortcut_values', DEFAULTS)
-            menu.add_command(label=display_shortcuts(label, current), command=callback, state='normal' if enabled else 'disabled')
+            menu.add_command(label=display_shortcuts(label, current), command=callback,
+                             state='normal' if enabled else 'disabled', **menu_art(menu, icon, enabled))
         if frozen is not None and not multi:
             action = 'enter' if directory else 'open'
-            add('打开 / 进入  Enter', lambda: self._callback(action, frozen), action in self.callbacks)
-            add('复制到另一侧  F5', lambda: self._callback('copy', frozen), 'copy' in self.callbacks)
-            add('剪切迁移到另一侧  F6', lambda: self._callback('move', frozen), 'move' in self.callbacks)
+            add('打开 / 进入  Enter', lambda: self._callback(action, frozen), action in self.callbacks, icon='open')
+            add('复制到另一侧  F5', lambda: self._callback('copy', frozen), 'copy' in self.callbacks, icon='copy')
+            add('剪切迁移到另一侧  F6', lambda: self._callback('move', frozen), 'move' in self.callbacks, icon='move')
             if not directory:
-                add('用默认程序打开', lambda: self._notice(lambda: open_external(frozen)))
-                add('选择外部程序打开…', lambda: self._notice(lambda: open_external(frozen, choose_application=True)))
+                add('用默认程序打开', lambda: self._notice(lambda: open_external(frozen)), icon='external')
+                add('选择外部程序打开…', lambda: self._notice(lambda: open_external(frozen, choose_application=True)), icon='plugins')
             else:
-                add('在此文件夹打开控制台', lambda: self._notice(lambda: open_console(frozen)))
+                add('在此文件夹打开控制台', lambda: self._notice(lambda: open_console(frozen)), icon='console')
             menu.add_separator()
             def choose():
                 value = self.comparison.select_first(frozen)
                 self._callback('comparison_changed', value)
-            add('选为比较第一项  Ctrl+Shift+1', lambda: self._notice(choose))
-            add('与第一项比较  Ctrl+Shift+2', lambda: self._notice(lambda: self.comparison.compare(frozen)), self.comparison.first is not None)
+            add('选为比较第一项  Ctrl+Shift+1', lambda: self._notice(choose), icon='pin')
+            add('与第一项比较  Ctrl+Shift+2', lambda: self._notice(lambda: self.comparison.compare(frozen)), self.comparison.first is not None, icon='compare')
             if self.comparison.first is not None:
                 def clear():
                     self.comparison.clear(); self._callback('comparison_changed', None)
-                add('取消比较第一项', clear)
+                add('取消比较第一项', clear, icon='clear')
             menu.add_separator()
             with self._status_lock:
                 cached = self._status_cache.get(str(frozen))
@@ -443,19 +445,21 @@ class ContextMenu:
                                         self._vcs_action(k, frozen, l, c))
                 menu.add_cascade(label=f'{kind.upper()} 操作', image=vcs_icon(kind), compound='left', menu=submenu)
             menu.add_separator()
-            add('在资源管理器中定位', lambda: self._notice(lambda: reveal_in_explorer(frozen)))
-            add('属性', lambda: self._notice(lambda: show_properties(frozen)))
+            add('在资源管理器中定位', lambda: self._notice(lambda: reveal_in_explorer(frozen)), icon='search')
+            add('属性', lambda: self._notice(lambda: show_properties(frozen)), icon='info')
             menu.add_separator()
-        for label, name in (('剪切  Ctrl+X', 'cut_files'), ('复制  Ctrl+C', 'copy_files'),
-                            ('粘贴  Ctrl+V', 'paste_files'), ('删除到回收站  Delete', 'recycle_files'),
-                            ('永久删除  Shift+Delete', 'delete_files')):
+        for label, name, icon in (('剪切  Ctrl+X', 'cut_files', 'cut'),
+                                  ('复制  Ctrl+C', 'copy_files', 'copy'),
+                                  ('粘贴  Ctrl+V', 'paste_files', 'paste'),
+                                  ('删除到回收站  Delete', 'recycle_files', 'trash'),
+                                  ('永久删除  Shift+Delete', 'delete_files', 'delete')):
             if name in self.callbacks:
-                add(label, lambda n=name: self._callback(n))
+                add(label, lambda n=name: self._callback(n), icon=icon)
         if 'paste_files' in self.callbacks:
             menu.add_separator()
         if 'console_current' in self.callbacks:
-            add('在当前目录打开控制台', lambda: self._callback('console_current'))
-        add('刷新  Ctrl+R', lambda: self._callback('refresh'), 'refresh' in self.callbacks)
+            add('在当前目录打开控制台', lambda: self._callback('console_current'), icon='console')
+        add('刷新  Ctrl+R', lambda: self._callback('refresh'), 'refresh' in self.callbacks, icon='refresh')
         return menu
 
     def show(self, x, y, path=None, is_dir=False, *, multi=False):

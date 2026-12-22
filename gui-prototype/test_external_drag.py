@@ -20,6 +20,8 @@ class FakeList:
         self.bindings, self.callbacks = {}, {}
     def bind(self, name, callback, **kwargs): self.bindings[name] = callback
     def register(self, callback): self.callbacks['callback'] = callback; return 'callback'
+    selection = ()
+    def curselection(self): return self.selection
     def size(self): return 3
     def nearest(self, y): return y // 20
     def bbox(self, row): return (0, row * 20, 200, 20)
@@ -53,6 +55,9 @@ class DragTests(unittest.TestCase):
             capture(SimpleNamespace(y=5)); self.assertEqual(init(), 'refuse_drop')
             capture(SimpleNamespace(y=25)); self.assertEqual(init(), (('copy',), ('DND_Files', (str(file),), 'DND_Text', str(file))))
             capture(SimpleNamespace(y=45)); self.assertEqual(init(), (('copy',), ('DND_Files', (str(directory),), 'DND_Text', str(directory))))
+            widget.selection = (1, 2)
+            capture(SimpleNamespace(y=25)); self.assertEqual(init(), 'refuse_drop')
+            widget.selection = (1,)
             pane.search_pending = True
             capture(SimpleNamespace(y=45)); self.assertEqual(init(), 'refuse_drop')
             self.assertTrue(file.exists())

@@ -178,10 +178,13 @@ class WrappedTabs(tk.Canvas):
             if x and x + width > available:
                 x = 0; y += row_height; row_height = 0
             self._boxes.append((x, y, width, height))
-            self.create_rectangle(x, y, x + width - 1, y + height - 1,
-                                  fill=palette.get('surface' if selected else 'tab', '#eee'),
-                                  outline=palette.get('accent' if selected else 'border', '#888'))
-            self.create_text(x + width / 2, y + height / 2, text='\n'.join(lines), font=face,
-                             fill=palette.get('text' if selected else 'tab_text', '#111'), justify='center')
+            self._draw_tab(x, y, width, height, selected, lines, face, palette)
             x += width; row_height = max(row_height, height)
         self._content_height = y + row_height
+
+    def _draw_tab(self, x, y, width, height, selected, lines, face, palette):
+        self.create_rectangle(x, y, x + width - 1, y + height - 1,
+                              fill=palette.get('surface' if selected else 'tab', '#eee'),
+                              outline=palette.get('accent' if selected else 'border', '#888'))
+        self.create_text(x + width / 2, y + height / 2, text='\n'.join(lines), font=face,
+                         fill=palette.get('text' if selected else 'tab_text', '#111'), justify='center')
