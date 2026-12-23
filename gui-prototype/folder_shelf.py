@@ -13,6 +13,37 @@ from tkinter import font
 class WorkspaceList(tk.Listbox):
     """Route focus requests from tabs, preview and navigation to the visible view."""
     on_selection = None
+    row_text = None
+
+    def replace_rows(self, count, row_text, *, custom_paint):
+        """Use native row geometry but skip measuring offscreen names on Windows.
+
+        The canvas already draws names from the pane model. Empty slots preserve
+        native hit testing, paging, multi-selection and drag indices. Keep the
+        normal text renderer for small lists and whenever the canvas is absent.
+        """
+        self.delete(0, 'end')
+        self.row_text = row_text if custom_paint and count >= 256 else None
+        self.insert('end', '上一级    ..')
+        if count:
+            labels = [''] * count if self.row_text else [row_text(i) for i in range(count)]
+            self.insert('end', *labels)
+
+    def get(self, first, last=None):
+        if self.row_text is None or not self.size():
+            return super().get(first, last)
+        def index(value):
+            return self.size() - 1 if str(value) == 'end' else self.index(value)
+        def label(row):
+            return self.row_text(row - 1) if row else super(WorkspaceList, self).get(0)
+        start = index(first)
+        if last is None:
+            return label(start) if 0 <= start < self.size() else ''
+        return tuple(label(i) for i in range(max(0, start), min(index(last) + 1, self.size())))
+
+    def destroy(self):
+        self.row_text = None
+        super().destroy()
 
     def selection_set(self, first, last=None):
         super().selection_set(first, last)
@@ -76,6 +107,8 @@ class FolderShelf(tk.Canvas):
         self.faces = [font.Font(self, family='Microsoft YaHei UI', size=-size, weight=weight)
                       for size, weight in [(12, 'normal'), (14, 'bold')]]
         self.sprites = {}
+        self._fitted = {}
+        self._frame_key = None
         self._caption_chip = None
         self.enabled = False
         self.bar = bar
@@ -108,6 +141,8 @@ class FolderShelf(tk.Canvas):
 
     def restyle(self):
         self.clear_hover()
+        self._frame_key = None
+        self._fitted.clear()
         self.sprites.clear()
         self._caption_chip = None
         self.config(bg=self.pane.app.palette['field'])
@@ -159,6 +194,8 @@ class FolderShelf(tk.Canvas):
 
     def reset(self):
         self.stop()
+        self._frame_key = None
+        self._fitted.clear()
         self.last_click = self.hover_row = None
         self.rows = range(1, len(self.pane.visible_indices)+1)
         self.target = self.position = 0
@@ -201,6 +238,11 @@ class FolderShelf(tk.Canvas):
             return
         self.stop()
         self.target = index
+        if not self.enabled:
+            self.position = index
+            self.offset = max(index-6, min(index, round(self.offset)))
+            self.weights = {index: 1.0}
+            return
         # The rack stays put until the cursor crosses a visible end.
         origin = self.offset
         end = max(index-6, min(index, round(origin)))
@@ -217,10 +259,13 @@ class FolderShelf(tk.Canvas):
                             if i != index and v*(1-progress) > .001}
             self.weights[index] = previous[index]+(1-previous[index])*progress
             self.position = max(self.weights, key=self.weights.get)
+            frame_start = time.monotonic()
             self.draw()
             if t < 1:
-                self.job = self.after(15, step)
-        step()
+                elapsed = round((time.monotonic()-frame_start)*1000)
+                self.job = self.after(max(1, 16-elapsed), step)
+        # A repeated key may retarget the shelf before the next frame.
+        self.job = self.after_idle(step)
 
     def wheel(self, event):
         if event.state & 4:
@@ -278,9 +323,13 @@ class FolderShelf(tk.Canvas):
         pane.selection_changed()
 
     def key(self, event):
+        self.pane.tab_bar.flush_selection()
         if event.keysym == 'Up' and event.state & 0x20000:
             return  # Alt+Up belongs to the workspace, including in shelf view.
         if event.keysym in ('Left', 'Right', 'Up', 'Down', 'Home', 'End', 'Prior', 'Next'):
+            if self.pane.nav_pending and not event.state & 1 and event.keysym in ('Left', 'Right', 'Up', 'Down'):
+                self.pane._nav_moves.append(1 if event.keysym in ('Right', 'Down') else -1)
+                return 'break'
             if self.rows and not self.pane.nav_pending and not self.pane.search_pending:
                 last = len(self.rows)-1
                 delta = {'Left':-1, 'Right':1, 'Up':-1, 'Down':1, 'Home':-self.target,
@@ -290,6 +339,7 @@ class FolderShelf(tk.Canvas):
         return self.pane.on_list_key(event)
 
     def enter(self, event):
+        self.pane.tab_bar.flush_selection()
         if self.rows and not self.pane.nav_pending and not self.pane.search_pending:
             self.choose(self.target)
             return self.pane.open_selected(event)
@@ -319,22 +369,38 @@ class FolderShelf(tk.Canvas):
             self.click(event)
         self.last_click = None
 
-    @staticmethod
-    def fit(name, face, width):
-        if face.measure(name) <= width:
-            return name
-        limit = min(60, len(name)//2)
-        while limit and face.measure(name[:limit]+'…'+name[-limit:]) > width:
-            limit -= 1
-        return name[:limit]+'…'+name[-limit:] if limit else '…'
+    def fit(self, name, face, width):
+        key = (name, str(face), int(width))
+        if key in self._fitted:
+            return self._fitted[key]
+        text = name
+        if face.measure(name) > width:
+            lo, hi = 0, min(60, len(name)//2)
+            while lo < hi:
+                mid = (lo+hi+1)//2
+                if face.measure(name[:mid]+'…'+name[-mid:]) <= width:
+                    lo = mid
+                else:
+                    hi = mid-1
+            text = name[:lo]+'…'+name[-lo:] if lo else '…'
+        if len(self._fitted) >= 96:
+            self._fitted.clear()
+        self._fitted[key] = text
+        return text
 
     def draw(self, event=None):
-        self.cards.clear()
-        self.labels.clear()
-        self.delete('all')
         w, h = self.winfo_width(), self.winfo_height()
         if not self.enabled or min(w,h) < 10:
             return
+        selected = self.pane.list.curselection()
+        frame = (w, h, self.target, self.offset, tuple(self.weights.items()), selected,
+                 self.pane.nav_pending, self.pane.path_error, self.pane.filter_active)
+        if self._frame_key == frame:
+            return
+        self._frame_key = frame
+        self.cards.clear()
+        self.labels.clear()
+        self.delete('all')
         p = self.pane.app.palette
         ink, muted = p['text'], p['muted']
         count = len(self.rows)
@@ -345,13 +411,14 @@ class FolderShelf(tk.Canvas):
             self.create_text(w/2,h/2,text=label,fill=muted,font=self.faces[1])
             return
         item = self.entry(self.target)
-        selected = self.pane.list.curselection()
         def marker(i):
             return '#f3bb63' if self.entry(i).is_dir else '#91d2d2'
         kind = type_name(item)
         small = h < 260
         if not small:
             detail = f'已选 {len(selected)} 项' if len(selected)>1 else kind
+            if self.pane.nav_pending:
+                detail = '正在读取…'
             self.create_text(22, 24, anchor='w', text=detail, fill=muted, font=self.faces[0])
             self.create_text(w-22,24,anchor='e', text=f'{self.target+1:02}  /  {count:02}',
                              fill=muted, font=('Consolas', -13))

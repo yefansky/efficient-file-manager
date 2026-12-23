@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk
+from tk_lifetime import keep_on_ui_thread
 
 MAX_ROWS = 5_000_000             # compact 64-bit offsets: <= 40 MiB
 MAX_LINE_BYTES = 2 * 1024 * 1024
@@ -40,6 +42,7 @@ def build_index(path, cancelled=lambda: False, on_first_page=None):
     path = Path(path)
     before = path.stat()
     offsets = array('Q')
+    last_yield = time.perf_counter()
     with path.open('rb') as stream:
         header = _line(stream)
         if not header: raise TabularError('文件为空，没有表头')
@@ -54,6 +57,9 @@ def build_index(path, cancelled=lambda: False, on_first_page=None):
             max_columns = max(max_columns, content.count('\t') + 1)
             if max_columns > 4096: raise TabularError('列数超过 4096，无法预览')
             offsets.append(offset)
+            if on_first_page and len(offsets) % 1024 == 0 and time.perf_counter()-last_yield >= .004:
+                time.sleep(.001)
+                last_yield = time.perf_counter()
             if len(offsets) > MAX_ROWS: raise TabularError(f'数据行超过 {MAX_ROWS}，无法完整建立索引')
             if len(offsets) == VISIBLE_ROWS and on_first_page is not None:
                 first_columns = columns + [f'未命名列 {index + 1}' for index in range(len(columns), max_columns)]
@@ -104,6 +110,7 @@ class TabularPreview(tk.Frame):
     """An 80-row/24-column viewport; index and filtering never run on Tk thread."""
     def __init__(self, parent, path, *, switch_to_list=None):
         super().__init__(parent)
+        keep_on_ui_thread(self)
         self.path = Path(path); self.closed = False; self.generation = 0
         self.results = queue.Queue(); self.offsets = array('Q'); self.filtered = None
         self.columns = []; self.signature = None; self.row_start = 0; self.col_start = 1; self.indexing = True
@@ -129,7 +136,7 @@ class TabularPreview(tk.Frame):
         self.rest.bind('<Configure>', self._viewport_resized, add='+')
         self.status = tk.StringVar(value='正在后台建立表格索引…')
         tk.Label(self, textvariable=self.status, anchor='w').pack(fill='x')
-        self.query.trace_add('write', self._schedule_filter)
+        self._query_trace = self.query.trace_add('write', self._schedule_filter)
         for widget in (self.first, self.rest):
             widget.bind('<Button-1>', self._select_cell, add='+')
             widget.bind('<Control-c>', self._copy_cell)
@@ -149,12 +156,22 @@ class TabularPreview(tk.Frame):
         self.first.bind('<<TreeviewSelect>>', lambda event: self._sync_selection(self.first, self.rest), add='+')
         self.rest.bind('<<TreeviewSelect>>', lambda event: self._sync_selection(self.rest, self.first), add='+')
         self.bind('<Destroy>', self._destroyed, add='+')
-        threading.Thread(target=self._window_worker, daemon=True, name='tab-window').start()
-        self._start_index(); self.poll_job = self.after(40, self._poll)
+        self._scan_stop = threading.Event()
+        self._window_stop = threading.Event()
+        threading.Thread(target=self._window_worker, args=(self.path, self.window_requests, self.results),
+                         daemon=True, name='tab-window').start()
+        self._quick_poll_until = time.perf_counter()+.4
+        self._start_index(); self.poll_job = self.after(8, self._poll)
 
     def _destroyed(self, event):
         if event.widget is not self: return
+        self.query.trace_remove('write', self._query_trace)
         self.closed = True; self.generation += 1
+        self._scan_stop.set()
+        self._window_stop.set()
+        # A file or window worker may outlive this view. Drop the Tcl
+        # variables here instead of finalizing them in that worker.
+        self.query = self.status = None
         self.render_generation += 1
         try: self.window_requests.get_nowait()
         except queue.Empty: pass
@@ -166,18 +183,22 @@ class TabularPreview(tk.Frame):
 
     def _start_index(self):
         self.generation += 1; generation = self.generation
+        # A blocked reader must never keep the Tk view alive. Each worker
+        # receives only file data, a cancellation token and a result queue.
+        path, results, cancelled = self.path, self.results, self._scan_stop.is_set
         def work():
             def first_page(columns, offsets, signature):
-                if not self.closed and self.generation == generation:
-                    self.results.put(('partial', generation, (columns, offsets, signature), None))
-            try: value = build_index(self.path, lambda: self.closed or self.generation != generation, first_page); error = None
+                if not cancelled():
+                    results.put(('partial', generation, (columns, offsets, signature), None))
+            try: value = build_index(path, cancelled, first_page); error = None
             except (OSError, TabularError) as exc: value, error = None, str(exc)
-            if not self.closed and self.generation == generation: self.results.put(('index', generation, value, error))
+            if not cancelled(): results.put(('index', generation, value, error))
         threading.Thread(target=work, daemon=True, name='tab-index').start()
 
     def _schedule_filter(self, *_):
         if not self.signature or self.indexing: return
         self.generation += 1
+        self._scan_stop.set()
         if self.search_job: self.after_cancel(self.search_job)
         self.search_job = self.after(200, self._start_filter)
 
@@ -186,10 +207,13 @@ class TabularPreview(tk.Frame):
         if not query:
             self.filtered = None; self.row_start = 0; self._refresh(); return
         self.status.set('正在后台筛选…')
+        self._scan_stop = threading.Event()
+        path, offsets, signature = self.path, self.offsets, self.signature
+        results, cancelled = self.results, self._scan_stop.is_set
         def work():
-            try: value = filter_rows(self.path, self.offsets, query, self.signature, lambda: self.closed or self.generation != generation); error = None
+            try: value = filter_rows(path, offsets, query, signature, cancelled); error = None
             except (OSError, TabularError) as exc: value, error = None, str(exc)
-            if not self.closed and self.generation == generation: self.results.put(('filter', generation, value, error))
+            if not cancelled(): results.put(('filter', generation, value, error))
         threading.Thread(target=work, daemon=True, name='tab-filter').start()
 
     def clear_filter(self, event=None):
@@ -218,20 +242,21 @@ class TabularPreview(tk.Frame):
                 elif kind == 'filter' and value is not None:
                     self.filtered = value; self.row_start = 0; self._refresh()
         except queue.Empty: pass
-        self.poll_job = self.after(40, self._poll)
+        delay = 8 if time.perf_counter() < self._quick_poll_until else 40
+        self.poll_job = self.after(delay, self._poll)
 
-    def _window_worker(self):
+    @staticmethod
+    def _window_worker(path, requests, results):
         while True:
-            request = self.window_requests.get()
+            request = requests.get()
             if request is None: return
-            generation, start, offsets, indices, signature = request
+            generation, start, offsets, indices, signature, cancelled = request
             try:
-                value = read_window(self.path, offsets, indices, start, VISIBLE_ROWS, signature,
-                                    lambda: self.closed or generation != self.render_generation)
+                value = read_window(path, offsets, indices, start, VISIBLE_ROWS, signature, cancelled)
                 error = None
             except (OSError, TabularError) as exc: value, error = None, str(exc)
-            if not self.closed and generation == self.render_generation:
-                self.results.put(('window', generation, value, error))
+            if not cancelled():
+                results.put(('window', generation, value, error))
 
     def _refresh(self):
         if not self.columns or not self.signature: return
@@ -248,10 +273,14 @@ class TabularPreview(tk.Frame):
         for key, title in zip(keys, visible):
             self.rest.heading(key, text=title); self.rest.column(key, width=150, minwidth=60, stretch=False)
         self.render_generation += 1
-        request = (self.render_generation, self.row_start, self.offsets, self.filtered, self.signature)
+        self._window_stop.set()
+        self._window_stop = threading.Event()
+        request = (self.render_generation, self.row_start, self.offsets, self.filtered,
+                   self.signature, self._window_stop.is_set)
         try: self.window_requests.get_nowait()
         except queue.Empty: pass
         self.window_requests.put_nowait(request)
+        self._quick_poll_until = time.perf_counter()+.2
         self.status.set('正在读取可见行…')
 
     def _display_rows(self, rows, clipped):

@@ -34,6 +34,34 @@ class BuiltinPreviewTests(unittest.TestCase):
         excel = self.base/'表格.xlsx'; book = Workbook(); sheet = book.active; sheet.append(['编号','中文']); sheet.append([1,'示例']); book.save(excel)
         result = self.registry.prepare(excel); self.assertIn('编号\t中文', result.text); self.assertIn('1\t示例', result.text)
 
+    def test_reduced_photo_preserves_orientation_and_png_alpha(self):
+        from io import BytesIO
+        from PIL import Image
+        photo = self.base/'portrait.jpg'
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new('RGB', (4000, 2000), 'red').save(photo, exif=exif)
+        result = self.registry.prepare(photo)
+        self.assertIn('4000 × 2000', result.text)
+        with Image.open(BytesIO(result.image_png)) as preview:
+            self.assertEqual(preview.size, (500, 1000))
+        transparent = self.base/'translucent.png'
+        Image.new('RGBA', (40, 60), (10, 20, 30, 99)).save(transparent)
+        with Image.open(BytesIO(self.registry.prepare(transparent).image_png)) as preview:
+            self.assertEqual(preview.getpixel((10, 10)), (10, 20, 30, 99))
+
+    def test_excel_keeps_inner_blank_cells_and_trims_only_unused_columns(self):
+        from openpyxl import Workbook
+        book = Workbook()
+        book.active.append(['编号', None, '备注'])
+        book.active.append([0, '示例', None])
+        book.active.append([1, None, False])
+        file = self.base/'含空单元格.xlsx'
+        book.save(file)
+        result = self.registry.prepare(file)
+        lines = result.text.split('\n\n', 1)[1].split('\n')
+        self.assertEqual(lines[:3], ['编号\t\t备注', '0\t示例\t', '1\t\tFalse'])
+
     def test_registry_rejects_duplicate_and_cancellation(self):
         registry = PreviewRegistry(); registry.register(('.test',), lambda p,c: PreviewResult('text', 'ok'))
         with self.assertRaises(ValueError): registry.register(('.TEST',), lambda p,c: None)

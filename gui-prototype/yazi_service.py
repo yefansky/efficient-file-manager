@@ -1,10 +1,13 @@
 """Isolated read-only requests to the Yazi directory service."""
+import heapq
 import itertools
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import threading
+import time
 
 from core import Entry
 
@@ -22,6 +25,25 @@ class YaziServiceError(OSError):
     pass
 
 
+def _preview_rows(path, limit, cancelled):
+    """Bounded local snapshot for display only. Navigation still uses the VFS."""
+    total = 0
+    def rows():
+        nonlocal total
+        with os.scandir(path) as stream:
+            for item in stream:
+                if total % 64 == 0 and cancelled():
+                    raise YaziServiceError('目录请求已取消')
+                # Let the bridge resolve links, including broken links, with
+                # its normal timeout and error handling.
+                if item.is_symlink() or (hasattr(item, 'is_junction') and item.is_junction()):
+                    raise OSError('目录包含链接')
+                total += 1
+                yield item.name, item.is_dir(follow_symlinks=False)
+    shown = heapq.nsmallest(limit, rows(), key=lambda row: (not row[1], row[0].casefold()))
+    return path, [Entry(name, path/name, is_dir) for name, is_dir in shown], total
+
+
 class YaziDirectoryService:
     def __init__(self, executable, timeout=15):
         self.executable = Path(executable)
@@ -31,7 +53,26 @@ class YaziDirectoryService:
         self._children = set()
         self._closed = False
 
-    def list_directory(self, path):
+    def preview_directory(self, path, limit, cancelled):
+        # For ordinary fixed-drive folders, don't serialize and rebuild every
+        # absolute path just to display the first page. Remote and redirected
+        # folders keep process isolation. Never use this snapshot for actions.
+        path = Path(path)
+        if (os.name == 'nt' and path.is_absolute() and len(path.drive) == 2
+                and not self._closed and not cancelled()):
+            import ctypes
+            try:
+                if (ctypes.windll.kernel32.GetDriveTypeW(path.anchor) == 3
+                        and not os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    return _preview_rows(path, limit, cancelled)
+            except OSError:
+                pass
+        resolved, entries = self.list_directory(path, cancelled=cancelled)
+        return resolved, entries[:limit], len(entries)
+
+    def list_directory(self, path, *, cancelled=None):
+        if cancelled and cancelled():
+            raise YaziServiceError('目录请求已取消')
         path = Path(path).expanduser().absolute()
         request_id = next(self._ids)
         payload = json.dumps({'id': request_id, 'op': 'list', 'path': str(path)}, ensure_ascii=False) + '\n'
@@ -47,14 +88,30 @@ class YaziDirectoryService:
                 raise YaziServiceError(f'无法启动 Yazi 服务：{exc}') from exc
             self._children.add(child)
         try:
-            try:
-                stdout, stderr = child.communicate(payload.encode('utf-8'), timeout=self.timeout)
-            except subprocess.TimeoutExpired as exc:
-                child.kill(); child.communicate()
-                raise YaziServiceError(f'Yazi 目录请求超时（{self.timeout} 秒）') from exc
+            # A slow network folder must not keep a subprocess alive for every
+            # tab the user has passed. Poll only while a request is outstanding.
+            deadline = time.monotonic() + self.timeout
+            request = payload.encode('utf-8')
+            while True:
+                remaining = max(0, deadline-time.monotonic())
+                limit = min(.075, remaining) if cancelled else remaining
+                try:
+                    stdout, stderr = child.communicate(request, timeout=limit)
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    request = None  # communicate retries must not resend stdin.
+                    stale = cancelled and cancelled()
+                    if not stale and remaining > limit:
+                        continue
+                    child.kill(); child.communicate()
+                    if stale:
+                        raise YaziServiceError('目录请求已取消') from exc
+                    raise YaziServiceError(f'Yazi 目录请求超时（{self.timeout} 秒）') from exc
         finally:
             with self._lock:
                 self._children.discard(child)
+        if cancelled and cancelled():
+            raise YaziServiceError('目录请求已取消')
         if child.returncode != 0:
             detail = stderr.decode('utf-8', errors='replace').strip()
             raise YaziServiceError(f'Yazi 服务退出（{child.returncode}）：{detail}')
@@ -68,7 +125,9 @@ class YaziDirectoryService:
             if not isinstance(items, list):
                 raise ValueError('目录条目不是列表')
             entries = []
-            for item in items:
+            for index, item in enumerate(items):
+                if cancelled and index % 256 == 0 and cancelled():
+                    raise YaziServiceError('目录请求已取消')
                 if not isinstance(item, dict) or not isinstance(item.get('name'), str) or not isinstance(item.get('path'), str) or type(item.get('is_dir')) is not bool:
                     raise ValueError('目录条目格式错误')
                 entries.append(Entry(item['name'], Path(display_path(item['path'])), item['is_dir']))

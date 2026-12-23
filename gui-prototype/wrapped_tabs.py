@@ -82,7 +82,7 @@ class WrappedTabs(tk.Canvas):
 
     def tab(self, value, option=None, **options):
         item = self._tabs[self.index(value)]
-        if options:
+        if any(item.get(key) != value for key, value in options.items()):
             item.update(options)
             self.refresh()
         if option: return item[option.lstrip('-')]
@@ -102,6 +102,12 @@ class WrappedTabs(tk.Canvas):
     def _notify_select(self):
         self._select_job = None
         if self.on_select: self.on_select()
+
+    def flush_selection(self):
+        """A key for the file area belongs to the last tab already selected."""
+        if self._select_job is not None:
+            self.after_cancel(self._select_job)
+            self._notify_select()
 
     def bbox(self, value):
         i = self.index(value)
@@ -160,21 +166,25 @@ class WrappedTabs(tk.Canvas):
         self.delete('all')
         x = y = row_height = 0
         self._boxes = []
+        line_height = max(normal.metrics('linespace'), bold.metrics('linespace'))
         for item in self._tabs:
             selected = item['window'] == self._selected
             face = bold if selected else normal
             text = item.get('text', '')
             padding = 14
-            width = min(available, max(1, max(normal.measure(text), bold.measure(text)) + padding * 2))
+            measured = max(normal.measure(text), bold.measure(text))
+            width = min(available, max(1, measured + padding * 2))
             # Long names must remain readable even when one name exceeds a pane.
             limit = max(1, width - padding * 2)
-            lines, line = [], ''
-            for char in text:
-                if line and face.measure(line + char) > limit:
-                    lines.append(line); line = char
-                else: line += char
-            lines.append(line)
-            height = max(normal.metrics('linespace'), bold.metrics('linespace')) * len(lines) + 14
+            lines = [text]
+            if measured > limit:
+                lines, line = [], ''
+                for char in text:
+                    if line and face.measure(line + char) > limit:
+                        lines.append(line); line = char
+                    else: line += char
+                lines.append(line)
+            height = line_height * len(lines) + 14
             if x and x + width > available:
                 x = 0; y += row_height; row_height = 0
             self._boxes.append((x, y, width, height))

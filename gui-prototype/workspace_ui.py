@@ -3,12 +3,12 @@ import os
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
+from tkinter import font as tkfont, ttk
 
 from wrapped_tabs import WrappedTabs
 from soft_edges import corners, row_end, rounded_image
 from workspace_icons import (artwork, badge, control_width, file_kind, paint_control, paint_text, scale_for,
-                             symbol, text_tile, type_name)
+                             surface_photo, symbol, text_tile, type_name)
 
 try:
     from PIL import Image, ImageTk
@@ -178,29 +178,40 @@ class DirectoryTabs(WrappedTabs):
 
     def _draw(self, available, normal, bold, palette):
         self.configure(bg=palette['surface'])
-        self._tab_art = []
-        self._tab_shapes = {}
+        # The outlines and almost all labels survive a selection change.
+        # Keep only artwork used in this pass, local to this pane/interpreter.
+        self._previous_art, self._tab_art = getattr(self, '_tab_art', {}), {}
+        self._previous_shapes, self._tab_shapes = getattr(self, '_tab_shapes', {}), {}
         self._tab_pixels = round(13*scale_for(self))
-        super()._draw(available, normal, bold, palette)
+        try:
+            super()._draw(available, normal, bold, palette)
+        finally:
+            del self._previous_art, self._previous_shapes
 
     def _draw_tab(self, x, y, width, height, selected, lines, face, palette):
         if not Image or width < 8:
             return super()._draw_tab(x, y, width, height, selected, lines, face, palette)
         # Inset the stroke inside the existing hit box so adjacent tabs never
         # share a border and selection cannot cause a different line break.
-        key = (width, height, selected)
+        fill = palette['primary' if selected else 'surface']
+        edge = palette['tab_active_edge' if selected else 'tab_edge']
+        key = (width, height, fill, palette['surface'], edge, selected)
         if key not in self._tab_shapes:
-            self._tab_shapes[key] = rounded_image(
+            self._tab_shapes[key] = self._previous_shapes.get(key) or rounded_image(
                 self, width-4, height-4, min(11, (height-4)//3),
-                palette['primary' if selected else 'surface'], palette['surface'],
-                outline=palette['tab_active_edge' if selected else 'tab_edge'])
+                fill, palette['surface'], outline=edge)
         self.create_image(x+2, y+2, anchor='nw', image=self._tab_shapes[key])
         ink = palette['accent' if selected else 'tab_text']
         text = '\n'.join(lines)
-        tile = text_tile(text, ink, self._tab_pixels, selected)
-        if tile and tile.width <= width-6:
-            photo = ImageTk.PhotoImage(tile, master=self)
-            self._tab_art.append(photo)
+        label = text, ink, self._tab_pixels, selected, fill
+        if label not in self._tab_art:
+            if label in self._previous_art:
+                self._tab_art[label] = self._previous_art[label]
+            else:
+                tile = text_tile(text, ink, self._tab_pixels, selected)
+                self._tab_art[label] = surface_photo(self, tile, fill) if tile else None
+        photo = self._tab_art[label]
+        if photo and photo.width() <= width-6:
             self.create_image(x+width/2, y+height/2, image=photo)
         else:
             self.create_text(x+width/2, y+height/2, text=text, fill=ink, font=face, justify='center')
@@ -214,6 +225,10 @@ class RowMargins:
         self.right = tk.Canvas(area, width=96, bd=0, highlightthickness=0)
         self.icons = {}
         self.lines = {}
+        self._painted = {}
+        self._viewport = None
+        self._pending_labels = {}
+        self._label_job = None
         self.job = None
         self.last_press = None
         self.double_ms = 500
@@ -305,6 +320,7 @@ class RowMargins:
     def dispose(self, event):
         if self.job:
             self.box.after_cancel(self.job)
+        self._cancel_labels()
         self.box.on_selection = None
         self.icons.clear()
         self.lines.clear()
@@ -317,24 +333,56 @@ class RowMargins:
         if self.job is None and self.left.winfo_manager():
             self.job = self.box.after_idle(self.paint)
 
-    def _image(self, canvas, x, y, kind, size, color=None):
-        key = kind, size, color
+    def _image(self, canvas, x, y, kind, size, fill, tag, color=None):
+        key = kind, size, color, fill
         if key not in self.icons:
             tile = symbol(kind, color, size) if color else artwork(kind, size)
-            self.icons[key] = ImageTk.PhotoImage(tile, master=canvas)
-        canvas.create_image(x, y, image=self.icons[key])
+            self.icons[key] = surface_photo(canvas, tile, fill)
+        canvas.create_image(x, y, image=self.icons[key], tags=tag)
 
-    def _text(self, canvas, x, y, text, color, pixels, anchor='w'):
+    def _cancel_labels(self):
+        if self._label_job is not None:
+            self.box.after_cancel(self._label_job)
+            self._label_job = None
+        self._pending_labels.clear()
+
+    def _finish_labels(self):
+        self._label_job = None
+        if not self.left.winfo_manager():
+            self._pending_labels.clear()
+            self._viewport = None
+            return
+        until = time.perf_counter()+.004
+        while self._pending_labels:
+            tag = next(iter(self._pending_labels))
+            native, y, text, color, pixels, fill = self._pending_labels.pop(tag)
+            self.body.delete(native)
+            self._text(self.body, 0, y, text, color, pixels, fill, tag)
+            if time.perf_counter() >= until:
+                break
+        if self._pending_labels:
+            self._label_job = self.box.after(8, self._finish_labels)
+
+    def _text(self, canvas, x, y, text, color, pixels, fill, tag, anchor='w', *, defer=False):
         # Local, bounded photo cache. Never put private names into a global cache.
-        key = text, color, pixels
+        key = text, (color, fill), pixels
         if key not in self.lines:
-            tile = text_tile(*key)
-            self.lines[key] = ImageTk.PhotoImage(tile, master=canvas) if tile else None
+            if defer:
+                # Show the real name immediately. When paging quickly, only
+                # polish the rows that remain visible after scrolling settles.
+                native = canvas.create_text(x, y, anchor=anchor, text=text, fill=color,
+                                            font=self._name_font, tags=tag)
+                self._pending_labels[tag] = native, y, text, color, pixels, fill
+                if self._label_job is None:
+                    self._label_job = self.box.after(45, self._finish_labels)
+                return
+            tile = text_tile(text, color, pixels)
+            self.lines[key] = surface_photo(canvas, tile, fill) if tile else None
         photo = self.lines[key]
         if photo:
-            canvas.create_image(x, y, anchor=anchor, image=photo)
+            canvas.create_image(x, y, anchor=anchor, image=photo, tags=tag)
         else:
-            canvas.create_text(x, y, anchor=anchor, text=text, fill=color, font=('Microsoft YaHei UI', -pixels))
+            canvas.create_text(x, y, anchor=anchor, text=text, fill=color, font=('Microsoft YaHei UI', -pixels), tags=tag)
 
     def _metrics(self):
         """Keep the same text and summary axes whether a scrollbar is visible or not."""
@@ -350,7 +398,9 @@ class RowMargins:
         if int(self.right.cget('width')) != right_width:
             self.right.configure(width=right_width)
         summary = getattr(self.pane.column_count, 'summary', '')
-        if summary and width < 320*scale:
+        if self.pane.nav_pending:
+            summary = '正在读取…'
+        elif summary and width < 320*scale:
             summary = f'{len(self.pane.visible_indices)} 项'
         ink = self.pane.app.palette['muted']
         paint_text(self.pane.column_name, '名称', ink, round(13*scale))
@@ -365,10 +415,6 @@ class RowMargins:
         self.job = None
         box, pane = self.box, self.pane
         p = pane.app.palette
-        for strip in (self.left, self.right, self.body):
-            if strip is not None:
-                strip.delete('all')
-                strip.configure(bg=p['field'])
         if not self.left.winfo_manager():
             return
         start, end = box.yview()
@@ -378,9 +424,26 @@ class RowMargins:
         elif not self.bar.winfo_manager():
             self.bar.pack(side='right', fill='y', before=self.right)
         scale, name_x, meta_x, compact = self._metrics()
+        first, last = box.nearest(0), box.nearest(box.winfo_height())
+        width, height = box.winfo_width(), box.winfo_height()
+        strips = (self.left, self.right, self.body) if self.body is not None else (self.left, self.right)
+        # Cursor/hover changes normally touch only two rows. Keep the native
+        # scroll position, hit areas and the other canvas items intact.
+        viewport = (first, last, width, height, scale, meta_x, compact, pane.row_epoch, id(p), box.size())
+        reset = self._viewport != viewport
+        if len(self.lines) > 256:
+            self.lines.clear()
+            reset = True
+        if reset:
+            self._cancel_labels()
+            self._viewport = viewport
+            self._painted.clear()
+            for strip in strips:
+                strip.delete('all')
+                if strip.cget('bg') != p['field']:
+                    strip.configure(bg=p['field'])
         if not box.size():
             return
-        first, last = box.nearest(0), box.nearest(box.winfo_height())
         # Stop the hit area at the last fully visible row. Otherwise a sliver
         # of a clipped row could open a file whose name is not visible.
         bounds = box.bbox(first)
@@ -392,57 +455,69 @@ class RowMargins:
                 self._extra = extra
                 for strip in (self.left, box, self.right):
                     strip.pack_configure(pady=(0, extra))
-        face = ('Microsoft YaHei UI', -round(15*scale))
-        if len(self.lines) > 192:
-            self.lines.clear()
-        width = box.winfo_width()
+        pixels = round(15*scale)
+        if getattr(self, '_name_pixels', None) != pixels:
+            self._name_pixels = pixels
+            self._name_font = tkfont.Font(root=box, family='Microsoft YaHei UI', size=-pixels)
         icon_x = round(name_x*.46)
-        def measure(text):
-            return int(box.tk.call('font', 'measure', face, text))
+        label_deadline = time.perf_counter()+.005
 
         for row in range(first, last+1):
+            if row > len(pane.visible_indices):
+                continue
+            selected = box.selection_includes(row)
+            item = pane.entries[pane.visible_indices[row-1]] if row else None
+            status = pane.vcs_status.get(item.name, pane.vcs_status.get('\0')) if item else None
+            state = selected, row == pane.shelf.hover_row, status
+            if self._painted.get(row) == state:
+                continue
             bounds = box.bbox(row)
-            if not bounds or row > len(pane.visible_indices):
+            if not bounds:
                 continue
             _, top, _, height = bounds
             if top+height > box.winfo_height()+1 and top > 0 and self.body is not None:
                 break
             cy = top + height/2
-            selected = box.selection_includes(row)
+            tag = f'row{row}'
+            if row in self._painted:
+                self._pending_labels.pop(tag, None)
+                for strip in strips:
+                    strip.delete(tag)
+            self._painted[row] = state
+            fill = p['field']
             if selected or row == pane.shelf.hover_row:
                 fill = p['selected' if selected else 'hover']
                 for strip in (self.left, self.right):
-                    row_end(strip, strip is self.right, top, height+1, fill, p['field'])
+                    row_end(strip, strip is self.right, top, height+1, fill, p['field'], tags=tag)
                 if self.body is not None:
-                    self.body.create_rectangle(0, top, width, top+height+1, fill=fill, outline='')
-            item = pane.entries[pane.visible_indices[row-1]] if row else None
+                    self.body.create_rectangle(0, top, width, top+height+1, fill=fill, outline='', tags=tag)
             muted = p['on_selected' if selected else 'muted']
             kind = file_kind(item) if item else 'parent'
             if Image:
-                self._image(self.left, icon_x, cy, kind, min(height, round(22*scale)),
+                self._image(self.left, icon_x, cy, kind, min(height, round(22*scale)), fill, tag,
                             muted if not row else None)
             else:
                 mark = '↰' if not row else ('▰' if item.is_dir else '▤')
-                self.left.create_text(icon_x, cy, text=mark, fill=p['accent'])
+                self.left.create_text(icon_x, cy, text=mark, fill=p['accent'], tags=tag)
             if self.body is not None:
                 label = item.name if item else '上一级'
-                status = pane.vcs_status.get(label, pane.vcs_status.get('\0')) if item else None
                 if status and Image:
                     size = round(14*scale)
                     key = ('badge', status, size)
                     if key not in self.icons:
                         self.icons[key] = ImageTk.PhotoImage(badge(status, size), master=self.left)
-                    self.left.create_image(icon_x+round(8*scale), cy+round(6*scale), image=self.icons[key])
+                    self.left.create_image(icon_x+round(8*scale), cy+round(6*scale), image=self.icons[key], tags=tag)
                 elif status:
                     label = box.get(row)
-                label = elide(label, width-GAP, measure)
+                label = elide(label, width-GAP, self._name_font.measure)
                 ink = p['on_selected' if selected else 'text'] if row else muted
-                self._text(self.body, 0, cy, label, ink, round(15*scale))
+                self._text(self.body, 0, cy, label, ink, pixels, fill, tag,
+                           defer=reset and not selected and time.perf_counter() > label_deadline)
             if item and item.is_dir and Image:
-                self._image(self.right, meta_x-round(5*scale), cy, 'right', round(14*scale),
+                self._image(self.right, meta_x-round(5*scale), cy, 'right', round(14*scale), fill, tag,
                             p['accent' if selected else 'border'])
             elif item and not compact:
-                self._text(self.right, meta_x, cy, type_name(item), muted, round(13*scale), 'e')
+                self._text(self.right, meta_x, cy, type_name(item), muted, round(13*scale), fill, tag, 'e')
 
 
 def style_role(pane, active):
@@ -550,6 +625,7 @@ def refresh_art(app):
         style_role(pane, getattr(app, 'active', None) is pane)
         pane.margins.icons.clear()
         pane.margins.lines.clear()
+        pane.margins._viewport = None
         pane.margins.refresh()
         pane.trail.paint()
         scale = min(1.5, scale_for(pane))
@@ -649,8 +725,12 @@ class AddressTrail(tk.Canvas):
         self.entry.bind('<FocusIn>', lambda e:self.place_forget(), add='+')
         self.entry.bind('<FocusOut>', self.show, add='+')
         self.entry.bind('<Escape>', self.cancel, add='+')
-        pane.path.trace_add('write', self.paint)
+        self._path_trace = pane.path.trace_add('write', self.paint)
         self.show()
+
+    def destroy(self):
+        self.pane.path.trace_remove('write', self._path_trace)
+        super().destroy()
 
     def show(self, event=None):
         self.place(in_=self.entry, x=0, y=0, relwidth=1, relheight=1)
@@ -664,11 +744,17 @@ class AddressTrail(tk.Canvas):
 
     def paint(self, *args):
         p = self.pane.app.palette
+        scale = scale_for(self)
+        key = (self.pane.path.get(), self.pane.drive.get(), self.winfo_width(),
+               self.winfo_height(), self.entry.cget('font'), scale, id(p))
+        if getattr(self, '_trail_key', None) == key:
+            return
+        self._trail_key = key
         self.configure(bg=p['control'])
         self.delete('all')
         self.segments.clear()
         self._labels = []
-        path = Path(self.pane.path.get())
+        path = Path(key[0])
         if not path.parts:
             return
         segments = list(reversed((path,*path.parents)))
@@ -697,13 +783,13 @@ class AddressTrail(tk.Canvas):
         for segment,label in reversed(keep):
             last = segment==path
             ink = p['text' if last else 'muted']
-            pixels = round(14*scale_for(self))
+            pixels = round(14*scale)
             tile = text_tile(label, ink, pixels)
             if tile:
-                photo = ImageTk.PhotoImage(tile, master=self)
+                photo = surface_photo(self, tile, p['control'])
                 self._labels.append(photo)
                 if not last:
-                    hot = ImageTk.PhotoImage(text_tile(label, p['accent'], pixels), master=self)
+                    hot = surface_photo(self, text_tile(label, p['accent'], pixels), p['control'])
                     self._labels.append(hot)
                 item = self.create_image(x, y, anchor='w', image=photo,
                                          activeimage=hot if not last else '')
@@ -784,10 +870,11 @@ class PreviewHeading(tk.Frame):
     def select(self, item):
         self.item = item
         self.count = None
-        if item and item.is_dir:
-            self.summary.pack(fill='x', pady=(GAP, 0))
-        else:
-            self.summary.pack_forget()
+        if bool(item and item.is_dir) != bool(self.summary.winfo_manager()):
+            if item and item.is_dir:
+                self.summary.pack(fill='x', pady=(GAP, 0))
+            else:
+                self.summary.pack_forget()
         self.draw()
 
     def draw(self, event=None):
@@ -821,9 +908,11 @@ class PreviewHeading(tk.Frame):
 
 class DirectoryPreview:
     """Bound the worker result. Create and retain native images only on the GUI thread."""
-    def __init__(self, path, entries):
-        self.count = len(entries)
-        self.items = entries[:200]
+    LIMIT = 200
+
+    def __init__(self, path, entries, count=None):
+        self.count = len(entries) if count is None else count
+        self.items = entries[:self.LIMIT]
         lines = [f'目录：{path}  ·  {self.count} 项', '按 Enter 进入。', '']
         lines.extend(entry.name for entry in self.items)
         self.note = ''
@@ -854,7 +943,7 @@ class DirectoryPreview:
             kind = file_kind(item)
             if Image:
                 if kind not in icons:
-                    icons[kind] = ImageTk.PhotoImage(artwork(kind, size), master=widget)
+                    icons[kind] = surface_photo(widget, artwork(kind, size), widget.cget('bg'))
                 widget.image_create('end', image=icons[kind], padx=round(12*scale), align='center')
             widget.insert('end', item.name+'\n', 'directory_name')
         if self.note:

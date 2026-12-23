@@ -1,6 +1,5 @@
 """A deliberately read-only Windows file manager vertical slice."""
 import os
-import base64
 import io
 import ctypes
 import sys
@@ -8,6 +7,8 @@ import queue
 import threading
 import time
 import uuid
+from dataclasses import dataclass
+from typing import Callable
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from pathlib import Path
@@ -24,10 +25,11 @@ from markdown_preview import markdown_segments, prepare_markdown, text_while_loa
 from readonly_text import install_readonly_selection
 from preview_registry import PreviewResult, builtin_registry
 from external_drag import register_external_drag
-from code_highlight import prepare_highlight, apply_highlight
+from code_highlight import LEXERS, prepare_highlight, apply_highlight
 from html_preview import render_html_preview
 from interactive_html import InteractiveHtmlHost
 from tabular_preview import TabularPreview
+from tk_lifetime import keep_on_ui_thread
 from zoom import ZoomController
 from workspace_ui import (AddressTrail, DirectoryPreview, DirectoryTabs, Heading, INSET,
                           PreviewHeading, RowMargins, command as tool_button,
@@ -57,7 +59,17 @@ def set_windows_app_identity():
 # The text reader still enforces its separate 2 MiB file-size limit.
 MAX_MARKDOWN_SEGMENTS = 12000
 MAX_MARKDOWN_CHARS = 512 * 1024
-MARKDOWN_SKELETON_CHARS = 65536
+MARKDOWN_SKELETON_CHARS = 3072
+PREVIEW_DEBOUNCE_MS = 38
+
+
+@dataclass(frozen=True)
+class PreviewUpdate:
+    """A worker result. Optional refinement starts only after the first paint."""
+    value: str | DirectoryPreview | PreviewResult
+    segments: list | None = None
+    spans: list | None = None
+    refine: Callable | None = None
 
 def markdown_plain_fallback(source, notice):
     """Preserve extreme documents while sharing the cancellable Tk scheduler."""
@@ -194,6 +206,9 @@ class Pane(tk.Frame):
         self.filter_active = False
         self.search_generation = 0
         self.search_pending = False
+        self.search_job = None
+        self._query_during_load = False
+        self._nav_moves = []
         self.current_path = None
         self.path_error = None
         self.nav_generation = 0
@@ -247,7 +262,7 @@ class Pane(tk.Frame):
                 error_label.pack(before=area, fill='x', padx=12)
             else:
                 error_label.pack_forget()
-        self.error_text.trace_add('write', show_error)
+        self._error_trace = self.error_text.trace_add('write', show_error)
         self.columns = tk.Frame(self, bg=PANEL)
         self.show_columns()
         column = dict(fg=MUTED, bg=PANEL, font=('Microsoft YaHei UI', 9), bd=0, padx=0, pady=0)
@@ -279,7 +294,8 @@ class Pane(tk.Frame):
         self.count = tk.Label(search_row, text='', fg=ACCENT, bg='#263b50', padx=0, bd=0,
                               font=('Microsoft YaHei UI', 9))
         self.count.pack(side='right', padx=(0, 4))
-        self.query = tk.StringVar(); self.query.trace_add('write', self.on_query)
+        self.query = tk.StringVar()
+        self._query_trace = self.query.trace_add('write', self.on_query)
         self.search = tk.Entry(search_row, textvariable=self.query, font=('Microsoft YaHei UI', 10), bg='#0d1928', fg=FG, insertbackground=FG, relief='flat')
         self.search.pack(side='left', fill='x', expand=True, padx=(0, 3), ipady=7)
         self.search.bind('<FocusIn>', self.activate)
@@ -291,6 +307,14 @@ class Pane(tk.Frame):
         self.shelf = FolderShelf(self, area, bar)
         self.margins = RowMargins(self, area, bar)
         self.navigate(start)
+
+    def destroy(self):
+        # Tcl variable traces own their callbacks independently of the widgets.
+        # Release them while the interpreter is still on its owner thread.
+        self._cancel_search()
+        self.query.trace_remove('write', self._query_trace)
+        self.error_text.trace_remove('write', self._error_trace)
+        super().destroy()
 
     def show_columns(self, **options):
         self.columns.pack(fill='x', padx=INSET, pady=(12, 4), **options)
@@ -330,25 +354,36 @@ class Pane(tk.Frame):
             return True
         self.nav_generation += 1
         self.nav_pending = True
+        self._nav_moves.clear()
+        self._query_during_load = False
+        self._cancel_search()
         self.nav_load_existing = load_existing
         generation = self.nav_generation
-        if self.current_path is not None:
+        if self.current_path is not None and self.path.get() != str(self.current_path):
             self.path.set(str(self.current_path))
         self.error_text.set('')
         self.app.status.set(f'{self.side}侧正在读取：{path}')
         self.app.submit_navigation(self, generation, path)
+        self.margins.refresh()
+        if self.shelf.enabled:
+            self.shelf.draw()
         return True
 
     def finish_navigation(self, generation, result, error):
         if generation != self.nav_generation:
             return
         self.nav_pending = False
+        moves, self._nav_moves = self._nav_moves, []
+        new_query = self._query_during_load and self.query.get()
         if error is not None:
             self.path_error = f'{self.side}侧无法打开目录：{error}'
             self.error_text.set(self.path_error)
             self.app.status.set(self.path_error)
             if self.current_path is not None:
                 self.path.set(str(self.current_path))
+            if self.query.get():
+                self.on_query()
+            self.shelf.sync()
             return
         resolved, entries = result
         same_directory = self.current_path is not None and self.path_key(resolved) == self.path_key(self.current_path)
@@ -396,20 +431,40 @@ class Pane(tk.Frame):
         self.visible_indices = list(range(len(entries)))
         self.render_entries()
         self.app.submit_vcs_status(self, generation, resolved)
+        if new_query:
+            # A search typed while this directory was loading belongs to the
+            # new entries. Never replace it with the old tab's saved cursor.
+            self.on_query()
+            if self is getattr(self.app, 'active', None):
+                self.show_location()
+            self.app.schedule_session_save()
+            return
         self.query.set('')
         saved = str(previous[0]) if previous else self.tab_states[self.tab_index].get('selected')
         restored = False
         if saved is not None:
+            saved_name = Path(saved).name
             for index, entry in enumerate(self.entries):
-                if str(entry.path) == saved:
+                if entry.name == saved_name and str(entry.path) == saved:
                     self.list.selection_set(index + 1); self.list.activate(index + 1); self.list.selection_anchor(index + 1); self.list.see(index + 1); restored = True; break
         if previous and not restored and previous[0] in previous[1]:
             old_index = previous[1].index(previous[0])
             candidates = previous[1][old_index + 1:] + list(reversed(previous[1][:old_index]))
-            current = {entry.path: index + 1 for index, entry in enumerate(self.entries)}
-            row = next((current[path] for path in candidates if path in current), None)
+            # Both snapshots are of this same directory. Hashing every Path on
+            # Windows would parse and normalize every component on the UI thread.
+            current = {entry.name: index + 1 for index, entry in enumerate(self.entries)}
+            row = next((current[path.name] for path in candidates if path.name in current), None)
             if row is not None:
                 self.list.selection_set(row); self.list.activate(row); self.list.selection_anchor(row); self.list.see(row)
+        if moves and self.list.size():
+            rows = self.list.curselection()
+            minimum = 1 if self.shelf.enabled and entries else 0
+            row = rows[0] if rows else (minimum if self.shelf.enabled else None)
+            for delta in moves:
+                row = min(self.list.size()-1, max(minimum, row + delta if row is not None else 1))
+            self.list.selection_clear(0, 'end')
+            self.list.selection_set(row); self.list.activate(row)
+            self.list.selection_anchor(row); self.list.see(row)
         if self is getattr(self.app, 'active', None):
             self.show_location()
         self.selection_changed()
@@ -442,6 +497,8 @@ class Pane(tk.Frame):
 
     def save_tab(self):
         state = self.tab_states[self.tab_index]
+        if self.nav_pending and self.current_path is None:
+            return  # Passing through a loading tab must not erase its saved row.
         if self.current_path is not None:
             state['path'] = self.current_path
         selected = self.selected()
@@ -725,10 +782,12 @@ class Pane(tk.Frame):
 
     def load_tab(self, index):
         self.nav_generation += 1
+        self.nav_pending = False
         self.current_path = None
         self.path_error = None
         self.entries = []
         self.visible_indices = []
+        self.list.row_text = None
         self.list.delete(0, 'end')
         self.shelf.reset()
         self.column_count.summary = ''
@@ -803,6 +862,9 @@ class Pane(tk.Frame):
         return self.entries[self.visible_indices[index]] if not self.search_pending and 0 <= index < len(self.visible_indices) else None
 
     def open_selected(self, event=None):
+        self.tab_bar.flush_selection()
+        if self.nav_pending:
+            return 'break'
         if self.list.curselection() == (0,):
             self.up()
             return 'break'
@@ -820,19 +882,27 @@ class Pane(tk.Frame):
         return self.app.workspace_backspace(event, self)
 
     def on_list_key(self, event):
+        self.tab_bar.flush_selection()
         if event.keysym == 'Escape':
             return self.clear_search(event)
         if not (event.state & (0x1 | 0x4 | (0 if os.name == 'nt' else 0x8) | 0x20000)):
             if event.keysym in ('Up', 'Down'):
+                if self.nav_pending:
+                    self._nav_moves.append(1 if event.keysym == 'Down' else -1)
+                    return 'break'
                 if self.search_pending or not self.list.size(): return 'break'
                 rows = self.list.curselection()
                 active = self.list.index('active')
                 current = active if active in rows else (rows[0] if rows else None)
-                remembered = getattr(self, '_last_list_selection', None)
-                remembered_row = next((row for row, index in enumerate(self.visible_indices, 1)
-                    if remembered and self.current_path is not None and remembered[0] == self.path_key(self.current_path)
-                    and self.entries[index].path == remembered[1]), None)
-                row = (remembered_row if remembered_row is not None else (1 if self.list.size() > 1 else 0)) if current is None else max(0, min(self.list.size() - 1, current + (1 if event.keysym == 'Down' else -1)))
+                if current is not None:
+                    row = max(0, min(self.list.size() - 1, current + (1 if event.keysym == 'Down' else -1)))
+                else:
+                    row = 1 if self.list.size() > 1 else 0
+                    remembered = getattr(self, '_last_list_selection', None)
+                    if remembered and self.current_path is not None and remembered[0] == self.path_key(self.current_path):
+                        name = remembered[1].name
+                        row = next((pos for pos, index in enumerate(self.visible_indices, 1)
+                                    if self.entries[index].name == name and self.entries[index].path == remembered[1]), row)
                 self.list.selection_clear(0, 'end'); self.list.selection_set(row)
                 self.list.activate(row); self.list.selection_anchor(row); self.list.see(row)
                 self.selection_changed()
@@ -841,6 +911,8 @@ class Pane(tk.Frame):
                 self.up()
                 return 'break'
             if event.keysym in ('Right', 'space'):
+                if self.nav_pending:
+                    return 'break'
                 if self.list.curselection() == (0,):
                     self.up()
                     return 'break'
@@ -855,20 +927,43 @@ class Pane(tk.Frame):
             self.search.focus_set(); self.search.insert('end', event.char)
             return 'break'
 
-    def on_query(self, *_):
+    def _cancel_search(self):
         self.search_generation += 1
+        if self.search_job is not None:
+            self.after_cancel(self.search_job)
+            self.search_job = None
+        self.search_pending = False
+
+    def on_query(self, *_):
+        self._cancel_search()
         generation = self.search_generation
         query = self.query.get()
-        self.search_pending = False
-        if len(self.entries) < 1000 or not query:
+        if self.nav_pending:
+            self._nav_moves.clear()
+            self._query_during_load = True
+            if query:
+                self.count.config(text='正在读取…')
+                return
+        pinyin = query.isascii() and any(c.isalpha() for c in query)
+        if not query or len(self.entries) < (128 if pinyin else 1000):
             self.finish_search(generation, locate(self.entries, query))
             return
         self.search_pending = True
+        self.matches = []
         self.list.selection_clear(0, 'end')
         self.count.config(text='搜索中…')
-        entries = tuple(self.entries)
+        self.search_job = self.after(35, self._start_search, generation, query)
+
+    def _start_search(self, generation, query):
+        self.search_job = None
+        entries = self.entries
+        def cancelled():
+            return self.app.closed or generation != self.search_generation
         def work():
-            self.app.search_results.put((self, generation, locate(entries, query)))
+            matches = locate(entries, query, cancelled=cancelled)
+            if not cancelled():
+                self.app.search_results.put((self, generation, matches))
+        self.app._expect_result()
         threading.Thread(target=work, daemon=True, name=f'search-{self.side}-{generation}').start()
 
     def finish_search(self, generation, matches):
@@ -881,20 +976,20 @@ class Pane(tk.Frame):
             self.visible_indices = list(matches) if self.query.get() else list(range(len(self.entries)))
             self.render_entries()
         self.highlight_match()
+        if self.query.get():
+            self.selection_changed()
 
     def render_entries(self):
         self.row_epoch += 1
-        self.list.delete(0, 'end')
-        self.list.insert('end', '上一级    ..')
-        folders = 0
-        for index in self.visible_indices:
-            item = self.entries[index]
-            folders += int(item.is_dir)
-            self.list.insert('end', self.entry_text(item))
+        self.list.replace_rows(len(self.visible_indices), self.row_text, custom_paint=self.margins.body is not None)
+        folders = sum(self.entries[i].is_dir for i in self.visible_indices)
         files = len(self.visible_indices) - folders
         counts = [f'{n} 个{kind}' for n, kind in ((folders, '文件夹'), (files, '文件')) if n]
         self.column_count.summary = '  ·  '.join(counts) or '0 项'
         self.shelf.reset()
+
+    def row_text(self, index):
+        return self.entry_text(self.entries[self.visible_indices[index]])
 
     def entry_text(self, item):
         icon = STATUS_ICONS.get(self.vcs_status.get(item.name, self.vcs_status.get('\0')), '')
@@ -903,7 +998,12 @@ class Pane(tk.Frame):
     def apply_vcs_status(self, generation, path, statuses):
         if generation != self.nav_generation or self.nav_pending or self.current_path != path:
             return
+        if not statuses and not self.vcs_status:
+            return
         self.vcs_status = statuses
+        if self.list.row_text is not None:
+            self.margins.refresh()
+            return
         epoch = self.row_epoch
         def batch(start):
             if (self.app.closed or generation != self.nav_generation or self.nav_pending
@@ -969,8 +1069,6 @@ class Pane(tk.Frame):
                 row = self.visible_indices.index(index) + 1
                 self.list.selection_set(row); self.list.activate(row); self.list.see(row)
 
-        self.shelf.sync()
-
     def move_match(self, delta):
         if not self.query.get():
             self.list.focus_set()
@@ -978,6 +1076,7 @@ class Pane(tk.Frame):
             return 'break'
         if self.matches:
             self.match_index = (self.match_index + delta) % len(self.matches); self.highlight_match()
+            self.selection_changed()
         return 'break'
 
     def clear_search(self, event=None):
@@ -1001,6 +1100,7 @@ class Pane(tk.Frame):
 
 class App:
     def __init__(self, root, left, right, service=None, session_store=None):
+        keep_on_ui_thread(root)
         executable = os.environ.get('YAZI_GUI_BRIDGE', '')
         self.service = service or YaziDirectoryService(executable)
         self.results = queue.Queue()
@@ -1053,7 +1153,10 @@ class App:
         self.html_results = queue.Queue()
         self.preview_generation = 0
         self._preview_is_directory = False
+        self._preview_incomplete = False
+        self._excel_warming = False
         self.preview_job = None
+        self.preview_detail_job = None
         self.focus_mode = False
         self.closed = False
         self.root = root; root.title('高效文件管理器'); root.geometry('1200x760'); root.minsize(760, 500); root.configure(bg=BG)
@@ -1071,6 +1174,7 @@ class App:
         configure_workspace_style(root, self.palette)
         self.status = tk.StringVar(value='只读原型')
         root.protocol('WM_DELETE_WINDOW', self.close)
+        self._quick_poll_until = 0
         self.poll_job = root.after(30, self.poll_results)
         rail = tk.Frame(root,bg=PANEL)
         rail.pack(fill='x', padx=12, pady=(12, 10))
@@ -1424,13 +1528,24 @@ class App:
         self.switch_button.configure(text='切换栏 (' + ' / '.join(keys) + ')')
         self.toolbar._schedule_layout()
 
+    def _list_directory(self, path, cancelled):
+        if isinstance(self.service, YaziDirectoryService):
+            return self.service.list_directory(path, cancelled=cancelled)
+        return self.service.list_directory(path)
+
     def submit_navigation(self, pane, generation, path):
+        self._expect_result()
+        def cancelled():
+            return self.closed or generation != pane.nav_generation
         def work():
+            if cancelled(): return
             try:
-                result = self.service.list_directory(path)
-                self.results.put((pane, generation, result, None))
+                result = self._list_directory(path, cancelled)
+                if not cancelled():
+                    self.results.put((pane, generation, result, None))
             except Exception as exc:
-                self.results.put((pane, generation, None, exc))
+                if not cancelled():
+                    self.results.put((pane, generation, None, exc))
         threading.Thread(target=work, daemon=True, name=f'Yazi-{pane.side}-{generation}').start()
 
     def submit_vcs_status(self, pane, generation, path):
@@ -1447,9 +1562,18 @@ class App:
             self._vcs_workers.add(worker)
         worker.start()
 
+    def _expect_result(self):
+        # Short polling only during interaction. Never touch Tk from workers.
+        now = time.monotonic()
+        if self.poll_job is not None and now >= self._quick_poll_until:
+            self.root.after_cancel(self.poll_job)
+            self.poll_job = self.root.after(8, self.poll_results)
+        self._quick_poll_until = now + .35
+
     def poll_results(self):
         if self.closed:
             return
+        self.poll_job = None
         while True:
             try:
                 pane, generation, result, error = self.results.get_nowait()
@@ -1472,17 +1596,34 @@ class App:
             pane.finish_search(generation, matches)
         while True:
             try:
-                generation, value, segments, spans = self.preview_results.get_nowait()
+                generation, result = self.preview_results.get_nowait()
             except queue.Empty:
                 break
-            if generation == self.preview_generation and self.focus_mode:
-                if getattr(self, 'local_api', None) is not None:
-                    summary = value.text if isinstance(value, (PreviewResult, DirectoryPreview)) else value
-                    self.local_api.record_gui('preview', 'error' if isinstance(summary, str) and summary.startswith('无法预览：') else 'ok', summary)
-                if isinstance(value, PreviewResult):
-                    self.set_format_preview(value)
-                else:
-                    self.set_preview(value, segments, spans, directory=self._preview_is_directory)
+            if generation != self.preview_generation or not self.focus_mode:
+                continue
+            value, segments, spans = result.value, result.segments, result.spans
+            self._preview_incomplete = bool(result.refine)
+            if getattr(self, 'local_api', None) is not None:
+                summary = value.text if isinstance(value, (PreviewResult, DirectoryPreview)) else value
+                self.local_api.record_gui('preview', 'error' if isinstance(summary, str) and summary.startswith('无法预览：') else 'ok', summary)
+            same_text = value is getattr(self.preview, '_markdown_prefix', None)
+            if isinstance(value, PreviewResult):
+                self.set_format_preview(value)
+            elif spans is not None and same_text:
+                # Same text object emitted by this worker. Add colour without
+                # replacing the user's selection or moving the scroll position.
+                self.preview._code_spans = spans
+                if spans:
+                    self._apply_preview_colours(generation, spans)
+            elif same_text and segments is not None:
+                if segments != self.preview._markdown_blocks:
+                    self._refine_markdown(value, segments)
+            else:
+                self.set_preview(value, segments, spans, directory=self._preview_is_directory)
+            if result.refine:
+                # Parsing a long document immediately competes with Tk for the
+                # Python interpreter. Give the first page and new input a turn.
+                self.preview_detail_job = self.root.after_idle(self._defer_detail, generation, result.refine)
         while True:
             try:
                 target, token, part, payload = self.html_results.get_nowait()
@@ -1498,6 +1639,8 @@ class App:
                 button = getattr(widget, '_html_button', None)
             if not valid: continue
             if part == 'source':
+                if target is None:
+                    self._preview_incomplete = False
                 widget._html_state = {'source':payload[0], 'spans':payload[1], 'path':payload[2],
                                       'error':None, 'mode':'page', 'allow_network':False,
                                       'target':target, 'token':token, 'source_epoch':0}
@@ -1579,7 +1722,9 @@ class App:
             self.status.set(text)
             if not ok:
                 messagebox.showerror('插件执行失败', text, parent=self.root)
-        self.poll_job = self.root.after(30, self.poll_results)
+        delay = 8 if time.monotonic() < self._quick_poll_until else 30
+        if not self.closed:
+            self.poll_job = self.root.after(delay, self.poll_results)
 
     def close(self):
         if self.operation_running or self.plugin_running:
@@ -1610,10 +1755,9 @@ class App:
                 self.dispose_html(widget)
         if hasattr(self, 'zoom_controller'):
             self.zoom_controller.close()
-        if self.preview_job:
-            self.root.after_cancel(self.preview_job)
-            self.preview_job = None
-        self.root.after_cancel(self.poll_job)
+        self._cancel_preview_jobs()
+        if self.poll_job is not None:
+            self.root.after_cancel(self.poll_job)
         self.service.close()
         # Cancellation kills each state subprocess; wait for its handles to be
         # released before callers tear down the directories just displayed.
@@ -1714,18 +1858,25 @@ class App:
         if self.reading.winfo_ismapped():
             self.reading.pack_forget(); self.panels.pack(fill='both', expand=True)
         self.focus_mode = not self.focus_mode
-        self.left.pack_forget(); self.right.pack_forget(); self.preview_frame.pack_forget()
         if self.focus_mode:
-            self.active.pack(side='left', fill='both', expand=True, padx=(0, 6))
+            other = self.right if self.active is self.left else self.left
+            other.pack_forget()
+            if self.active is self.right:
+                self.right.pack_configure(padx=(0, 6))
             self.preview_frame.pack(side='left', fill='both', expand=True, padx=(6, 0))
             self.update_preview(self.active)
         else:
             self.preview_generation += 1
+            self._cancel_preview_jobs()
             self.preview_heading.set_focused(False)
             self.dispose_tabular_preview()
             self.dispose_html(self.preview)
-            self.left.pack(side='left', fill='both', expand=True, padx=(0, 6))
-            self.right.pack(side='left', fill='both', expand=True, padx=(6, 0))
+            self.preview_frame.pack_forget()
+            if self.active is self.right:
+                self.right.pack_configure(padx=(6, 0))
+                self.left.pack(side='left', fill='both', expand=True, padx=(0, 6), before=self.right)
+            else:
+                self.right.pack(side='left', fill='both', expand=True, padx=(6, 0))
         self._sync_layout_labels()
         self.active.list.focus_set()
         return 'break'
@@ -1747,7 +1898,10 @@ class App:
                 self.notebook.select((self.notebook.index(self.notebook.select()) + 1) % len(tabs))
             return 'break'
         pane = self.active
-        pane.tab_bar.select((pane.tab_index + 1) % len(pane.tab_states))
+        # The bar reflects every key immediately. The directory switch itself
+        # is coalesced until idle, so pane.tab_index may still be one tab behind.
+        current = pane.tab_bar.index(pane.tab_bar.select())
+        pane.tab_bar.select((current + 1) % len(pane.tab_states))
         pane.list.focus_set()
         return 'break'
 
@@ -1997,11 +2151,25 @@ class App:
             apply_highlight(self.preview, spans, self.palette)
         self.preview.config(state='disabled')
 
+    def _refine_markdown(self, header, segments):
+        # The user may already be reading or selecting the first page. Only
+        # restore positions that still point to the same text after formatting.
+        widget = self.preview
+        top = widget.index('@0,0')
+        line = widget.get(top, top+' lineend')
+        selection = tuple(str(i) for i in widget.tag_ranges('sel'))
+        selected = widget.get(*selection) if selection else None
+        self.set_preview(header, segments)
+        if top != '1.0' and line and widget.get(top, top+' lineend') == line:
+            widget.yview(top)
+        if selection and selected and widget.get(*selection) == selected:
+            widget.tag_add('sel', *selection)
+
     def set_format_preview(self, result):
         self.set_preview(result.text)
         if result.kind == 'image' and result.image_png:
             try:
-                image = tk.PhotoImage(master=self.preview, data=base64.b64encode(result.image_png))
+                image = tk.PhotoImage(master=self.preview, data=result.image_png, format='png')
                 self.preview.configure(state='normal')
                 self.preview.image_create('end', image=image)
                 self._preview_image = image
@@ -2056,37 +2224,77 @@ class App:
                     or is_stale() or not widget.winfo_exists())
         render_markdown(widget, segments, self.palette, incremental=True, cancelled=cancelled)
 
+    def _cancel_preview_jobs(self):
+        for job in (self.preview_job, self.preview_detail_job):
+            if job is not None:
+                self.root.after_cancel(job)
+        self.preview_job = self.preview_detail_job = None
+
+    def _apply_preview_colours(self, generation, spans, start=0):
+        self.preview_detail_job = None
+        if self.closed or generation != self.preview_generation or not self.focus_mode:
+            return
+        end = start+500
+        apply_highlight(self.preview, spans[start:end], self.palette, reset=start == 0)
+        if end < len(spans):
+            self.preview_detail_job = self.root.after(5, self._apply_preview_colours, generation, spans, end)
+
+    def _warm_visible_excel(self, pane):
+        # Load the optional reader once, only when a workbook is in view in
+        # preview mode. Do not inspect or open any file before selection.
+        if self._excel_warming or 'openpyxl' in sys.modules or not pane.visible_indices:
+            return
+        first = pane.shelf.target if pane.shelf.enabled else max(0, pane.list.nearest(0)-1)
+        end = first+7 if pane.shelf.enabled else pane.list.nearest(pane.list.winfo_height())
+        visible = pane.visible_indices[first:end]
+        if not any(not pane.entries[i].is_dir and pane.entries[i].name.casefold().endswith(('.xlsx', '.xlsm'))
+                   for i in visible):
+            return
+        self._excel_warming = True
+        def warm():
+            try:
+                import openpyxl
+            except Exception:
+                pass  # An actual selection still reports reader errors normally.
+        threading.Thread(target=warm, daemon=True, name='excel-reader').start()
+
     def update_preview(self, pane):
         if not self.focus_mode or pane is not self.active or not hasattr(self, 'preview'):
             return
         self.preview_generation += 1
         generation = self.preview_generation
         self.dispose_tabular_preview()
-        self.dispose_html(self.preview)
-        self.preview._html_state = None
-        self.html_preview_button.pack_forget()
-        self.html_network_button.pack_forget()
-        for button in self.html_navigation_buttons: button.pack_forget()
-        self.preview_header_label.config(text='预览 · ←/Esc 返回 · Alt+←/→ 选链接 · 图片滚轮缩放、拖动平移')
-        if self.preview_job:
-            self.root.after_cancel(self.preview_job)
-            self.preview_job = None
+        if getattr(self.preview, '_html_state', None) or getattr(self.preview, '_html_host', None):
+            self.dispose_html(self.preview)
+            self.preview._html_state = None
+            self.html_preview_button.pack_forget()
+            self.html_network_button.pack_forget()
+            for button in self.html_navigation_buttons: button.pack_forget()
+            self.preview_header_label.config(text='预览 · ←/Esc 返回 · Alt+←/→ 选链接 · 图片滚轮缩放、拖动平移')
+        pending = self.preview_job is not None
+        self._cancel_preview_jobs()
         item = pane.selected()
+        self._warm_visible_excel(pane)
+        self._preview_incomplete = item is not None
+        same_placeholder = pending and item and self._preview_is_directory == item.is_dir
         self._preview_is_directory = bool(item and item.is_dir)
         self.preview_heading.select(item)
         if item is None:
             self.set_preview('选择文件查看预览；目录按 Enter 进入。')
             return
-        self.set_preview('正在读取目录…' if item.is_dir else '正在读取预览…', directory=item.is_dir)
+        if not same_placeholder:
+            self.set_preview('正在读取目录…' if item.is_dir else '正在读取预览…', directory=item.is_dir)
         # Merge rapid cursor movement into one preview job. Like Yazi's preview
         # scope, every older job is invalidated immediately when selection changes.
-        self.preview_job = self.root.after(100, lambda: self.start_preview(item, generation))
+        self.preview_job = self.root.after(PREVIEW_DEBOUNCE_MS, lambda: self.start_preview(item, generation))
 
     def start_preview(self, item, generation):
         self.preview_job = None
         if self.closed or generation != self.preview_generation or not self.focus_mode:
             return
+        self._expect_result()
         if not item.is_dir and item.path.suffix.casefold() == '.tab':
+            self._preview_incomplete = False
             # Build a lightweight shell on Tk; all file I/O and indexing occur
             # on its cancellable background workers, outside read_preview's 2 MiB cap.
             preview_had_focus = self.root.focus_get() is self.preview
@@ -2104,68 +2312,80 @@ class App:
             self.apply_workspace_colors(self._tabular_view)
             if hasattr(self, 'zoom_controller'): self.zoom_controller.refresh()
             return
+        self._run_preview(generation, lambda cancelled: self._prepare_preview(item, generation, cancelled))
+
+    def _defer_detail(self, generation, prepare):
+        self.preview_detail_job = self.root.after(65, self._run_preview, generation, prepare)
+
+    def _run_preview(self, generation, prepare):
+        self.preview_detail_job = None
+        def cancelled():
+            return self.closed or generation != self.preview_generation or not self.focus_mode
         def work():
+            if cancelled(): return
             try:
-                cancelled = lambda: self.closed or generation != self.preview_generation
-                if item.is_dir:
-                    resolved, entries = self.service.list_directory(item.path)
-                    if cancelled(): return
-                    self.preview_results.put((generation, DirectoryPreview(resolved, entries), None, None))
-                    return
-                registry = getattr(self, '_format_preview_registry', None)
-                if registry is None:
-                    registry = builtin_registry()
-                    self._format_preview_registry = registry
-                if registry.supports(item.path):
-                    result = registry.prepare(item.path, cancelled)
-                    if not cancelled(): self.preview_results.put((generation, result, None, None))
-                    return
-                text, encoding = read_preview(item.path)
-                if cancelled(): return
-                if item.path.suffix.casefold() in ('.html', '.htm'):
-                    self.prepare_html(None, generation, item.path, text, cancelled)
-                    return
-                is_markdown = item.path.suffix.casefold() in ('.md', '.markdown')
-                value = f'{item.path}  ·  {encoding}  ·  只读\n\n' + ('' if is_markdown else text)
-                if is_markdown:
-                    if len(text) > MAX_MARKDOWN_CHARS:
-                        notice = f'[文档超过富渲染长度上限 {MAX_MARKDOWN_CHARS} 字符，显示完整原文]\n\n'
-                        self.preview_results.put((generation, value, markdown_plain_fallback(text, notice), None))
-                        return
-                    # Large documents go straight to the rich parse; parsing a
-                    # throwaway skeleton first doubles CPU and memory pressure.
-                    if len(text) <= MARKDOWN_SKELETON_CHARS:
-                        loading = text_while_loading(text)
-                        if cancelled(): return
-                        if len(loading) <= MAX_MARKDOWN_SEGMENTS:
-                            self.preview_results.put((generation, value, loading, None))
-                    if cancelled(): return
-                    segments = prepare_markdown(text, document_path=item.path,
-                                                cancelled=cancelled)
-                    if cancelled(): return
-                    if len(segments) > MAX_MARKDOWN_SEGMENTS:
-                        notice = '[文档格式较复杂，预览显示原文；阅读区同样可能显示原文]\n\n'
-                        self.preview_results.put((generation, value, markdown_plain_fallback(text, notice), None))
-                        return
-                    spans = None
-                else:
-                    segments = None
-                    if len(text) > 65536:
-                        text = text[:65536]
-                        value = f'{item.path}  ·  {encoding}  ·  只读\n\n[预览仅显示前 65536 字符；打开文件可阅读完整内容]\n\n' + text
-                    spans = prepare_highlight(item.path, text, cancelled=cancelled)
-                    # Translate file-relative indices past the header and optional notice.
-                    offset = value[:-len(text)].count('\n') if text else value.count('\n')
-                    spans = [(tag, f'{int(start.split(".")[0]) + offset}.{start.split(".")[1]}',
-                                   f'{int(end.split(".")[0]) + offset}.{end.split(".")[1]}')
-                             for tag, start, end in spans]
+                result = prepare(cancelled)
             except Exception as exc:
-                value = f'无法预览：{exc}'
-                segments = None
-                spans = None
-            if not self.closed and generation == self.preview_generation:
-                self.preview_results.put((generation, value, segments, spans))
-        threading.Thread(target=work, daemon=True, name=f'preview-{generation}').start()
+                result = PreviewUpdate(f'无法预览：{exc}')
+            if result is not None and not cancelled():
+                self.preview_results.put((generation, result))
+        if not cancelled():
+            threading.Thread(target=work, daemon=True, name=f'preview-{generation}').start()
+
+    def _prepare_preview(self, item, generation, cancelled):
+        if item.is_dir:
+            if isinstance(self.service, YaziDirectoryService):
+                result = self.service.preview_directory(item.path, DirectoryPreview.LIMIT, cancelled)
+            else:
+                result = self.service.list_directory(item.path)
+            if not cancelled():
+                return PreviewUpdate(DirectoryPreview(*result))
+            return
+        registry = getattr(self, '_format_preview_registry', None)
+        if registry is None:
+            registry = self._format_preview_registry = builtin_registry()
+        if registry.supports(item.path):
+            return PreviewUpdate(registry.prepare(item.path, cancelled))
+        text, encoding = read_preview(item.path)
+        if cancelled(): return
+        suffix = item.path.suffix.casefold()
+        if suffix in ('.html', '.htm'):
+            self.prepare_html(None, generation, item.path, text, cancelled)
+            return
+        header = f'{item.path}  ·  {encoding}  ·  只读\n\n'
+        if suffix in ('.md', '.markdown'):
+            if len(text) > MAX_MARKDOWN_CHARS:
+                notice = f'[文档超过富渲染长度上限 {MAX_MARKDOWN_CHARS} 字符，显示完整原文]\n\n'
+                return PreviewUpdate(header, markdown_plain_fallback(text, notice))
+            def format_document(cancelled):
+                segments = prepare_markdown(text, document_path=item.path,
+                                            cancelled=cancelled)
+                if cancelled(): return
+                if len(segments) > MAX_MARKDOWN_SEGMENTS:
+                    notice = '[文档格式较复杂，预览显示原文；阅读区同样可能显示原文]\n\n'
+                    segments = markdown_plain_fallback(text, notice)
+                return PreviewUpdate(header, segments)
+            # Bound the extra parse even when the file contains many tables.
+            loading = text_while_loading(text[:MARKDOWN_SKELETON_CHARS])
+            if len(text) > MARKDOWN_SKELETON_CHARS:
+                loading.append(('\n\n正在排版后续内容…', ()))
+            return PreviewUpdate(header, loading, refine=format_document)
+        if len(text) > 65536:
+            text = text[:65536]
+            header += '[预览仅显示前 65536 字符；打开文件可阅读完整内容]\n\n'
+        value = header + text
+        def highlight(cancelled):
+            spans = prepare_highlight(item.path, text, cancelled=cancelled)
+            if not cancelled():
+                # Store document indices so repaints after a theme change use
+                # the same offsets past the path and optional truncation notice.
+                offset = header.count('\n')
+                def shifted(index):
+                    line, col = index.split('.')
+                    return f'{int(line) + offset}.{col}'
+                return PreviewUpdate(value, spans=[(tag, shifted(start), shifted(end))
+                                                    for tag, start, end in spans])
+        return PreviewUpdate(value, refine=highlight if suffix in LEXERS else None)
 
     def dispose_tabular_preview(self):
         view = self._tabular_view
@@ -2248,7 +2468,7 @@ class App:
         if hasattr(self, 'zoom_controller'): self.zoom_controller.refresh()
         for pane in (getattr(self, 'left', None), getattr(self, 'right', None)):
             if pane is not None: pane.tab_bar.refresh()
-        if hasattr(self, 'active'): self.set_active(self.active)
+        if hasattr(self, 'active'): self.set_active(self.active, restyle=True)
         for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
             if widget is None:
                 continue
@@ -2536,14 +2756,17 @@ class App:
             messagebox.showerror('比较', str(exc), parent=self.root)
         return 'break'
 
-    def set_active(self, pane):
+    def set_active(self, pane, *, restyle=False):
         if pane is not getattr(self, 'active', None):
             pane.show_location()
+        elif not restyle:
+            return
         self.active = pane
         for current in (getattr(self, 'left', None), getattr(self, 'right', None)):
             if current:
                 active = current is pane
-                current.config(highlightthickness=0,highlightbackground=self.palette['surface'])
+                if restyle or current.cget('highlightthickness'):
+                    current.config(highlightthickness=0,highlightbackground=self.palette['surface'])
                 style_role(current, active)
 
     def switch_active_button(self):
@@ -2888,7 +3111,9 @@ class App:
                 apply_highlight(widget, spans, self.palette)
                 highlighted[0] = True
             if end < len(text):
-                widget._html_source_job = widget.after(1, lambda: batch(end))
+                # Let first paint and pending navigation run even on busy
+                # Windows displays where the idle queue takes over 1 ms.
+                widget._html_source_job = widget.after(16 if offset == 0 else 5, lambda: batch(end))
             else:
                 widget._html_source_incomplete = False
         batch()
@@ -3018,9 +3243,10 @@ class App:
 
     def show_reading(self):
         if self.panels.winfo_manager() == 'pack':
+            if self.preview_detail_job or getattr(self.preview, '_body_render_job', None):
+                self._preview_incomplete = True
             self.preview_generation += 1
-            if self.preview_job:
-                self.root.after_cancel(self.preview_job); self.preview_job = None
+            self._cancel_preview_jobs()
             self.dispose_tabular_preview()
         if getattr(self.preview, '_html_host', None) is not None:
             self.dispose_html(self.preview)
@@ -3036,7 +3262,7 @@ class App:
         self.reading.pack_forget(); self.panels.pack(fill='both', expand=True)
         self._sync_layout_labels()
         state = getattr(self.preview, '_html_state', None)
-        if self.focus_mode and state and state.get('mode') == 'page':
+        if self.focus_mode and (self._preview_incomplete or (state and state.get('mode') == 'page')):
             # Entering reading invalidates the preview generation. Recreate it
             # for the selected file so delayed page-source results stay valid.
             self.update_preview(self.active)

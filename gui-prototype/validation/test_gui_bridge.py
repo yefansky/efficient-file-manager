@@ -27,6 +27,22 @@ class GuiBridgeTests(unittest.TestCase):
         (self.left/'中文 测试.txt').write_text('left',encoding='utf-8')
         (self.right/'另一个.txt').write_text('right',encoding='utf-8')
     def tearDown(self): self.temp.cleanup()
+    def test_bounded_preview_matches_real_sorted_bridge_results(self):
+        service = YaziDirectoryService(EXE)
+        self.addCleanup(service.close)
+        for i in reversed(range(235)):
+            (self.left/f'报告-{i:03d}.txt').touch()
+        for name in ('资料', 'Alpha', 'folder 2'):
+            (self.left/name).mkdir()
+        folder, entries = service.list_directory(self.left)
+        shown, rows, count = service.preview_directory(self.left, 200, lambda: False)
+        self.assertEqual((shown, count), (folder, len(entries)))
+        self.assertEqual(rows, entries[:200])
+        self.assertTrue(all(entry.is_dir for entry in rows[:3]))
+        for path in (self.left/'missing', self.left/'中文 测试.txt'):
+            with self.assertRaises(YaziServiceError):
+                service.preview_directory(path, 200, lambda: False)
+
     def test_real_yazi_dual_pane_and_error(self):
         root=tk.Tk(); root.withdraw(); app=App(root,self.left,self.right,YaziDirectoryService(EXE))
         try:

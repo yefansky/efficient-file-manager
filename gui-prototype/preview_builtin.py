@@ -28,9 +28,10 @@ def _check_office_zip(path):
 
 
 def _png(image):
-    image.thumbnail((1000, 1000))
     output = BytesIO()
-    image.save(output, format='PNG')
+    # This bounded image is passed straight to Tk in memory. Compressing it
+    # for storage can cost more than decoding the source photo.
+    image.save(output, format='PNG', compress_level=0)
     return output.getvalue()
 
 
@@ -45,7 +46,16 @@ def image_preview(path, cancelled):
         if width * height > MAX_IMAGE_PIXELS:
             raise ValueError('图片像素过多，预览已跳过；可用外部程序打开')
         source.seek(0)
-        image = ImageOps.exif_transpose(source).convert('RGBA')
+        if source.format == 'JPEG' and max(width, height) > 1000:
+            # Ask the decoder for a reduced raster before allocating a copy.
+            factor = 1000 / max(width, height)
+            source.draft('RGB', (max(1, round(width*factor)), max(1, round(height*factor))))
+        if cancelled(): raise InterruptedError('预览已取消')
+        image = source
+        if image.mode not in ('RGB', 'RGBA') or 'transparency' in image.info:
+            image = image.convert('RGBA')
+        image.thumbnail((1000, 1000))
+        image = ImageOps.exif_transpose(image)
         if cancelled(): raise InterruptedError('预览已取消')
         return PreviewResult('image', f'{path.name}  ·  {width} × {height}（预览首帧）\n', _png(image))
 
@@ -74,15 +84,21 @@ def word_preview(path, cancelled):
     except ImportError as exc:
         raise ValueError('Word 预览需要本机 python-docx，请使用外部程序打开') from exc
     doc = Document(str(path)); lines = []
+    characters = 0
     for paragraph in doc.paragraphs:
         if cancelled(): raise InterruptedError('预览已取消')
-        if paragraph.text: lines.append(paragraph.text[:4000])
-        if sum(map(len, lines)) >= 60000 or len(lines) >= 1000: break
+        text = paragraph.text[:4000]
+        if text:
+            lines.append(text)
+            characters += len(text)
+        if characters >= 60000 or len(lines) >= 1000: break
     for table in doc.tables[:10]:
+        if characters >= 60000: break
         for row in table.rows[:60]:
             if cancelled(): raise InterruptedError('预览已取消')
             lines.append(' | '.join(cell.text.replace('\n', ' ')[:200] for cell in row.cells[:12]))
-            if sum(map(len, lines)) >= 60000: break
+            characters += len(lines[-1])
+            if characters >= 60000: break
     return PreviewResult('text', f'{path.name}  ·  Word 文本摘要（格式、图片及部分内容可能省略）\n\n' + '\n'.join(lines)[:65536])
 
 
@@ -96,10 +112,19 @@ def excel_preview(path, cancelled):
     try:
         if not book.sheetnames: return PreviewResult('text', f'{path.name}\n（无工作表）')
         sheet = book[book.sheetnames[0]]; rows = []
+        width = 1
         for row in sheet.iter_rows(min_row=1, max_row=60, max_col=12, values_only=True):
             if cancelled(): raise InterruptedError('预览已取消')
-            rows.append('\t'.join(str(value)[:300] if value is not None else '' for value in row))
-        return PreviewResult('text', f'{path.name}  ·  工作表：{sheet.title}（最多 60 行、12 列；显示缓存值）\n\n' + '\n'.join(rows)[:65536])
+            cells = [str(value)[:300] if value is not None else '' for value in row]
+            rows.append(cells)
+            for i in range(len(cells), width, -1):
+                if cells[i-1]:
+                    width = i
+                    break
+        # Preserve interior empty cells, but omit columns that are empty for
+        # the entire preview. Tk lays out every tab individually.
+        text = '\n'.join('\t'.join(row[:width]) for row in rows)
+        return PreviewResult('text', f'{path.name}  ·  工作表：{sheet.title}（最多 60 行、12 列；显示缓存值）\n\n' + text[:65536])
     finally:
         book.close()
 

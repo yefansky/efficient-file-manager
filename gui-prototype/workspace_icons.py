@@ -408,12 +408,22 @@ def control_width(widget, icon, color, caption='', *, scale=1, arrow='', shortcu
     return widget.winfo_reqwidth()
 
 
+def surface_photo(widget, tile, background):
+    """Composite once on known solid surfaces. Tk's Windows alpha path is slow."""
+    if tile.mode == 'RGBA' and str(background).startswith('#'):
+        flat = Image.new('RGB', tile.size, str(background))
+        flat.paste(tile, mask=tile.getchannel('A'))
+        tile = flat
+    return ImageTk.PhotoImage(tile, master=widget)
+
+
 def paint_control(widget, icon, color, caption='', *, scale=1, arrow='', shortcut=''):
     """Keep native text, shortcut hints, bindings and a text-only fallback."""
     if not Image:
         return
     key = _control_key(widget, icon, color, caption, scale, arrow, shortcut)
-    if getattr(widget, '_art_key', None) == key:
+    background = str(widget.cget('bg'))
+    if getattr(widget, '_art_key', None) == key and widget._art_bg == background:
         return
     try:
         tile = _control(*key)
@@ -422,7 +432,8 @@ def paint_control(widget, icon, color, caption='', *, scale=1, arrow='', shortcu
         widget.configure(image='', compound='none', padx=8, pady=6)
         return
     widget._art_key = key
-    widget._icon = ImageTk.PhotoImage(tile, master=widget)
+    widget._art_bg = background
+    widget._icon = surface_photo(widget, tile, background)
     widget.configure(image=widget._icon, compound='none', padx=0, pady=0)
     if getattr(widget, '_round_hover', False):
         palette = getattr(widget.winfo_toplevel(), '_workspace_palette', None)
@@ -438,13 +449,19 @@ def paint_control(widget, icon, color, caption='', *, scale=1, arrow='', shortcu
         if not hasattr(widget, '_hot_icon'):
             widget.bind('<Enter>', lambda e: widget.configure(image=widget._hot_icon), add='+')
             widget.bind('<Leave>', lambda e: widget.configure(image=widget._icon), add='+')
-        widget._hot_icon = ImageTk.PhotoImage(hover, master=widget)
+        widget._hot_icon = surface_photo(widget, hover, background)
 
 
 def scale_for(widget):
     """Follow per-workspace zoom and the Tk display density without double scaling."""
     zoom = getattr(widget.winfo_toplevel(), '_art_zoom', 1)
     return max(.8, round(zoom * widget.winfo_fpixels('1i') / 96, 2))
+
+
+@lru_cache(maxsize=24)
+def _baseline(pixels, bold):
+    _, asc, _, desc = _face(pixels*2, bold).getbbox('中文')
+    return (asc+desc)//2
 
 
 def text_tile(text, ink, pixels, bold=False):
@@ -462,14 +479,18 @@ def text_tile(text, ink, pixels, bold=False):
     if width < 1 or width > 2400:
         return None
     # All lines of the same size share a baseline, including mixed Latin/Chinese text.
-    _, asc, _, desc = face.getbbox('中文')
-    tile = Image.new('RGBA', (width*2, height*2))
-    ImageDraw.Draw(tile).text((-left, height-(asc+desc)//2), text, fill=ink, font=face)
-    return tile.resize((width, height), Image.LANCZOS)
+    # Only coverage varies across a monochrome label. Downsample this one
+    # channel, then tint it, keeping the same antialiased glyph edges.
+    mask = Image.new('L', (width*2, height*2))
+    ImageDraw.Draw(mask).text((-left, height-_baseline(pixels, bold)), text, fill=255, font=face)
+    tile = Image.new('RGBA', (width, height), ink)
+    tile.putalpha(mask.resize(tile.size, Image.LANCZOS))
+    return tile
 
 
 def paint_text(widget, text, ink, pixels, bold=False, frame=None):
-    key = text, ink, pixels, bold, frame
+    background = str(widget.cget('bg'))
+    key = text, ink, pixels, bold, frame, background
     if getattr(widget, '_text_key', None) == key:
         return
     widget._text_key = key
@@ -478,7 +499,7 @@ def paint_text(widget, text, ink, pixels, bold=False, frame=None):
         padded = Image.new('RGBA', frame)
         padded.alpha_composite(tile, ((frame[0]-tile.width)//2, (frame[1]-tile.height)//2))
         tile = padded
-    widget._label_image = ImageTk.PhotoImage(tile, master=widget) if tile else None
+    widget._label_image = surface_photo(widget, tile, background) if tile else None
     widget.configure(text=text, image=widget._label_image or '', compound='none')
 
 

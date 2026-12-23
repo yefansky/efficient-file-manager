@@ -1,5 +1,6 @@
 """Bounded, off-thread preparation of syntax colours for text previews."""
 from pathlib import Path
+import time
 
 MAX_HIGHLIGHT_CHARS = 65536
 MAX_HIGHLIGHT_SPANS = 8000
@@ -39,8 +40,12 @@ def prepare_highlight(path, text, cancelled=lambda: False):
         return []
     ranges = []
     line, col = 1, 0
-    for token, value in lex(text[:MAX_HIGHLIGHT_CHARS], lexer):
+    last_yield = time.perf_counter()
+    for i, (token, value) in enumerate(lex(text[:MAX_HIGHLIGHT_CHARS], lexer)):
         if cancelled(): return []
+        if i % 128 == 0 and time.perf_counter()-last_yield >= .004:
+            time.sleep(.001)
+            last_yield = time.perf_counter()
         if token in Comment: tag = 'comment'
         elif token in Keyword: tag = 'keyword'
         elif token in Literal.String: tag = 'string'
@@ -77,7 +82,8 @@ def apply_highlight(widget, spans, palette, *, origin='1.0', reset=True):
         line, col = (int(n) for n in index.split('.'))
         return f'{origin_line + line - 1}.{col + (origin_col if line == 1 else 0)}'
     for name, start, end in spans:
-        if name in grouped: grouped[name].extend((offset(start), offset(end)))
+        if name in grouped:
+            grouped[name].extend((start, end) if origin_line == 1 and not origin_col else (offset(start), offset(end)))
     for name, indices in grouped.items():
         for pos in range(0, len(indices), 500):
             widget.tag_add('syntax_' + name, *indices[pos:pos + 500])

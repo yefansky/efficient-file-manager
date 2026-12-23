@@ -6,6 +6,7 @@ import ntpath
 import os
 import re
 import threading
+import time
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from markdown_it import MarkdownIt
@@ -30,9 +31,33 @@ _DIAGRAM_CACHE = {}
 INLINE_MATH = re.compile(r'(?<!\\)\$(?!\$)([^\n$]{1,512}?)(?<!\\)\$')
 
 
-def markdown_segments(source, document_path=None):
+def markdown_segments(source, document_path=None, *, cancelled=None):
     parser = MarkdownIt('commonmark', {'html': False}).enable(['table', 'strikethrough'])
-    tokens = parser.parse(source)
+    if cancelled and len(source) > 4096:
+        # A single parse can process thousands of paragraphs before returning.
+        # Yield between rules without splitting the source (lists, fences and
+        # reference links can span the entire document).
+        class Superseded(Exception):
+            pass
+        calls, last_yield = 0, time.perf_counter()
+        def checkpoint(*args):
+            nonlocal calls, last_yield
+            calls += 1
+            if calls % 64 == 0:
+                if cancelled():
+                    raise Superseded
+                if time.perf_counter()-last_yield >= .004:
+                    time.sleep(.001)
+                    last_yield = time.perf_counter()
+            return False
+        parser.block.ruler.before('table', 'check_request', checkpoint)
+        parser.inline.ruler.before('text', 'check_request', checkpoint)
+        try:
+            tokens = parser.parse(source)
+        except Superseded:
+            return []
+    else:
+        tokens = parser.parse(source)
     output, stack, lists = [], [], []
     link_sequence = [0]
     def add(text, extra=()):
@@ -70,6 +95,8 @@ def markdown_segments(source, document_path=None):
             elif token.type in ('text', 'html_inline'): add_text(token.content, tuple(marks))
     i = 0
     while i < len(tokens):
+        if cancelled and i % 256 == 0 and cancelled():
+            return []
         token = tokens[i]; typ = token.type
         if typ == 'table_open':
             try:
@@ -186,7 +213,7 @@ def _render_diagram(source, cancelled=None):
 def prepare_markdown(source, document_path=None, cancelled=None):
     """Prepare on a worker thread; network images never fetched."""
     prepared, rich_count, diagram_count, syntax_count, syntax_chars = [], 0, 0, 0, 0
-    segments = markdown_segments(source, document_path)
+    segments = markdown_segments(source, document_path, cancelled=cancelled)
     formula_items, budget_used = [], 0
     for text, tags in segments:
         if tags and tags[0] in ('__formula_inline__', '__formula_block__', '__image__', '__mermaid__'):

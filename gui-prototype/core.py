@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 from pathlib import Path
 from functools import lru_cache
+import re
+import time
 from pypinyin import Style, lazy_pinyin
 
 MAX_PREVIEW_BYTES = 2 * 1024 * 1024
@@ -23,24 +25,37 @@ def list_directory(path):
     return folder, sorted(entries, key=lambda x: (not x.is_dir, x.name.casefold()))
 
 
-@lru_cache(maxsize=50000)
-def _pinyin_forms(name):
+@lru_cache(maxsize=16384)
+def _pinyin_chunk(name):
     # Context-sensitive readings support ordinary full pinyin and initials.
     full = lazy_pinyin(name, style=Style.NORMAL, errors='default')
     initials = lazy_pinyin(name, style=Style.FIRST_LETTER, errors='default')
     return ''.join(full).casefold(), ''.join(initials).casefold()
 
 
-def locate(entries, query):
+def _pinyin_forms(name):
+    # Preserve adjacent Chinese characters for contextual readings. A series
+    # of numbered reports can share the readings of the same words.
+    chunks = [((part, part) if part.isascii() else _pinyin_chunk(part))
+              for part in re.findall(r'[\x00-\x7f]+|[^\x00-\x7f]+', name.casefold())]
+    return (''.join(parts) for parts in zip(*chunks))
+
+
+def locate(entries, query, *, cancelled=None):
     needle = query.casefold()
     if not needle:
         return []
     use_pinyin = needle.isascii() and any(c.isalpha() for c in needle)
     matches = []
     for i, item in enumerate(entries):
+        if cancelled and i % 64 == 0:
+            if cancelled():
+                return []
+            # Long pinyin scans must yield the interpreter to the UI thread.
+            time.sleep(0)
         if needle in item.name.casefold():
             matches.append(i)
-        elif use_pinyin and any(needle in form for form in _pinyin_forms(item.name)):
+        elif use_pinyin and not item.name.isascii() and any(needle in form for form in _pinyin_forms(item.name)):
             matches.append(i)
     return matches
 

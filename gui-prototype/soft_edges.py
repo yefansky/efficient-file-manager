@@ -35,23 +35,28 @@ def corners(widget, outside, radius, inside=None, *, behind=False):
             if isinstance(widget, tk.Button):
                 patch.bind('<ButtonRelease-1>', lambda e: widget.invoke())
             widget._edges.append(patch)
-    side = radius*8
-    base = Image.new('RGB',(side,side),str(outside))
-    ImageDraw.Draw(base).ellipse((0,0,side-1,side-1), fill=str(inside))
-    base = base.resize((2*radius,2*radius), Image.LANCZOS)
-    for i, patch in enumerate(widget._edges):
-        x, y = (i%2)*radius, (i//2)*radius
-        icon = ImageTk.PhotoImage(base.crop((x,y,x+radius,y+radius)),master=widget)
+    # Source/target and preview badges alternate between the same two styles.
+    # Keep the last pair local to this Tk interpreter.
+    cache = widget.__dict__.setdefault('_corner_images', {})
+    if key not in cache:
+        if len(cache) >= 2:
+            cache.pop(next(iter(cache)))
+        side = radius*8
+        base = Image.new('RGB',(side,side),str(outside))
+        ImageDraw.Draw(base).ellipse((0,0,side-1,side-1), fill=str(inside))
+        base = base.resize((2*radius,2*radius), Image.LANCZOS)
+        cache[key] = [ImageTk.PhotoImage(base.crop((x,y,x+radius,y+radius)),master=widget)
+                      for y in (0, radius) for x in (0, radius)]
+    for patch, icon in zip(widget._edges, cache[key]):
         patch.configure(image=icon)
         patch._corner = icon
-        # Only unused corner pixels belong to the frame. Keep its children clickable.
-        if behind:
-            patch.lower()
-        else:
-            patch.lift()
+        if getattr(patch, '_behind', None) != behind:
+            # Only unused corner pixels belong to the frame.
+            patch.lower() if behind else patch.lift()
+            patch._behind = behind
 
 
-def row_end(strip, right, top, height, fill, bg):
+def row_end(strip, right, top, height, fill, bg, *, tags=()):
     """Match the native Listbox selection without redrawing the file text."""
     radius = min(10, height//2)
     key = (height, fill, bg, right)
@@ -63,9 +68,9 @@ def row_end(strip, right, top, height, fill, bg):
         strip._ends[key] = rounded_image(strip, 2*radius, height, radius, fill, bg)
     w = int(strip.cget('width'))
     if not Image:
-        strip.create_rectangle(0,top,w,top+height,fill=fill,outline='')
+        strip.create_rectangle(0,top,w,top+height,fill=fill,outline='', tags=tags)
         return
     x = w-2*radius if right else 0
-    strip.create_image(x,top,anchor='nw',image=strip._ends[key])
+    strip.create_image(x,top,anchor='nw',image=strip._ends[key], tags=tags)
     strip.create_rectangle(0 if right else radius, top, w-radius if right else w,
-                           top+height,fill=fill,outline='')
+                           top+height,fill=fill,outline='', tags=tags)
