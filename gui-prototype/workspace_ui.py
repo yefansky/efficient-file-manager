@@ -7,7 +7,7 @@ from tkinter import ttk
 
 from wrapped_tabs import WrappedTabs
 from soft_edges import corners, row_end, rounded_image
-from workspace_icons import (artwork, badge, file_kind, paint_control, paint_text, scale_for,
+from workspace_icons import (artwork, badge, control_width, file_kind, paint_control, paint_text, scale_for,
                              symbol, text_tile, type_name)
 
 try:
@@ -151,6 +151,8 @@ class Heading(tk.Frame):
         if self.button.cget('text') != f'{count} 个标签':
             self.button.configure(text=f'{count} 个标签')
         self.button._hint = ('收起' if self.expanded else '展开') + f' {count} 个标签'
+        if 'Alt+T' in getattr(self.pane.app, 'navigation_keys', {}):
+            self.button._hint += '  (Alt+T)'
         p = self.pane.app.palette
         scale = min(scale_for(self), max(1, round(self.winfo_width()/230, 2)))
         caption = str(count) if self.winfo_width() < 340*scale else f'{count} 个标签'
@@ -177,16 +179,22 @@ class DirectoryTabs(WrappedTabs):
     def _draw(self, available, normal, bold, palette):
         self.configure(bg=palette['surface'])
         self._tab_art = []
+        self._tab_shapes = {}
         self._tab_pixels = round(13*scale_for(self))
         super()._draw(available, normal, bold, palette)
 
     def _draw_tab(self, x, y, width, height, selected, lines, face, palette):
         if not Image or width < 8:
             return super()._draw_tab(x, y, width, height, selected, lines, face, palette)
-        if selected:
-            chip = rounded_image(self, width-4, height-4, 11, palette['primary'], palette['surface'])
-            self._tab_art.append(chip)
-            self.create_image(x+2, y+2, anchor='nw', image=chip)
+        # Inset the stroke inside the existing hit box so adjacent tabs never
+        # share a border and selection cannot cause a different line break.
+        key = (width, height, selected)
+        if key not in self._tab_shapes:
+            self._tab_shapes[key] = rounded_image(
+                self, width-4, height-4, min(11, (height-4)//3),
+                palette['primary' if selected else 'surface'], palette['surface'],
+                outline=palette['tab_active_edge' if selected else 'tab_edge'])
+        self.create_image(x+2, y+2, anchor='nw', image=self._tab_shapes[key])
         ink = palette['accent' if selected else 'tab_text']
         text = '\n'.join(lines)
         tile = text_tile(text, ink, self._tab_pixels, selected)
@@ -459,27 +467,68 @@ def style_filter(pane):
         corners(button, p['control'], 10)
 
 
-_CAPTIONS = {'preview': '预览', 'switch': '换栏', 'copy': '复制', 'move': '移动',
+_CAPTIONS = {'single': '单栏', 'dual': '双栏', 'return': '文件列表',
+             'switch': '换栏', 'copy': '复制', 'move': '移动',
              'compare': '比较', 'console': '终端', 'plugins': '插件', 'settings': '设置'}
 
 
-def fit_toolbar(row, available):
-    """Collapse secondary labels first, keeping related actions in one row."""
+def fit_toolbar(row, available, gap=4):
+    """Prefer the mode name and shortcut legends over secondary captions."""
     p = row.winfo_toplevel()._workspace_palette
-    scale = min(scale_for(row), max(1, round((available-190)/472, 2)))
+    app = row.views.app
+    keys = app.shortcuts
+    scale = min(scale_for(row), max(1, round((available-144)/560, 2)))
     if row.views._paint_scale != scale:
         row.views.restyle(scale)
-    for widget in row.items:
-        icon = getattr(widget, '_tool_icon', None)
-        if not icon:
-            continue
-        compact = available < (1080 if widget._compact else 880)*scale
-        caption = _CAPTIONS[icon]
-        if icon == 'preview' and widget.cget('text').startswith('返回'):
-            icon, caption = 'return', '返回'
-        paint_control(widget, icon, p['muted' if compact else 'text'],
-                      '' if compact else caption, scale=scale,
-                      arrow='expand' if icon == 'compare' else '')
+    reading = app.reading.winfo_manager() == 'pack'
+    destination = 'return' if reading else ('dual' if app.focus_mode else 'single')
+    legends = {'mode': keys['toggle_mode'], 'switch': ' / '.join(app.switch_keys), 'copy': keys['copy'],
+               'move': keys['move'], 'settings': 'F1', 'plugins': keys['plugin']}
+    theme = dict(icon='keycap', color=p['muted'], scale=scale, shortcut=keys['theme'])
+    buttons = {w._tool_icon: w for w in row.items if hasattr(w, '_tool_icon')}
+    brand = row.items[0]
+    fixed = sum(w.winfo_reqwidth() for w in row.items[1:]
+                if not hasattr(w, '_tool_icon') and w is not app.theme_selector.master)
+    fixed += app.theme_selector.winfo_reqwidth() + gap*(len(row.items)-2)
+    # Use the actual widths of the current bindings (e.g. Ctrl+Shift+K).
+    # Keep the four file actions readable even in the most compact format.
+    collapse_order = {'console': 1, 'compare': 3, 'plugins': 4, 'settings': 4,
+                      'switch': 5, 'copy': 7, 'move': 7}
+    for level in range(10):
+        width = fixed
+        if level < 9:
+            width += brand.winfo_reqwidth()+16
+        if level < 6:
+            width += control_width(app.theme_key, **theme)+5
+        if level == 2:
+            legends['switch'] = keys['switch_pane']
+        if level == 8:
+            legends.pop('plugins')
+            legends.pop('settings')
+        layout = {}
+        for name, button in buttons.items():
+            icon = destination if name == 'mode' else name
+            compact = level >= collapse_order.get(name, 10)
+            spec = dict(icon=icon, color=p['muted' if compact else 'text'],
+                        caption='' if compact else _CAPTIONS[icon], scale=scale,
+                        arrow='expand' if icon == 'compare' else '', shortcut=legends.get(name, ''))
+            layout[button] = spec
+            width += control_width(button, **spec)
+        if width <= available:
+            break
+    if level < 6:
+        app.theme_key.configure(bg=p['surface'], fg=p['muted'], text=keys['theme'])
+        paint_control(app.theme_key, **theme)
+        if not app.theme_key.winfo_manager():
+            app.theme_key.pack(side='left', padx=(0, 5))
+    else:
+        app.theme_key.pack_forget()
+    for button, spec in layout.items():
+        paint_control(button, **spec)
+    if level == 9:
+        brand.place_forget()
+        return row.items[1:]
+    return row.items
 
 
 def refresh_art(app):
@@ -539,12 +588,14 @@ def style_tools(app):
     p = app.palette
     app.toolbar.master.configure(bg=p['surface'])
     app.toolbar.configure(bg=p['surface'])
-    corners(app.toolbar.master, p['page'], 22)
+    corners(app.toolbar.master, p['page'], 22, behind=True)
     for button in app.toolbar.items:
         if isinstance(button, (tk.Button, tk.Menubutton)):
             button.configure(bd=0, highlightthickness=0, cursor='hand2', font=('Microsoft YaHei UI', 10),
                              bg=p['surface'], fg=p['text'], activebackground=p['surface'],
                              activeforeground=p['accent'], padx=8, pady=6)
+        elif button is app.theme_selector.master:
+            button.configure(bg=p['surface'])
         elif button is not app.views and isinstance(button, tk.Frame):
             button.configure(bg=p['control'])
     for pane in (app.left, app.right):
@@ -688,6 +739,9 @@ class AddressTrail(tk.Canvas):
                 self.pane.list.focus_set()
                 self.pane.navigate(path)
                 return
+        self.edit()
+
+    def edit(self):
         self.place_forget()
         self.entry.focus_set()
         self.entry.selection_range(0,'end')
@@ -699,6 +753,7 @@ class PreviewHeading(tk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, bg='#18273a')
         self.app = app
+        self.focused = False
         self.item = None
         self.count = None
         head = tk.Frame(self, bg='#18273a')
@@ -721,6 +776,11 @@ class PreviewHeading(tk.Frame):
         self.location.bind('<Configure>', self.draw)
         hint(self.location)
 
+    def set_focused(self, focused):
+        if self.focused != focused:
+            self.focused = focused
+            self.draw()
+
     def select(self, item):
         self.item = item
         self.count = None
@@ -734,9 +794,10 @@ class PreviewHeading(tk.Frame):
         p = self.app.palette
         scale = scale_for(self)
         small = min(1.45, scale)
-        self.badge.configure(bg=p['control'], fg=p['muted'])
+        ink = p['surface' if self.focused else 'muted']
+        self.badge.configure(bg=p['accent' if self.focused else 'control'], fg=ink)
         frame = (round(NAME_X*small)-GAP, round(26*small))
-        paint_text(self.badge, '预览', p['muted'], round(12*small), bold=True, frame=frame)
+        paint_text(self.badge, '预览', ink, round(12*small), bold=True, frame=frame)
         corners(self.badge, p['surface'], max(5, (frame[0]-round(24*small))//2))
         self.help.configure(bg=p['surface'], fg=p['muted'])
         paint_control(self.help, 'info', p['muted'], scale=min(1.5, scale))

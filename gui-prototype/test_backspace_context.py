@@ -72,10 +72,11 @@ class BackspaceContextTests(unittest.TestCase):
         self.app.set_active(self.app.left); self.app.toggle_focus_mode()
         self.assertLess(self.app.preview.bindtags().index(str(self.app.preview)),
                         self.app.preview.bindtags().index('Text'))
-        with patch.object(self.app.left, 'up') as up:
-            self.assertEqual(invoke_widget_binding(self.app.preview, '<BackSpace>'), 'break')
-            up.assert_called_once()
-            self.assertIsNone(self.app.preview_back(SimpleNamespace(keysym='Escape')))
+        with patch.object(self.app.left, 'up') as up, patch.object(self.app.left.list, 'focus_set') as focus:
+            for key in ('BackSpace', 'Escape', 'Left'):
+                self.assertEqual(invoke_widget_binding(self.app.preview, f'<{key}>', key), 'break')
+            self.assertEqual(focus.call_count, 3)
+            up.assert_not_called()
         self.assertTrue(callable(self.app.preview._reading_back))
 
     def test_table_preview_keys_navigate_without_binding_search_entry(self):
@@ -86,19 +87,29 @@ class BackspaceContextTests(unittest.TestCase):
         self.app.update_preview(pane)
         pump(self.root, lambda: self.app._tabular_view is not None)
         table = self.app._tabular_view
-        with patch.object(pane, 'up') as up:
+        with patch.object(pane, 'up') as up, patch.object(pane.list, 'focus_set') as focus:
             for tree in (table.first, table.rest):
-                self.assertEqual(invoke_widget_binding(tree, '<BackSpace>'), 'break')
-            self.assertEqual(up.call_count, 2)
+                for key in ('BackSpace', 'Escape', 'Left'):
+                    self.assertEqual(invoke_widget_binding(tree, f'<{key}>', key), 'break')
+            self.assertEqual(focus.call_count, 6)
+            up.assert_not_called()
         self.assertFalse(table.entry.bind('<BackSpace>'))
 
-    def test_html_focus_backspace_goes_up_but_escape_only_focuses_list(self):
+    def test_html_navigation_returns_to_visible_file_view(self):
         self.app.set_active(self.app.left); self.app.toggle_focus_mode()
         with patch.object(self.app.left, 'up') as up, patch.object(self.app.left.list, 'focus_force') as focus:
             self.app.html_shortcut(self.app.preview, 'return_backspace')
             up.assert_not_called(); focus.assert_called_once()
             self.app.html_shortcut(self.app.preview, 'return')
             up.assert_not_called(); self.assertEqual(focus.call_count, 2)
+        self.app.views.select(True)
+        with patch.object(self.app.left.shelf, 'focus_force') as focus:
+            for action in ('return', 'area_switch', 'area_switch_reverse'):
+                self.app.html_shortcut(self.app.preview, action)
+            self.assertEqual(focus.call_count, 3)
+            self.app.toggle_focus_mode()
+            self.app.html_shortcut(self.app.preview, 'area_switch')
+            self.assertEqual(focus.call_count, 3)
 
     def test_reading_returns_without_closing_and_keeps_single_mode(self):
         self.app.toggle_focus_mode()

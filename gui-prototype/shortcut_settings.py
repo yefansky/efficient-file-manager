@@ -240,9 +240,8 @@ class ShortcutDialog(tk.Toplevel):
         self.tree.pack(fill='both', expand=True, padx=12)
         self.tree.bind('<<TreeviewSelect>>', self._selected)
         line = tk.Frame(self); line.pack(fill='x', padx=12, pady=8)
-        self.value = tk.StringVar()
         tk.Label(line, text='新快捷键').pack(side='left')
-        self.entry = tk.Entry(line, textvariable=self.value); self.entry.pack(side='left', fill='x', expand=True, padx=8)
+        self.entry = tk.Entry(line); self.entry.pack(side='left', fill='x', expand=True, padx=8)
         self.entry.bind('<Return>', lambda event: self.set_value())
         tk.Button(line, text='设定', command=self.set_value).pack(side='left')
         fixed = '；'.join(f'{label}：{value}' for label, value in FIXED)
@@ -252,6 +251,16 @@ class ShortcutDialog(tk.Toplevel):
         tk.Button(bottom, text='取消', command=self.destroy).pack(side='right')
         tk.Button(bottom, text='保存并应用', command=self.save).pack(side='right', padx=8)
         self.refresh()
+        self.bind('<Escape>', lambda event: self.destroy())
+        self.tree.focus_set()
+        self.tree.focus(next(iter(ACTIONS)))
+        self.tree.selection_set(self.tree.focus())
+        self.tree.bind('<Return>', self.edit_selected)
+
+    def edit_selected(self, event=None):
+        self.entry.focus_set()
+        self.entry.selection_range(0, 'end')
+        return 'break'
 
     def refresh(self):
         selection = self.selected_action
@@ -263,13 +272,14 @@ class ShortcutDialog(tk.Toplevel):
         selected = self.tree.selection()
         if selected:
             self.selected_action = selected[0]
-            self.value.set(self.draft[self.selected_action])
+            self.entry.delete(0, 'end')
+            self.entry.insert(0, self.draft[self.selected_action])
 
     def set_value(self):
         if not self.selected_action:
             messagebox.showwarning('快捷键', '请先选择一个操作', parent=self); return
         try:
-            proposed = dict(self.draft); proposed[self.selected_action] = normalize(self.value.get())
+            proposed = dict(self.draft); proposed[self.selected_action] = normalize(self.entry.get())
             self.draft = validate(proposed)
         except ShortcutError as exc:
             messagebox.showerror('快捷键冲突或无效', str(exc), parent=self); return

@@ -150,10 +150,12 @@ class WorkspaceUITests(unittest.TestCase):
         self.app.apply_theme('石墨')
         self.root.update()
         self.assertEqual(len(preview.image_names()), 45)
-        self.assertEqual(self.app.mode_button._art_key[0], 'return')
+        self.assertEqual(self.app.mode_button._art_key[:2], ('dual', '双栏'))
+        self.assertEqual(self.app.mode_button._art_key[5][0], 'F3')
         self.app.mode_button_action()
         self.root.update()
-        self.assertEqual(self.app.mode_button._art_key[0], 'preview')
+        self.assertEqual(self.app.mode_button._art_key[:2], ('single', '单栏'))
+        self.assertEqual(self.app.mode_button._art_key[5][0], 'F3')
         self.assertTrue(self.app.left.list.winfo_ismapped())
 
     def test_directory_tabs_hit_boxes_after_collapsing_and_resizing(self):
@@ -166,12 +168,60 @@ class WorkspaceUITests(unittest.TestCase):
             self.root.update()
             bar = pane.tab_bar
             self.assertEqual(len(bar._boxes), 22)
+            self.assertEqual({key[-1] for key in bar._tab_shapes}, {True, False})
+            self.assertGreaterEqual(len(bar.find_all()), 2*len(bar._boxes))
             i = next(n for n, box in enumerate(bar._boxes) if box[1] > 0)
             x, y, width, height = bar.bbox(i)
             self.assertEqual(bar.index(f'@{int(x+width/2)},{int(y+height/2)}'), i)
             pane.heading.button.invoke()
             self.root.update()
             self.assertFalse(bar.winfo_ismapped())
+
+    def test_toolbar_follows_custom_shortcuts_without_stale_aliases(self):
+        app = self.app
+        before = app.shortcuts
+        remap = dict(before, toggle_mode='Ctrl+U', switch_pane='Alt+K', copy='F4',
+                     move='Alt+V', plugin='Ctrl+L', theme='Alt+T')
+        app._install_shortcuts(remap)
+        app.refresh_shortcut_labels(before)
+        self.root.geometry('1680x760+10000+10000')
+        self.root.update()
+        self.assertFalse(app.navigation_keys)
+        self.assertNotIn('F4', app.switch_button.cget('text'))
+        self.assertNotIn('Alt+T', self.pane.heading.button._hint)
+        for widget in app.toolbar.items:
+            name = getattr(widget, '_tool_icon', None)
+            expected = {'mode': 'Ctrl+U', 'switch': 'Alt+K', 'copy': 'F4', 'move': 'Alt+V',
+                        'plugins': 'Ctrl+L', 'settings': 'F1'}.get(name)
+            if expected:
+                self.assertIn(expected, widget._art_key[5][0])
+        self.assertEqual(app.theme_key._art_key[5][0], 'Alt+T')
+        app.mode_button.invoke()
+        self.root.update()
+        self.assertEqual(app.mode_button._art_key[:2], ('dual', '双栏'))
+        self.assertEqual(app.mode_button._art_key[5][0], 'Ctrl+U')
+        self.assertNotIn('Tab', app.switch_button.cget('text'))
+        app.show_reading()
+        self.root.update()
+        self.assertEqual(app.mode_button._art_key[:2], ('return', '文件列表'))
+
+    def test_filter_keeps_selected_entries_and_current_row(self):
+        pane = self.pane
+        pane.list.selection_clear(0, 'end')
+        pane.list.selection_set(3, 5)
+        pane.list.activate(4)
+        pane.toggle_filter()
+        self.assertEqual(pane.list.curselection(), (3, 4, 5))
+        pane.toggle_filter()
+        pane.query.set('1')
+        self.root.update()
+        pane.list.selection_clear(0, 'end')
+        pane.list.selection_set(11, 13)
+        pane.list.activate(12)
+        for _ in range(2):
+            pane.toggle_filter()
+            self.assertEqual(pane.selected().name, '条目11.md')
+            self.assertEqual(len(pane.list.curselection()), 3)
 
     def test_double_click_on_both_margins_opens_the_exact_row_once(self):
         pane = self.pane

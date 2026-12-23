@@ -126,8 +126,8 @@ class FlowRow(tk.Frame):
         available = self.winfo_width()
         if available <= 1:
             return
-        fit_toolbar(self, available)
         gap = 4
+        visible = fit_toolbar(self, available, gap)
         x = y = line_height = 0
         row = []
 
@@ -140,7 +140,7 @@ class FlowRow(tk.Frame):
                 child.place(x=left, y=y+(line_height-height)//2, width=width, height=height)
             row.clear()
 
-        for widget in self.items:
+        for widget in visible:
             width = min(available, widget.winfo_reqwidth())
             height = widget.winfo_reqheight()
             if x and x + width > available:
@@ -220,6 +220,7 @@ class Pane(tk.Frame):
         self.drive = ttk.Combobox(drive_row, state='readonly', width=4, font=('Microsoft YaHei UI', 10), values=self.available_drives(), style='File.TCombobox')
         self.drive.pack(side='left', padx=(0, 8)); self.drive.bind('<<ComboboxSelected>>', self.choose_drive)
         self.drive.bind('<FocusIn>', self.activate)
+        self.app.bind_selector_exit(self.drive)
         self.drive.bind('<BackSpace>', lambda event: self.app.workspace_backspace(event, self))
         self.tab_bar = DirectoryTabs(self, style='File.TNotebook')
         self.heading = Heading(self,header)
@@ -235,7 +236,8 @@ class Pane(tk.Frame):
         self.path = tk.StringVar(value=str(start))
         self.path_entry = tk.Entry(self, textvariable=self.path, bd=0, highlightthickness=0, bg='#0d1928', fg=FG, insertbackground=FG, relief='flat', font=('Microsoft YaHei UI', 10))
         drive_row.pack(fill='x', padx=INSET)
-        self.path_entry.pack(in_=drive_row, side='left', fill='x', expand=True, padx=(0, INSET), ipady=6); self.path_entry.bind('<Return>', lambda e: self.navigate(self.path.get()))
+        self.path_entry.pack(in_=drive_row, side='left', fill='x', expand=True, padx=(0, INSET), ipady=6)
+        self.path_entry.bind('<Return>', self.submit_path)
         self.path_entry.bind('<FocusIn>', self.activate)
         self.trail = AddressTrail(self)
         self.error_text = tk.StringVar(value='')
@@ -295,6 +297,18 @@ class Pane(tk.Frame):
 
     def activate(self, event=None):
         self.app.set_active(self)
+
+    @property
+    def file_view(self):
+        return self.shelf if self.shelf.enabled else self.list
+
+    def submit_path(self, event=None):
+        # Hand off on the initiating keystroke. A late directory result must
+        # never take focus from a search box or another pane.
+        self.activate()
+        self.navigate(self.path.get())
+        self.list.focus_set()
+        return 'break'
 
     def navigate(self, path, *, load_existing=False):
         if self.current_path is not None and self.path_key(path) == self.path_key(self.current_path):
@@ -462,11 +476,13 @@ class Pane(tk.Frame):
             index = self.tab_bar.index(f'@{event.x},{event.y}')
         except tk.TclError:
             return 'break'
+        self.activate()
+        self.list.focus_set()
         menu = self.tab_menu
         menu.delete(0, 'end')
         state = self.tab_states[index]
         mode = state.get('lock_mode') or ('fixed' if state.get('pinned') else None)
-        menu.add_command(label='复制此标签 (Ctrl+T)', command=lambda: self.new_tab(duplicate_index=index))
+        menu.add_command(label=self.app.shortcut_text('复制此标签 (Ctrl+T)'), command=lambda: self.new_tab(duplicate_index=index))
         menu.add_command(label='重命名/锁定此标签…', command=lambda: self.rename_lock_tab(index))
         menu.add_command(label=('✓ ' if mode == 'fixed' else '') + '锁定此标签', command=lambda: self.set_tab_lock(index, None if mode == 'fixed' else 'fixed'))
         menu.add_command(label=('✓ ' if mode == 'changeable' else '') + '锁定此标签（可更改文件夹）', command=lambda: self.set_tab_lock(index, None if mode == 'changeable' else 'changeable'))
@@ -478,7 +494,7 @@ class Pane(tk.Frame):
         menu.add_command(label='导入标签（保留现有标签）…', command=lambda: self.app.import_tabs(self))
         menu.add_command(label='导入标签（替换现有标签）…', command=lambda: self.app.import_tabs(self, replace=True))
         menu.add_separator()
-        menu.add_command(label='关闭此标签 (Ctrl+W)', command=lambda: self.close_tab_at(index))
+        menu.add_command(label=self.app.shortcut_text('关闭此标签 (Ctrl+W)'), command=lambda: self.close_tab_at(index))
         menu.add_command(label='关闭所有标签 (Ctrl+Shift+W)', command=lambda: self.close_all_tabs(index))
         menu.add_command(label='关闭重复的标签', command=self.close_duplicate_tabs)
         try:
@@ -510,6 +526,8 @@ class Pane(tk.Frame):
         try:
             index = self.tab_bar.index(f'@{event.x},{event.y}')
             self._tab_drag = (self.tab_states[index]['id'], event.x_root, event.y_root)
+            self.activate()
+            self.list.focus_set()
         except (tk.TclError, IndexError):
             self._tab_drag = None
 
@@ -577,7 +595,11 @@ class Pane(tk.Frame):
                 self.tab_switching = False
                 if selected == state['id']: self.load_tab(self.tab_index)
             target.load_tab(position)
-            target.activate()
+            if self.app.focus_mode and target is not self.app.active:
+                self.app.switch_active_button()
+            else:
+                target.activate()
+                target.list.focus_set()
         self.app.schedule_session_save()
         return 'break'
 
@@ -730,6 +752,7 @@ class Pane(tk.Frame):
 
     def context_click(self, event):
         self.activate()
+        self.list.focus_set()
         if self.search_pending:
             self.app.status.set('搜索仍在进行，请稍候')
             return 'break'
@@ -758,6 +781,7 @@ class Pane(tk.Frame):
 
     def up(self):
         self.activate()
+        self.list.focus_set()
         current = self.current_path
         if current is None:
             return
@@ -904,13 +928,33 @@ class Pane(tk.Frame):
         batch(0)
 
     def toggle_filter(self, event=None):
+        self.activate()
+        if self.app.root.focus_get() is not self.search:
+            self.list.focus_set()
         self.filter_active = not self.filter_active
         self.filter_button.config(text=self.app.shortcut_text('显示全部 (Ctrl+S)' if self.filter_active else '过滤 (Ctrl+S)'))
         style_filter(self)
-        if not self.search_pending:
-            self.visible_indices = list(self.matches) if self.filter_active and self.query.get() else list(range(len(self.entries)))
+        if not self.search_pending and self.query.get():
+            selected = [self.visible_indices[row-1] for row in self.list.curselection() if row]
+            active = self.list.index('active')
+            current = self.visible_indices[active-1] if 0 < active <= len(self.visible_indices) else None
+            if current in selected and current in self.matches:
+                self.match_index = self.matches.index(current)
+            self.visible_indices = list(self.matches) if self.filter_active else list(range(len(self.entries)))
             self.render_entries()
             self.highlight_match()
+            if len(selected) > 1:
+                keep = set(selected)
+                rows = [row for row, index in enumerate(self.visible_indices, 1) if index in keep]
+                if rows:
+                    self.list.selection_clear(0, 'end')
+                    for row in rows:
+                        self.list.selection_set(row)
+                    row = self.visible_indices.index(current)+1 if current in keep and current in self.visible_indices else rows[0]
+                    self.list.activate(row)
+                    self.list.selection_anchor(rows[0])
+                    self.list.see(row)
+            self.selection_changed()
         return 'break'
 
     def highlight_match(self):
@@ -928,6 +972,10 @@ class Pane(tk.Frame):
         self.shelf.sync()
 
     def move_match(self, delta):
+        if not self.query.get():
+            self.list.focus_set()
+            self.file_view.event_generate('<Down>' if delta > 0 else '<Up>')
+            return 'break'
         if self.matches:
             self.match_index = (self.match_index + delta) % len(self.matches); self.highlight_match()
         return 'break'
@@ -1030,16 +1078,24 @@ class App:
         top.add(signature(top))
         self.toolbar = top
         self.views = top.views = top.add(ViewSwitch(top, self))
+        for button in self.views.buttons:
+            hint(button)
         self.comparison_status = tk.StringVar()
         self.mode_button = tk.Button(top, text='单栏预览 (F3)', command=self.mode_button_action, bg='#24596a', fg=FG, relief='flat', padx=9, pady=4)
-        top.add(tool_button(self.mode_button,'preview'))
-        self.switch_button = tk.Button(top, text='切换栏 (Tab / F4)', command=self.switch_active_button, bg='#263b50', fg=FG, relief='flat', padx=9, pady=4)
+        top.add(tool_button(self.mode_button,'mode'))
+        self.switch_keys = [self.shortcuts['switch_pane']]
+        self.switch_button = tk.Button(top, text='切换栏 (Tab / F4)', command=self.switch_pane_shortcut, bg='#263b50', fg=FG, relief='flat', padx=9, pady=4)
         top.add(tool_button(self.switch_button,'switch',True))
         self.theme_var = tk.StringVar(value=self.theme_name)
-        self.theme_selector = ttk.Combobox(top, textvariable=self.theme_var, state='readonly', width=4,
+        theme_group = tk.Frame(top, bg=PANEL)
+        self.theme_selector = ttk.Combobox(theme_group, textvariable=self.theme_var, state='readonly', width=4,
                                            font=('Microsoft YaHei UI', 10),
                                            values=tuple(THEMES), style='Rail.TCombobox')
+        self.theme_selector.pack(side='left')
+        self.theme_key = tk.Label(theme_group, bd=0, highlightthickness=0, cursor='hand2')
+        self.theme_key.bind('<Button-1>', self.focus_theme_selector)
         self.theme_selector.bind('<<ComboboxSelected>>', self.on_theme_chosen)
+        self.bind_selector_exit(self.theme_selector)
         actions = top
         actions.add(tk.Frame(top, width=1, height=18, bg=BG))
         for label, action in [('复制  F5', 'copy'), ('移动  F6', 'move')]:
@@ -1052,8 +1108,8 @@ class App:
         compare_menu.configure(postcommand=lambda: [compare_menu.entryconfigure(i, label=self.shortcut_text(label)) for i, label in enumerate(compare_labels)])
         compare_button.configure(menu=compare_menu)
         actions.add(tool_button(compare_button,'compare'))
-        top.add(self.theme_selector)
-        self.theme_selector._right_group = True
+        top.add(theme_group)
+        theme_group._right_group = True
         for label, callback, icon in (('当前目录控制台',self.open_current_console,'console'),
                                       ('适配插件 (Ctrl+P)',self.run_plugin,'plugins'),
                                       ('设置 (F1)',self.open_settings,'settings')):
@@ -1090,6 +1146,10 @@ class App:
         self.preview.bind('<BackSpace>', self.preview_back)
         self.preview.bind('<Escape>', self.preview_back)
         self.preview.bind('<Left>', self.preview_back)
+        # Markdown owns the widget's Return binding for links. Keep directory
+        # navigation separate so it still works after previewing a document.
+        self.preview.bindtags(('DirectoryPreview', *self.preview.bindtags()))
+        self.preview.bind_class('DirectoryPreview', '<Return>', self.enter_preview_directory)
         self.preview.bind('<MouseWheel>', self.preview_image_wheel)
         self.preview.bind('<Control-0>', lambda event: self.preview_image_zoom(0))
         self.preview.bind('<ButtonPress-1>', self.preview_image_drag_start, add='+')
@@ -1146,7 +1206,14 @@ class App:
         root.bind('<Control-Prior>', lambda event: self.page_table(event, -1))
         root.bind('<Control-Next>', lambda event: self.page_table(event, 1))
         root.bind('<BackSpace>', self.workspace_backspace)
-        root.bind('<Escape>', self.reading_back)
+        root.bind('<Escape>', self.workspace_escape)
+        self._focus_job = None
+        self._unmapped_focus = None
+        root.bind('<FocusIn>', self.recover_focus, add='+')
+        root.bind('<FocusOut>', self.recover_focus, add='+')
+        root.bind('<Unmap>', self.recover_focus, add='+')
+        for key in ('<Up>', '<Down>'):
+            root.bind(key, self.resume_navigation, add='+')
         root.bind('<Alt-Up>', lambda e: (self.active.up(), 'break')[1])
         root.bind('<F1>', lambda event: self.open_settings())
         zoom_path = self.appearance_path.with_name('zoom.json') if self.appearance_path is not None else None
@@ -1178,7 +1245,8 @@ class App:
                       'zoom_value': lambda: f'{self.zoom_controller.value}%',
                       'zoom_change': self.zoom_controller.change,
                       'zoom_reset': self.zoom_controller.reset}
-        ShortcutDialog(self.root, self.shortcuts, self.save_shortcuts, theme=self.palette, appearance=appearance)
+        dialog = ShortcutDialog(self.root, self.shortcuts, self.save_shortcuts, theme=self.palette, appearance=appearance)
+        dialog.bind('<Destroy>', lambda e: self.recover_focus() if e.widget is dialog else None, add='+')
         return 'break'
 
     def save_shortcuts(self, mapping):
@@ -1256,6 +1324,18 @@ class App:
                     return 'break'
                 self.root.bind(sequence, invoke_mode)
                 self._html_fixed_bindings.append(sequence)
+        # These navigation aliases are optional. Existing saved assignments
+        # remain authoritative and the on-disk shortcut schema stays unchanged.
+        self.navigation_keys = {}
+        for key, label, action in (('Ctrl+L', '编辑路径', self.focus_path),
+                                   ('Alt+V', '清单 / 浮览', self.switch_view),
+                                   ('Alt+T', '展开 / 收起标签', self.toggle_directory_tabs)):
+            if key in self.shortcuts.values():
+                continue
+            self.navigation_keys[key] = label
+            for sequence in tk_sequences(key):
+                self.root.bind(sequence, action)
+                self._html_fixed_bindings.append(sequence)
         for action, value, sequences in (
                 ('close_all_tabs', 'Ctrl+Shift+W', ('<Control-Shift-w>', '<Control-Shift-W>')),
                 ('copy_opposite_tab', 'Ctrl+Shift+Y', ('<Control-Shift-y>', '<Control-Shift-Y>')),
@@ -1314,13 +1394,35 @@ class App:
             if isinstance(widget, FlowRow): widget._schedule_layout()
         visit(self.root)
         self.refresh_html_fixed_hints()
-        actions = (('切换栏', 'switch_pane'), ('切换标签', 'next_tab'), ('右键菜单', 'context'),
+        actions = (('单栏 / 双栏', 'toggle_mode'), ('切换栏', 'switch_pane'),
+                   ('切换标签', 'next_tab'), ('右键菜单', 'context'),
                    ('复制到另一栏', 'copy'), ('移动到另一栏', 'move'), ('刷新', 'refresh'),
                    ('取消比较', 'compare_clear'))
         self.key_help._hint = '\n'.join(f'{label}    {self.shortcuts[key]}' for label, key in actions)
+        for key, label in self.navigation_keys.items():
+            self.key_help._hint += f'\n{label}    {key}'
+        for button in self.views.buttons:
+            button._hint = button.cget('text') + ('  (Alt+V)' if 'Alt+V' in self.navigation_keys else '')
+        for pane in (self.left, self.right):
+            pane.heading.update_caption()
         self.key_help._hint += '\n\n单击打开快捷键设置'
         if getattr(self.key_help, '_icon', None):
             self.key_help.configure(text=self.key_help._hint)
+        self._sync_layout_labels()
+
+    def _sync_layout_labels(self):
+        reading = self.reading.winfo_manager() == 'pack'
+        label = '返回文件列表' if reading else ('返回双栏' if self.focus_mode else '单栏预览')
+        self.mode_button.configure(text=f"{label} ({self.shortcuts['toggle_mode']})")
+        keys = [self.shortcuts['switch_pane']]
+        if not self.focus_mode and not reading:
+            keys.insert(0, 'Tab')
+        for other in ('F2', 'F4'):
+            if other not in self.shortcuts.values():
+                keys.append(other)
+        self.switch_keys = keys
+        self.switch_button.configure(text='切换栏 (' + ' / '.join(keys) + ')')
+        self.toolbar._schedule_layout()
 
     def submit_navigation(self, pane, generation, path):
         def work():
@@ -1497,6 +1599,9 @@ class App:
                     return
             self.session_store.close()
         self.closed = True
+        if self._focus_job is not None:
+            self.root.after_cancel(self._focus_job)
+            self._focus_job = None
         if self.local_api is not None:
             self.local_api.close()
             self.local_api = None
@@ -1613,19 +1718,15 @@ class App:
         if self.focus_mode:
             self.active.pack(side='left', fill='both', expand=True, padx=(0, 6))
             self.preview_frame.pack(side='left', fill='both', expand=True, padx=(6, 0))
-            self.mode_button.config(text=self.shortcut_text('返回双栏 (F3)'))
-            self.toolbar._schedule_layout()
-            self.switch_button.config(text=self.shortcut_text('切换另一栏 (F4)'))
             self.update_preview(self.active)
         else:
             self.preview_generation += 1
+            self.preview_heading.set_focused(False)
             self.dispose_tabular_preview()
             self.dispose_html(self.preview)
             self.left.pack(side='left', fill='both', expand=True, padx=(0, 6))
             self.right.pack(side='left', fill='both', expand=True, padx=(6, 0))
-            self.mode_button.config(text=self.shortcut_text('单栏预览 (F3)'))
-            self.toolbar._schedule_layout()
-            self.switch_button.config(text=self.shortcut_text('切换栏 (Tab / F4)'))
+        self._sync_layout_labels()
         self.active.list.focus_set()
         return 'break'
 
@@ -1647,6 +1748,7 @@ class App:
             return 'break'
         pane = self.active
         pane.tab_bar.select((pane.tab_index + 1) % len(pane.tab_states))
+        pane.list.focus_set()
         return 'break'
 
     def new_directory_tab(self, event=None):
@@ -1698,6 +1800,95 @@ class App:
             return True
         return isinstance(widget, tk.Text) and str(widget.cget('state')) != 'disabled'
 
+    def focus_content(self, event=None):
+        """Resume the visible file view, or the selected document in the reader."""
+        if self.reading.winfo_manager() != 'pack':
+            self.active.list.focus_set()  # WorkspaceList also routes to the shelf.
+        elif self.notebook.select():
+            page = self.notebook.nametowidget(self.notebook.select())
+            for child in page.winfo_children():
+                if isinstance(child, TabularPreview):
+                    child.first.focus_set()
+                    break
+                if isinstance(child, tk.Text):
+                    host = getattr(child, '_html_host', None)
+                    if host is not None:
+                        host.focus()
+                    else:
+                        child.focus_set()
+                    break
+        return 'break'
+
+    def bind_selector_exit(self, combo):
+        # The dropdown consumes Escape in Tcl. When it hands focus back,
+        # finish the one-shot selection without leaving arrow keys in the box.
+        def after_close(event):
+            if getattr(combo, '_posted', False):
+                combo._posted = False
+                self.focus_content()
+        combo.configure(postcommand=lambda: setattr(combo, '_posted', True))
+        combo.bind('<FocusIn>', after_close, add='+')
+        combo.bind('<Escape>', self.focus_content)
+        combo.bind('<Return>', self.focus_content)
+
+    def recover_focus(self, event=None):
+        """Check once after a focus transition, after Tk has mapped the next view."""
+        if self.closed:
+            return
+        # On Windows restoring the window can replace the last entry with the
+        # toplevel before its children are mapped. Remember it across that gap.
+        if event is not None and event.type == tk.EventType.Unmap and event.widget is self.root:
+            try:
+                self._unmapped_focus = self.root.focus_lastfor()
+            except (tk.TclError, KeyError):
+                self._unmapped_focus = None
+        if self._focus_job is not None:
+            return
+        if event is not None and event.type == tk.EventType.FocusIn and event.widget is not self.root:
+            return
+        self._focus_job = self.root.after_idle(self._check_focus)
+
+    def _check_focus(self):
+        self._focus_job = None
+        if self.closed or not self.root.winfo_viewable():
+            return
+        try:
+            current = self.root.focus_get()
+            # No Tk focus can mean another application or a native browser.
+            if current is None or current.winfo_toplevel() is not self.root or self.root.grab_current():
+                return
+            previous, self._unmapped_focus = self._unmapped_focus, None
+            if (current is self.root and previous is not None and previous is not self.root
+                    and previous.winfo_exists() and previous.winfo_manager()):
+                previous.focus_set()
+                return
+            if self.focus_mode:
+                in_preview = str(current).startswith(str(self.preview_frame) + '.')
+                self.preview_heading.set_focused(in_preview)
+            if current is not self.root and current.winfo_viewable():
+                return
+        except (tk.TclError, KeyError):
+            # A combobox popdown belongs to Tcl, not the Python widget tree.
+            return
+        self.focus_content()
+
+    def workspace_escape(self, event):
+        if self.reading.winfo_manager() == 'pack':
+            return self.reading_back(event)
+        if not self.navigation_modified(event) and not self.editable_widget(event.widget):
+            return self.focus_content()
+
+    def resume_navigation(self, event):
+        # A toolbar button may retain focus after activation. Consume the
+        # first arrow exactly once, without taking it away from editors.
+        if (self.reading.winfo_manager() == 'pack' or self.navigation_modified(event)
+                or (event.widget is not self.root and not isinstance(event.widget, (tk.Button, ttk.Button)))):
+            return
+        self.focus_content()
+        if self.active.shelf.enabled:
+            return self.active.shelf.key(event)
+        return self.active.on_list_key(event)
+
     def workspace_backspace(self, event, pane=None):
         """Navigate from non-editing controls as well as the file list."""
         if self.reading.winfo_manager() == 'pack':
@@ -1718,8 +1909,16 @@ class App:
         if isinstance(widget, tk.Text):
             self.register_readonly_shortcuts(widget)
 
+    def enter_preview_directory(self, event):
+        if not self.focus_mode or not self._preview_is_directory or self.navigation_modified(event):
+            return
+        item = self.active.selected()
+        if item and item.is_dir and not self.active.nav_pending:
+            return self.active.open_selected(event)
+        return 'break'
+
     def preview_back(self, event=None):
-        """Navigate up when the read-only preview (or a table cell) has focus."""
+        """Leave a read-only preview without changing the current directory."""
         if self.reading.winfo_manager() == 'pack' or not self.focus_mode:
             return None
         if event is not None and getattr(event, 'keysym', 'BackSpace') not in ('BackSpace', 'Escape', 'Left'):
@@ -1745,7 +1944,25 @@ class App:
         self.active.search.focus_set()
         return 'break'
 
+    def focus_path(self, event=None):
+        if self.reading.winfo_manager() == 'pack':
+            self.show_panels()
+        self.active.trail.edit()
+        return 'break'
+
+    def switch_view(self, event=None):
+        self.views.select(not self.views.floating)
+        return 'break'
+
+    def toggle_directory_tabs(self, event=None):
+        if self.reading.winfo_manager() == 'pack':
+            self.show_panels()
+        self.active.heading.toggle()
+        return 'break'
+
     def focus_drives(self, event=None):
+        if self.reading.winfo_manager() == 'pack':
+            self.show_panels()
         self.active.drive.focus_set()
         return 'break'
 
@@ -1986,6 +2203,7 @@ class App:
 
     def on_theme_chosen(self, event=None):
         self.apply_theme(self.theme_var.get(), persist=True)
+        self.focus_content()
         return 'break'
 
     def apply_workspace_colors(self, widget):
@@ -2084,7 +2302,7 @@ class App:
                 host.set_zoom(factor)
 
     def filter_shortcut(self, event):
-        if event.widget in (self.active.list, self.active.search):
+        if event.widget in (self.active.file_view, self.active.search):
             return self.active.toggle_filter()
 
     def run_plugin(self):
@@ -2136,7 +2354,7 @@ class App:
         return 'break'
 
     def operate_active(self, kind, require_list=False):
-        if self.reading.winfo_ismapped() or (require_list and self.root.focus_get() not in (self.left.list, self.right.list)):
+        if self.reading.winfo_manager() == 'pack' or (require_list and self.root.focus_get() is not self.active.file_view):
             self.status.set('请先聚焦文件列表，再执行跨栏操作')
             return 'break'
         pane = self.active
@@ -2480,16 +2698,14 @@ class App:
 
     def html_shortcut(self, widget, action):
         """Forward trusted native-browser keyboard events to the existing workspace actions."""
-        if action in ('area_switch', 'area_switch_reverse'):
+        if action in ('area_switch', 'area_switch_reverse', 'return', 'return_backspace'):
             if widget is self.preview:
-                self.active.list.focus_set()
-            return
-        if action in ('return', 'return_backspace'):
-            if widget is not self.preview:
+                # Qt owns native focus. Only hand it back on an explicit key
+                # from the visible preview, never on a late background event.
+                if self.focus_mode and self.panels.winfo_manager() == 'pack':
+                    self.active.file_view.focus_force()
+            elif action in ('return', 'return_backspace'):
                 self.reading_back()
-            else:
-                # Qt owns native focus; explicitly return it to Tk on the user's key.
-                self.active.list.focus_force()
             return
         if action == 'settings':
             self.open_settings(); return
@@ -2809,17 +3025,16 @@ class App:
         if getattr(self.preview, '_html_host', None) is not None:
             self.dispose_html(self.preview)
         self.panels.pack_forget(); self.reading.pack(fill='both', expand=True)
-        self.mode_button.config(text=self.shortcut_text('返回文件列表 (F3)'))
-        self.toolbar._schedule_layout()
+        self._sync_layout_labels()
         self.html_tab_changed()
+        self.focus_content()
 
     def show_panels(self):
         for widget in self._reading_text_widgets():
             if getattr(widget, '_html_state', None) is not None:
                 self.dispose_html(widget)
         self.reading.pack_forget(); self.panels.pack(fill='both', expand=True)
-        self.mode_button.config(text=self.shortcut_text('返回双栏 (F3)' if self.focus_mode else '单栏预览 (F3)'))
-        self.toolbar._schedule_layout()
+        self._sync_layout_labels()
         state = getattr(self.preview, '_html_state', None)
         if self.focus_mode and state and state.get('mode') == 'page':
             # Entering reading invalidates the preview generation. Recreate it
@@ -2834,6 +3049,8 @@ class App:
     def html_tab_changed(self, event=None):
         if self.closed or self.reading.winfo_manager() != 'pack': return
         selected = self.notebook.select()
+        if event is not None:
+            self.recover_focus()
         for frame in self.tabs.values():
             for widget in frame.winfo_children():
                 if not isinstance(widget, tk.Text): continue

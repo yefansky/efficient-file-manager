@@ -60,6 +60,8 @@ class ViewSwitch(tk.Frame):
             corners(button, p['surface'], min(15, round(12*scale)))
 
     def select(self, floating):
+        if self.app.reading.winfo_manager() == 'pack':
+            self.app.show_panels()
         self.floating = floating
         self.restyle()
         for pane in (self.app.left, self.app.right):
@@ -276,6 +278,8 @@ class FolderShelf(tk.Canvas):
         pane.selection_changed()
 
     def key(self, event):
+        if event.keysym == 'Up' and event.state & 0x20000:
+            return  # Alt+Up belongs to the workspace, including in shelf view.
         if event.keysym in ('Left', 'Right', 'Up', 'Down', 'Home', 'End', 'Prior', 'Next'):
             if self.rows and not self.pane.nav_pending and not self.pane.search_pending:
                 last = len(self.rows)-1
@@ -296,6 +300,7 @@ class FolderShelf(tk.Canvas):
             return 'break'
         i = self.hit(event)
         self.pane.activate()
+        self.focus_set()
         if i is not None and not self.pane.list.selection_includes(self.rows[i]):
             self.choose(i)
         self.pane.app.show_context_menu(self.pane, self.entry(i) if i is not None else None, event)
@@ -354,7 +359,7 @@ class FolderShelf(tk.Canvas):
         self.create_text(w/2,h-(18 if small else 62), text=self.fit(item.name,face,w-28),
                          fill=ink, font=face)
         if not small:
-            self.create_text(w/2,h-27, text='←  →  浏览     ·     双击打开     ·     退格返回',
+            self.create_text(w/2,h-27, text='←  →  浏览   ·   Enter 或双击打开   ·   退格返回',
                              fill=muted, font=self.faces[0])
         available = h-(40 if small else 125)
         pitch = max(4,min(100,(w-28)/8.8,available/5.2 if not small else available/3.95))

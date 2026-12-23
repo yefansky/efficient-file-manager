@@ -92,6 +92,14 @@ def symbol(name, color, size):
         line((2, 8), (12, 3), (22, 8), (12, 13), (2, 8))
         for y in (12, 16):
             line((2.5, y), (12, y+5), (21.5, y))
+    elif name in ('single', 'dual'):
+        rect(1.5, 3, 22.5, 21, 3.5)
+        if name == 'dual':
+            line((12, 4), (12, 20))
+        for y in (9, 14):
+            line((5.5, y), (8.5 if name == 'dual' else 18.5, y), width=1.6)
+            if name == 'dual':
+                line((15.5, y), (18.5, y), width=1.6)
     elif name == 'preview':
         rect(1, 3, 23, 21, 4)
         line((10, 5), (10, 19))
@@ -330,18 +338,38 @@ def _face(pixels, bold=False):
     return ImageFont.truetype(str(font), pixels, index=0)
 
 
-@lru_cache(maxsize=192)
-def _control(icon, caption, color, scale, arrow):
+@lru_cache(maxsize=96)
+def _keycap(key, ink, fill, scale):
+    """Keep shortcut legends on the same bitmap and hit target as the action."""
+    text = text_tile(key, ink, max(11, round(12*scale)))
+    if text is None:
+        raise OSError('shortcut font unavailable')
+    w, h = text.width + round(10*scale), max(text.height, round(21*scale))
+    cap = Image.new('RGBA', (w*3, h*3))
+    ImageDraw.Draw(cap).rounded_rectangle((0, 0, w*3-1, h*3-1), round(16*scale), fill=fill)
+    cap = cap.resize((w, h), Image.LANCZOS)
+    cap.alpha_composite(text, ((w-text.width)//2, (h-text.height)//2))
+    return cap
+
+
+@lru_cache(maxsize=256)
+def _control(icon, caption, color, scale, arrow, shortcut=()):
     def px(value):
         return round(value * scale)
 
     side = px(36)
     size = px(20)
-    padding = px(12)
+    padding = px(8 if shortcut else 12)
+    cap = _keycap(*shortcut, scale) if shortcut else None
+    if icon == 'keycap':
+        return cap
     glyph = symbol(icon, color, size)
     if not caption:
-        tile = Image.new('RGBA', (side, side))
-        tile.alpha_composite(glyph, ((side-size)//2, (side-size)//2))
+        width = size + px(15) + cap.width if cap else side
+        tile = Image.new('RGBA', (width, side))
+        tile.alpha_composite(glyph, (px(5) if cap else (side-size)//2, (side-size)//2))
+        if cap:
+            tile.alpha_composite(cap, (width-px(5)-cap.width, (side-cap.height)//2))
         return tile
     face = _face(px(14)*4)
     left, top, right, bottom = face.getbbox(caption)
@@ -351,25 +379,46 @@ def _control(icon, caption, color, scale, arrow):
     ImageDraw.Draw(text).text((2-left, 2-top), caption, font=face, fill=color)
     text = text.resize((label_w+1, label_h+1), Image.LANCZOS)
     width = padding*2 + size + px(8) + text.width + (px(18) if arrow else 0)
+    if cap:
+        width += cap.width + px(6)
     tile = Image.new('RGBA', (width, side))
     tile.alpha_composite(glyph, (padding, (side-size)//2))
     tile.alpha_composite(text, (padding+size+px(8), (side-text.height+1)//2))
+    if cap:
+        tile.alpha_composite(cap, (width-padding-cap.width, (side-cap.height)//2))
     if arrow:
         tick = symbol(arrow, color, px(14))
         tile.alpha_composite(tick, (width-padding-tick.width, (side-tick.height)//2))
     return tile
 
 
-def paint_control(widget, icon, color, caption='', *, scale=1, arrow=''):
+def _control_key(widget, icon, color, caption, scale, arrow, shortcut):
+    palette = getattr(widget.winfo_toplevel(), '_workspace_palette', None)
+    legend = (shortcut, palette['muted'], palette['control']) if shortcut and palette else ()
+    return (icon, caption, color, scale, arrow, legend)
+
+
+def control_width(widget, icon, color, caption='', *, scale=1, arrow='', shortcut=''):
+    """Measure cached artwork without resizing live buttons while fitting a row."""
+    if Image:
+        try:
+            return _control(*_control_key(widget, icon, color, caption, scale, arrow, shortcut)).width
+        except OSError:
+            pass
+    return widget.winfo_reqwidth()
+
+
+def paint_control(widget, icon, color, caption='', *, scale=1, arrow='', shortcut=''):
     """Keep native text, shortcut hints, bindings and a text-only fallback."""
     if not Image:
         return
-    key = (icon, caption, color, scale, arrow)
+    key = _control_key(widget, icon, color, caption, scale, arrow, shortcut)
     if getattr(widget, '_art_key', None) == key:
         return
     try:
         tile = _control(*key)
     except OSError:  # System font missing
+        widget._art_key = None
         widget.configure(image='', compound='none', padx=8, pady=6)
         return
     widget._art_key = key
@@ -402,7 +451,7 @@ def text_tile(text, ink, pixels, bold=False):
     """Smooth small CJK labels on Windows. Defer other writing systems to native fallback."""
     if not Image or not text or len(text) > 256 or not all(
             ' ' <= c <= '~' or '\u4e00' <= c <= '\u9fa5' or '\u3000' <= c <= '\u303f'
-            or '\uff01' <= c <= '\uff5e' or c in '·…—“”‘’' for c in text):
+            or '\uff01' <= c <= '\uff5e' or c in '·…—“”‘’★' for c in text):
         return None
     try:
         face = _face(pixels*2, bold)

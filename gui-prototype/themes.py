@@ -3,14 +3,17 @@ THEMES = {
     '石墨': dict(page='#10171f', surface='#19232e', field='#19232e', text='#e7eff6', muted='#a2b6c7',
                accent='#70e1d0', control='#243444', primary='#203f46', selected='#245765', on_selected='#ffffff',
                status='#0d151e', border='#3b5364', tab='#243444', tab_text='#b9ccdb', hover='#223b4c',
+               tab_edge='#3a4c5d', tab_active_edge='#427b7a',
                error='#ffb8a9', code='#f4d49b', codeblock='#2b3530', link='#85c6ff'),
     '纸白': dict(page='#e9efef', surface='#ffffff', field='#ffffff', text='#182620', muted='#475c52',
                accent='#126b50', control='#e3ebe6', primary='#c6dfd1', selected='#c8e4d3', on_selected='#173c2c',
                status='#e9efef', border='#829d8e', tab='#dbe5de', tab_text='#40564a', hover='#cedfd3',
+               tab_edge='#d3dfda', tab_active_edge='#9bc8b1',
                error='#9b3024', code='#874300', codeblock='#edf3ee', link='#126b72'),
     '暖纸': dict(page='#efeee9', surface='#fffefa', field='#fffefa', text='#252d31', muted='#606866',
                accent='#08695f', control='#f4f3ee', primary='#dcefe8', selected='#d7ece6', on_selected='#103c38',
                status='#efeee9', border='#c8ceca', tab='#e7e8e2', tab_text='#515e5a', hover='#eef4ef',
+               tab_edge='#dadcd5', tab_active_edge='#a5d1c3',
                error='#a52f25', code='#7a4315', codeblock='#f1e5d3', link='#745026'),
 }
 DEFAULT_THEME = '石墨'

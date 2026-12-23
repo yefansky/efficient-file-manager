@@ -21,7 +21,7 @@ class WorkspaceIconTests(unittest.TestCase):
 
     def test_distinct_controls_and_inner_file_marks(self):
         commands = ('copy', 'move', 'compare', 'search', 'filter', 'settings', 'console',
-                    'plugins', 'shelf', 'list', 'preview', 'switch', 'more', 'tabs', 'up')
+                    'plugins', 'shelf', 'list', 'preview', 'single', 'dual', 'return', 'switch', 'more', 'tabs', 'up')
         tiles = [symbol(command, '#223344', 20) for command in commands]
         self.assertEqual(len(set(t.tobytes() for t in tiles)), len(tiles))
         for tile in tiles:

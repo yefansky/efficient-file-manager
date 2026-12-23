@@ -6,13 +6,14 @@ except ImportError:
     Image = None
 
 
-def rounded_image(master, width, height, radius, fill, background):
+def rounded_image(master, width, height, radius, fill, background, *, outline=None):
     if not Image:
         return None
     scale = 4
     w, h = width * scale, height * scale
     picture = Image.new('RGB', (w, h), background)
-    ImageDraw.Draw(picture).rounded_rectangle((0, 0, w-1, h-1), radius*scale, fill=fill)
+    ImageDraw.Draw(picture).rounded_rectangle((0, 0, w-1, h-1), radius*scale, fill=fill,
+                                              outline=outline, width=scale)
     return ImageTk.PhotoImage(picture.resize((width, height), Image.LANCZOS), master=master)
 
 
