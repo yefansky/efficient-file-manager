@@ -1223,6 +1223,9 @@ class App:
         self.left = Pane(self, self.panels, '左', left); self.right = Pane(self, self.panels, '右', right)
         if session_data:
             self.restore_session(session_data)
+            for pane in (self.left, self.right):
+                if any(tab['pinned'] for tab in pane.tab_states):
+                    pane.heading.set_expanded(True)
         startup_errors = [pane.path_error for pane in (self.left, self.right) if pane.path_error]
         if startup_errors:
             self.status.set('；'.join(startup_errors))

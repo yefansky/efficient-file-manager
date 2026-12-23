@@ -127,17 +127,23 @@ class Heading(tk.Frame):
         self.update_caption()
 
     def toggle(self):
+        self.pane.activate()
+        self.set_expanded(not self.expanded)
+        self.pane.list.focus_set()
+
+    def set_expanded(self, expanded):
+        """Restore visibility without activating a pane or moving keyboard focus."""
+        if self.expanded == expanded:
+            return
         pane = self.pane
-        pane.activate()
-        if self.expanded:
-            pane.tab_bar.pack_forget()
-        else:
+        self.expanded = expanded
+        if expanded:
             pane.tab_bar.pack(before=pane.path_row, fill='x', padx=INSET, pady=(0, GAP))
             pane.tab_bar._ensure_selected = True
             pane.tab_bar.refresh()
-        self.expanded = not self.expanded
+        else:
+            pane.tab_bar.pack_forget()
         self.update_caption()
-        pane.list.focus_set()
 
     def update_caption(self):
         bar = getattr(self.pane,'tab_bar',None)
