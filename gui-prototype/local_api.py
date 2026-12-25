@@ -1,13 +1,249 @@
 """Opt-in, authenticated loopback control for one GUI instance."""
+import base64
+import ctypes
 import hmac
+import io
 import json
 import os
 import queue
 import threading
 import time
 from collections import deque
+from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
+PW_RENDERFULLCONTENT = 2
+_GA_ROOT = 2
+_SCREENSHOT_WAIT = 20
+_DEFAULT_WAIT = 5
+_STEP_DIRECTIONS = ('up', 'down', 'left', 'right')
+_VIEW_VALUES = ('list', 'shelf')
+
+
+def wait_seconds(action):
+    return _SCREENSHOT_WAIT if action == 'screenshot' else _DEFAULT_WAIT
+
+
+def _ctype(fn, argtypes, restype):
+    try:
+        fn.argtypes = argtypes
+        fn.restype = restype
+    except (AttributeError, TypeError):
+        pass
+    return fn
+
+
+def shelf_snapshot(pane):
+    """Read floating-shelf state without sending keys or changing focus."""
+    shelf = getattr(pane, 'shelf', None)
+    if shelf is None:
+        return None
+    item = pane.selected() if hasattr(pane, 'selected') else None
+    layout = getattr(shelf, 'layout', None)
+    layout_info = None
+    visible = None
+    if layout is not None:
+        layout_info = {name: getattr(layout, name) for name in
+                       ('width', 'height', 'count', 'density', 'groups', 'per', 'rows', 'visible')
+                       if hasattr(layout, name)}
+        index = int(getattr(shelf, 'target', 0) or 0)
+        offset = int(float(getattr(shelf, 'offset', 0) or 0) + 1e-9)
+        per = int(getattr(layout, 'per', 0) or 0) or 1
+        rel = index - offset
+        visible = {'row': 0 if rel < 0 else rel // per, 'col': rel if rel < 0 else rel % per,
+                   'offset': getattr(shelf, 'offset', None)}
+        try:
+            from shelf_layout import pose_int
+            pose = pose_int(index, offset, layout)
+            visible.update({'row': pose.row, 'col': pose.col, 'group': pose.group, 'x': pose.x, 'y': pose.y})
+        except Exception:
+            pass
+    return {
+        'enabled': bool(getattr(shelf, 'enabled', False)),
+        'current': item.name if item is not None else None,
+        'index': getattr(shelf, 'target', None),
+        'count': len(getattr(shelf, 'rows', ()) or ()),
+        'layout': layout_info,
+        'offset': getattr(shelf, 'offset', None),
+        'position': getattr(shelf, 'position', None),
+        'visible': visible,
+        'animating': getattr(shelf, 'job', None) is not None,
+    }
+
+
+def app_window_hwnd(root):
+    """Return this process's own top-level HWND. Never searches other windows."""
+    if os.name != 'nt':
+        raise ValueError('screenshot requires Windows')
+    try:
+        hwnd = int(root.winfo_id())
+    except Exception as exc:
+        raise ValueError('application window handle unavailable') from exc
+    if not hwnd:
+        raise ValueError('application window handle unavailable')
+    user32 = ctypes.windll.user32
+    _ctype(user32.GetParent, [wintypes.HWND], wintypes.HWND)
+    _ctype(user32.GetAncestor, [wintypes.HWND, wintypes.UINT], wintypes.HWND)
+    _ctype(user32.IsWindow, [wintypes.HWND], wintypes.BOOL)
+    _ctype(user32.GetWindowThreadProcessId, [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD)
+    parent = user32.GetParent(hwnd)
+    top = user32.GetAncestor(hwnd, _GA_ROOT) or parent or hwnd
+    if not top or not user32.IsWindow(top):
+        raise ValueError('application window is not available')
+    process_id = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(top, ctypes.byref(process_id))
+    if process_id.value != os.getpid():
+        raise ValueError('window does not belong to this application instance')
+    return int(top)
+
+
+def capture_window_png(root):
+    """Capture only this app HWND with PrintWindow PW_RENDERFULLCONTENT.
+
+    Does not activate the window, change focus, or read the desktop.
+    """
+    if os.name != 'nt':
+        raise ValueError('screenshot requires Windows')
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise ValueError('Pillow is required for screenshot') from exc
+
+    hwnd = app_window_hwnd(root)
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    _ctype(user32.GetWindowRect, [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL)
+    _ctype(user32.GetWindowDC, [wintypes.HWND], wintypes.HDC)
+    _ctype(user32.ReleaseDC, [wintypes.HWND, wintypes.HDC], ctypes.c_int)
+    _ctype(user32.PrintWindow, [wintypes.HWND, wintypes.HDC, wintypes.UINT], wintypes.BOOL)
+    _ctype(gdi32.CreateCompatibleDC, [wintypes.HDC], wintypes.HDC)
+    _ctype(gdi32.CreateCompatibleBitmap, [wintypes.HDC, ctypes.c_int, ctypes.c_int], wintypes.HBITMAP)
+    _ctype(gdi32.SelectObject, [wintypes.HDC, wintypes.HGDIOBJ], wintypes.HGDIOBJ)
+    _ctype(gdi32.GetDIBits, [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+                             ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT], ctypes.c_int)
+    _ctype(gdi32.DeleteObject, [wintypes.HGDIOBJ], wintypes.BOOL)
+    _ctype(gdi32.DeleteDC, [wintypes.HDC], wintypes.BOOL)
+
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise ValueError('GetWindowRect failed')
+    width = int(rect.right - rect.left)
+    height = int(rect.bottom - rect.top)
+    if width < 1 or height < 1:
+        raise ValueError('application window has empty bounds')
+
+    hwnd_dc = user32.GetWindowDC(hwnd)
+    if not hwnd_dc:
+        raise ValueError('GetWindowDC failed')
+    mem_dc = bitmap = previous = None
+    try:
+        mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+        bitmap = gdi32.CreateCompatibleBitmap(hwnd_dc, width, height)
+        if not mem_dc or not bitmap:
+            raise ValueError('failed to allocate capture buffers')
+        previous = gdi32.SelectObject(mem_dc, bitmap)
+        if not user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT):
+            raise ValueError('PrintWindow PW_RENDERFULLCONTENT failed')
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ('biSize', wintypes.DWORD),
+                ('biWidth', wintypes.LONG),
+                ('biHeight', wintypes.LONG),
+                ('biPlanes', wintypes.WORD),
+                ('biBitCount', wintypes.WORD),
+                ('biCompression', wintypes.DWORD),
+                ('biSizeImage', wintypes.DWORD),
+                ('biXPelsPerMeter', wintypes.LONG),
+                ('biYPelsPerMeter', wintypes.LONG),
+                ('biClrUsed', wintypes.DWORD),
+                ('biClrImportant', wintypes.DWORD),
+            ]
+
+        header = BITMAPINFOHEADER()
+        header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        header.biWidth = width
+        header.biHeight = -height
+        header.biPlanes = 1
+        header.biBitCount = 32
+        header.biCompression = 0
+        pixels = ctypes.create_string_buffer(width * height * 4)
+        copied = gdi32.GetDIBits(mem_dc, bitmap, 0, height, pixels, ctypes.byref(header), 0)
+        if copied != height:
+            raise ValueError('GetDIBits failed')
+        image = Image.frombuffer('RGB', (width, height), pixels, 'raw', 'BGRX', 0, 1)
+        output = io.BytesIO()
+        image.save(output, format='PNG')
+        png = output.getvalue()
+        if not png.startswith(b'\x89PNG\r\n\x1a\n'):
+            raise ValueError('PNG encoding failed')
+        return png, width, height
+    finally:
+        if previous and mem_dc:
+            gdi32.SelectObject(mem_dc, previous)
+        if bitmap:
+            gdi32.DeleteObject(bitmap)
+        if mem_dc:
+            gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(hwnd, hwnd_dc)
+
+
+def step_pane(pane, direction):
+    """Move one item by calling pane/shelf methods. Never synthesizes OS keys."""
+    if direction not in _STEP_DIRECTIONS:
+        raise ValueError('value must be up, down, left or right')
+    if getattr(pane, 'nav_pending', False) or getattr(pane, 'search_pending', False):
+        raise ValueError('directory must be ready')
+    shelf = getattr(pane, 'shelf', None)
+    if shelf is not None and getattr(shelf, 'enabled', False):
+        rows = getattr(shelf, 'rows', ())
+        if not rows:
+            raise ValueError('no items')
+        last = len(rows) - 1
+        if direction == 'up':
+            target = shelf._vertical_target(-1)
+        elif direction == 'down':
+            target = shelf._vertical_target(1)
+        else:
+            delta = -1 if direction == 'left' else 1
+            target = max(0, min(last, int(shelf.target) + delta))
+        shelf.choose(target)
+        item = pane.selected() if hasattr(pane, 'selected') else None
+        return {'view': 'shelf', 'direction': direction, 'index': shelf.target,
+                'selected': item.name if item is not None else None}
+    box = pane.list
+    if direction in ('up', 'down'):
+        size = box.size()
+        if not size:
+            raise ValueError('no items')
+        rows = box.curselection()
+        active = box.index('active')
+        current = active if active in rows else (rows[0] if rows else None)
+        if current is not None:
+            row = max(0, min(size - 1, current + (1 if direction == 'down' else -1)))
+        else:
+            row = 1 if size > 1 else 0
+        box.selection_clear(0, 'end')
+        box.selection_set(row)
+        box.activate(row)
+        box.selection_anchor(row)
+        box.see(row)
+        pane.selection_changed()
+        item = pane.selected() if hasattr(pane, 'selected') else None
+        return {'view': 'list', 'direction': direction, 'row': row,
+                'selected': item.name if item is not None else None}
+    if direction == 'left':
+        pane.up()
+        return {'view': 'list', 'direction': direction, 'accepted': True}
+    if box.curselection() == (0,):
+        pane.up()
+        return {'view': 'list', 'direction': direction, 'accepted': True}
+    item = pane.selected() if hasattr(pane, 'selected') else None
+    if item is not None and getattr(item, 'is_dir', False):
+        pane.navigate(item.path)
+        return {'view': 'list', 'direction': direction, 'accepted': True, 'entered': item.name}
+    return {'view': 'list', 'direction': direction, 'accepted': True, 'entered': None}
 
 
 class LocalAPI:
@@ -45,9 +281,10 @@ class LocalAPI:
                     if not isinstance(data, dict):
                         raise ValueError('object required')
                     reply = queue.Queue(maxsize=1)
-                    deadline = time.monotonic() + 5
+                    wait = wait_seconds(data.get('action'))
+                    deadline = time.monotonic() + wait
                     owner.pending.put_nowait((data, reply, deadline))
-                    status, result = reply.get(timeout=5)
+                    status, result = reply.get(timeout=wait)
                     return self.respond(status, result)
                 except queue.Full:
                     return self.respond(503, {'error': 'busy'})
@@ -71,7 +308,7 @@ class LocalAPI:
         class Server(HTTPServer):
             def get_request(self):
                 conn, address = super().get_request()
-                conn.settimeout(5)
+                conn.settimeout(30)
                 return conn, address
 
         self.server = Server(('127.0.0.1', int(port)), Handler)
@@ -97,7 +334,7 @@ class LocalAPI:
                 status, body = 400, {'ok': False, 'error': str(exc)}
             except Exception:
                 status, body = 500, {'ok': False, 'error': 'GUI operation failed'}
-            known = {'status', 'list', 'navigate', 'activate_tab', 'new_tab', 'mode', 'select', 'preview', 'preview_text', 'html_request', 'html_result', 'request_operation', 'logs'}
+            known = {'status', 'list', 'navigate', 'activate_tab', 'new_tab', 'mode', 'select', 'preview', 'preview_text', 'html_request', 'html_result', 'request_operation', 'logs', 'view', 'step', 'shelf', 'screenshot'}
             self.events.append({'time': int(time.time()), 'action': action if isinstance(action, str) and action in known else 'unknown', 'status': status})
             reply.put_nowait((status, body))
         self.job = self.app.root.after(40, self.poll)
@@ -124,11 +361,15 @@ class LocalAPI:
         if action == 'status':
             def pane_state(p):
                 item = p.selected()
-                return {'path': str(p.current_path) if p.current_path else None,
+                state = {'path': str(p.current_path) if p.current_path else None,
                         'loading': p.nav_pending, 'error': p.path_error,
                         'active_tab': p.tab_index,
                         'tabs': [{'path': str(s['path']), 'name': s.get('name')} for s in p.tab_states],
                         'selected': item.name if item else None, 'entries': len(p.entries)}
+                snapshot = shelf_snapshot(p)
+                if snapshot is not None:
+                    state['shelf'] = snapshot
+                return state
             preview = getattr(app, 'preview', None)
             html = getattr(preview, '_html_state', None)
             holder = getattr(preview, '_html_holder', None)
@@ -136,7 +377,9 @@ class LocalAPI:
             html_status = None if not html else {'mode': html.get('mode'), 'error': html.get('error'),
                 'ready': bool(loading and not loading.winfo_manager() and getattr(preview, '_html_host', None)),
                 'network_enabled': bool(html.get('allow_network', False))}
+            views = getattr(app, 'views', None)
             return {'mode': 'reading' if app.reading.winfo_manager() == 'pack' else ('single' if app.focus_mode else 'dual'),
+                    'view': 'shelf' if getattr(views, 'floating', False) else 'list',
                     'active': 'left' if app.active is app.left else 'right',
                     'left': pane_state(app.left), 'right': pane_state(app.right),
                     'status': app.status.get(), 'operation_running': app.operation_running, 'html_preview': html_status}
@@ -252,6 +495,37 @@ class LocalAPI:
             path = item.path
             app.root.after_idle(lambda: app.start_operation(kind, pane, path))
             return {'accepted': True, 'note': 'confirmation required in GUI'}
+        if action == 'view':
+            value = data.get('value')
+            if value not in _VIEW_VALUES:
+                raise ValueError('value must be list or shelf')
+            views = getattr(app, 'views', None)
+            if views is None or not hasattr(views, 'select'):
+                raise ValueError('view switch is unavailable')
+            if app.reading.winfo_manager() == 'pack':
+                app.show_panels()
+            activate_pane()
+            views.select(value == 'shelf')
+            return {'view': value, 'floating': value == 'shelf'}
+        if action == 'step':
+            activate_pane()
+            return step_pane(pane, data.get('value'))
+        if action == 'shelf':
+            snapshot = shelf_snapshot(pane)
+            if snapshot is None:
+                raise ValueError('floating shelf is unavailable')
+            snapshot['side'] = 'left' if pane is app.left else 'right'
+            snapshot['view'] = 'shelf' if getattr(getattr(app, 'views', None), 'floating', False) else 'list'
+            return snapshot
+        if action == 'screenshot':
+            try:
+                png, width, height = capture_window_png(app.root)
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError(f'screenshot failed: {exc}') from exc
+            return {'format': 'png', 'width': width, 'height': height, 'bytes': len(png),
+                    'png_base64': base64.b64encode(png).decode('ascii')}
         raise ValueError('unknown action')
 
     def close(self):

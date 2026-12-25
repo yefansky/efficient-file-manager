@@ -5,8 +5,9 @@ except ImportError:
     Image = None
 from shelf_cover import (CoverInk, cover_caption, cover_measure, cover_text_height,
                          cover_width, place_cover)
+from shelf_focus import place_visible
 from shelf_layout import (DENSITY_MAX, DENSITY_MIN, SPAN, clamp, on_canvas, plan,
-                          pose_at, rack_end, smoothstep, visible_span)
+                          pose_at, pose_int, rack_end, smoothstep, visible_span)
 from shelf_names import caption_lines
 from soft_edges import corners, rounded_image
 from workspace_icons import paint_control, scale_for, type_name
@@ -253,6 +254,53 @@ class FolderShelf(tk.Canvas):
             return plan(w, h, len(self.rows), self.density).visible
         return SPAN
 
+    def _layout_now(self):
+        w, h = self.winfo_width(), self.winfo_height()
+        if min(w, h) >= 10:
+            return plan(w, h, len(self.rows), self.density)
+        return self.layout
+
+    def _reveal_offset(self, index, origin, count):
+        layout = self._layout_now()
+        visible = layout.visible if layout is not None else self._visible()
+        per = layout.per if layout is not None else SPAN
+        per = max(1, int(per))
+        if count <= 0 or count <= visible:
+            return 0.0
+        index = max(0, min(count - 1, int(index)))
+        rows = layout.rows if layout is not None else max(1, int(visible) // per)
+        rows = max(1, int(rows))
+        last_row = (count - 1) // per
+        max_row = max(0, last_row - rows + 1)
+        start_row = max(0, int(round(origin))) // per
+        start_row = min(start_row, max_row)
+        target_row = index // per
+        if target_row < start_row:
+            start_row = target_row
+        elif target_row >= start_row + rows:
+            start_row = target_row - rows + 1
+        start_row = max(0, min(max_row, start_row))
+        return float(start_row * per)
+
+    def _vertical_target(self, direction):
+        last = len(self.rows) - 1
+        layout = self._layout_now()
+        per = layout.per if layout is not None else SPAN
+        dest = self.target + direction * per
+        if direction < 0:
+            return self.target if dest < 0 else dest
+        if dest <= last:
+            return dest
+        offset = (max(0, int(round(self.offset))) // per) * per
+        if layout is None:
+            current_row, last_row = self.target // per, last // per
+        else:
+            current_row = pose_int(self.target, offset, layout).row
+            last_row = pose_int(last, offset, layout).row
+        if current_row >= last_row:
+            return self.target
+        return last
+
     def move_to(self, index):
         index = max(0, min(len(self.rows)-1, index))
         if index == self.target:
@@ -265,9 +313,9 @@ class FolderShelf(tk.Canvas):
             self.offset = rack_end(index, self.offset, len(self.rows), visible)
             self.weights = {index: 1.0}
             return
-        # The rack stays put until the cursor crosses a visible end.
+        # Keep the cursor on its layout row; slide only when it leaves the pane.
         origin = self.offset
-        end = rack_end(index, origin, len(self.rows), visible)
+        end = self._reveal_offset(index, origin, len(self.rows))
         previous = self.weights.copy()
         previous.setdefault(index, 0.0)
         start = time.monotonic()
@@ -298,8 +346,9 @@ class FolderShelf(tk.Canvas):
                 continue
             shelf.density = value
             shelf._frame_key = None
+            shelf.layout = None
             if shelf.enabled:
-                shelf.offset = rack_end(shelf.target, shelf.offset, len(shelf.rows), shelf._visible())
+                shelf.offset = shelf._reveal_offset(shelf.target, shelf.offset, len(shelf.rows))
                 shelf.draw()
 
     def nudge_density(self, delta):
@@ -387,13 +436,24 @@ class FolderShelf(tk.Canvas):
             return 'break'
         if event.keysym in ('Left', 'Right', 'Up', 'Down', 'Home', 'End', 'Prior', 'Next'):
             if self.pane.nav_pending and not event.state & 1 and event.keysym in ('Left', 'Right', 'Up', 'Down'):
-                self.pane._nav_moves.append(1 if event.keysym in ('Right', 'Down') else -1)
+                if event.keysym in ('Up', 'Down'):
+                    layout = self._layout_now()
+                    per = layout.per if layout is not None else SPAN
+                    self.pane._nav_moves.append(per if event.keysym == 'Down' else -per)
+                else:
+                    self.pane._nav_moves.append(1 if event.keysym == 'Right' else -1)
                 return 'break'
             if self.rows and not self.pane.nav_pending and not self.pane.search_pending:
                 last = len(self.rows)-1
-                delta = {'Left':-1, 'Right':1, 'Up':-1, 'Down':1, 'Home':-self.target,
-                         'End':last-self.target, 'Prior':-7, 'Next':7}[event.keysym]
-                self.choose(max(0, min(last, self.target+delta)), event.state & 1)
+                if event.keysym == 'Up':
+                    target = self._vertical_target(-1)
+                elif event.keysym == 'Down':
+                    target = self._vertical_target(1)
+                else:
+                    delta = {'Left':-1, 'Right':1, 'Home':-self.target,
+                             'End':last-self.target, 'Prior':-7, 'Next':7}[event.keysym]
+                    target = max(0, min(last, self.target+delta))
+                self.choose(target, event.state & 1)
             return 'break'
         return self.pane.on_list_key(event)
 
@@ -495,7 +555,6 @@ class FolderShelf(tk.Canvas):
             self.create_text(w-18, 16, anchor='e', text=f'{self.target+1}  /  {count}',
                              fill=muted, font=('Consolas', -13))
             self._draw_density(w, muted, p)
-        measure = cover_measure(layout.font_size)
         self.ink.begin_frame()
         visible = []
         for i in visible_span(self.offset, layout, count):
@@ -503,22 +562,23 @@ class FolderShelf(tk.Canvas):
             if on_canvas(pose, layout):
                 visible.append((i, pose))
         occupied = []
-        for i, pose in sorted(visible, key=lambda item: (self.weights.get(item[0], 0),
-                                                         -item[1].row, item[1].group, -item[1].col)):
-            f = self.weights.get(i, 0)
-            a = layout.a * (1 + .26 * f)
-            half = a * 1.03
-            x = pose.x + f * .05 * layout.a
-            y = pose.y + f * .05 * layout.a
+        placed = place_visible(visible, layout, self.weights)
+        for card in sorted(placed, key=lambda item: (item.f, -item.pose.row,
+                                                     item.pose.group, -item.pose.col)):
+            i, pose = card.i, card.pose
+            f, a, half, x, y = card.f, card.a, card.half, card.x, card.y
             self.cards.append((i, x, y, a, half))
             entry = self.entry(i)
             color = marker(i)
             self.sheet(x, y, a, half, color, f, entry.is_dir)
-            name_w = cover_width(a, layout.name_w, f)
+            scale = a / max(layout.a, 1.0)
+            font_size = max(8, int(round(layout.font_size * scale)))
+            measure = cover_measure(font_size)
+            name_w = cover_width(a, layout.name_w * scale, f)
             lines = cover_caption(entry.name, measure, name_w, entry.is_dir, two_line=True)
             fill = '#ffffff' if pose.op > .55 else '#d7e4e6'
-            sprite = self.ink.sprite(lines, layout.font_size, fill) if Image else None
-            text_h = cover_text_height(lines, layout.font_size)
+            sprite = self.ink.sprite(lines, font_size, fill) if Image else None
+            text_h = cover_text_height(lines, font_size)
             if sprite is not None:
                 cx, cy = place_cover(x, y, a, half, entry.is_dir, text_h)
                 self.create_image(cx, cy, image=sprite)
@@ -527,8 +587,8 @@ class FolderShelf(tk.Canvas):
                 occupied.append(box)
                 self.labels.append((i, box[0], box[1], box[2], box[3]))
             else:
-                face = self.cover_face(layout.font_size)
-                line_h = layout.font_size + 2
+                face = self.cover_face(font_size)
+                line_h = font_size + 2
                 block_h = line_h * len(lines)
                 _, mid = place_cover(x, y, a, half, entry.is_dir, text_h)
                 top = mid - block_h / 2
@@ -562,7 +622,7 @@ class FolderShelf(tk.Canvas):
             for n, line in enumerate(full):
                 self.create_text(w / 2, base + n * 18, text=line, fill=ink, font=cap_face)
             self.create_text(w / 2, h - 12,
-                             text='←↑  →↓  浏览   ·   Pg±7   ·   [ ] 密度   ·   Enter 打开',
+                             text='←→  逐项   ·   ↑↓  换行   ·   Pg±7   ·   [ ] 密度   ·   Enter 打开',
                              fill=muted, font=self.faces[0])
 
     def _draw_density(self, w, muted, palette):

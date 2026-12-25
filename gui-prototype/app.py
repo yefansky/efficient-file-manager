@@ -216,6 +216,8 @@ class Pane(tk.Frame):
         self.refresh_again = False
         self.refresh_again_listing = False
         self.refresh_need_listing = False
+        self._refresh_tail_dirs = []
+        self._listing_rename = None
         self.status_generation = 0
         self.vcs_status = {}
         self.row_epoch = 0
@@ -394,6 +396,8 @@ class Pane(tk.Frame):
         resolved, entries = result
         same_directory = self.current_path is not None and self.path_key(resolved) == self.path_key(self.current_path)
         previous = None
+        keep_query = ''
+        keep_filter = False
         if same_directory:
             selected = self.selected()
             remembered = getattr(self, '_last_list_selection', None)
@@ -401,6 +405,12 @@ class Pane(tk.Frame):
                 previous = (selected.path, [self.entries[i].path for i in self.visible_indices])
             elif remembered and remembered[0] == self.path_key(self.current_path):
                 previous = (remembered[1], [self.entries[i].path for i in self.visible_indices])
+            keep_query = self.query.get()
+            keep_filter = self.filter_active
+            entries = self.ordered_refresh_entries(self.entries, entries)
+        else:
+            self._refresh_tail_dirs = []
+            self._listing_rename = None
         existing = None if self.nav_load_existing else self.find_tab(resolved, exclude=self.tab_index)
         if existing is not None:
             # A service may canonicalise a symlink or alias to an existing path.
@@ -432,8 +442,9 @@ class Pane(tk.Frame):
         self.tab_states[self.tab_index]['path'] = resolved
         self.tab_bar.tab(self.tab_index, text=self.state_label(self.tab_states[self.tab_index]))
         self.filter_active = False
-        self.filter_button.config(text=self.app.shortcut_text('过滤 (Ctrl+S)'))
-        style_filter(self)
+        if not same_directory:
+            self.filter_button.config(text=self.app.shortcut_text('过滤 (Ctrl+S)'))
+            style_filter(self)
         self.visible_indices = list(range(len(entries)))
         self.render_entries()
         self.app.submit_vcs_status(self, generation, resolved)
@@ -446,7 +457,10 @@ class Pane(tk.Frame):
                 self.show_location()
             self.app.schedule_session_save()
             return
-        self.query.set('')
+        if same_directory and keep_query:
+            self.query.set(keep_query)
+        else:
+            self.query.set('')
         saved = str(previous[0]) if previous else self.tab_states[self.tab_index].get('selected')
         restored = False
         if saved is not None:
@@ -472,10 +486,80 @@ class Pane(tk.Frame):
             self.list.selection_clear(0, 'end')
             self.list.selection_set(row); self.list.activate(row)
             self.list.selection_anchor(row); self.list.see(row)
+        if same_directory and keep_query:
+            if keep_filter:
+                self.filter_active = True
+                self.filter_button.config(text=self.app.shortcut_text('显示全部 (Ctrl+S)'))
+                style_filter(self)
+            self.on_query()
+            if previous:
+                self.reselect_visible_path(previous[0])
         if self is getattr(self.app, 'active', None):
             self.show_location()
         self.selection_changed()
         self.app.schedule_session_save()
+
+    def ordered_refresh_entries(self, previous, listed):
+        if not previous:
+            self._refresh_tail_dirs = []
+            self._listing_rename = None
+            return listed
+        key = self.path_key
+        listed_by_key = {key(entry.path): entry for entry in listed}
+        rename = self._listing_rename
+        rename_from = key(rename[0]) if rename else None
+        rename_to = key(rename[1]) if rename else None
+        previous_keys = []
+        seen = set()
+        for entry in previous:
+            item_key = key(entry.path)
+            if rename_from is not None and item_key == rename_from:
+                item_key = rename_to
+            if item_key in seen:
+                continue
+            previous_keys.append(item_key)
+            seen.add(item_key)
+        surviving = []
+        surviving_keys = set()
+        for item_key in previous_keys:
+            entry = listed_by_key.get(item_key)
+            if entry is None:
+                continue
+            surviving.append(entry)
+            surviving_keys.add(item_key)
+        newcomers = [entry for entry in listed if key(entry.path) not in surviving_keys]
+        new_files = sorted((entry for entry in newcomers if not entry.is_dir),
+                           key=lambda entry: entry.name.casefold())
+        new_dirs = sorted((entry for entry in newcomers if entry.is_dir),
+                          key=lambda entry: entry.name.casefold())
+        tail_keys = set(self._refresh_tail_dirs)
+        if rename_from in tail_keys:
+            tail_keys.discard(rename_from)
+            if rename_to:
+                tail_keys.add(rename_to)
+        body, tail = [], []
+        for entry in surviving:
+            if entry.is_dir and key(entry.path) in tail_keys:
+                tail.append(entry)
+            else:
+                body.append(entry)
+        self._refresh_tail_dirs = [key(entry.path) for entry in tail + new_dirs]
+        self._listing_rename = None
+        return body + new_files + tail + new_dirs
+
+    def reselect_visible_path(self, path):
+        target = str(path)
+        name = Path(path).name
+        for row, index in enumerate(self.visible_indices, 1):
+            entry = self.entries[index]
+            if entry.name == name and str(entry.path) == target:
+                self.list.selection_clear(0, 'end')
+                self.list.selection_set(row)
+                self.list.activate(row)
+                self.list.selection_anchor(row)
+                self.list.see(row)
+                return True
+        return False
 
     @staticmethod
     def available_drives():
@@ -793,6 +877,8 @@ class Pane(tk.Frame):
         self.current_path = None
         self.path_error = None
         self.entries = []
+        self._refresh_tail_dirs = []
+        self._listing_rename = None
         self.visible_indices = []
         self.list.row_text = None
         self.list.delete(0, 'end')
@@ -1047,6 +1133,7 @@ class Pane(tk.Frame):
         query = self.query.get()
         filter_active = self.filter_active
         previous_names = [entry.name for entry in self.entries]
+        entries = self.ordered_refresh_entries(self.entries, entries)
         self.entries = entries
         self.filter_active = filter_active
         if query:
@@ -1056,14 +1143,14 @@ class Pane(tk.Frame):
         else:
             self.visible_indices = list(range(len(entries)))
             self.render_entries()
-        current = {entry.path: index + 1 for index, entry in enumerate(self.entries)}
+        current = {self.entries[index].path: row for row, index in enumerate(self.visible_indices, 1)}
         rows = [current[path] for path in selected_paths if path in current]
         if not rows and selected_paths:
             gone = selected_paths[0].name
             if gone in previous_names:
                 old = previous_names.index(gone)
                 candidates = previous_names[old + 1:] + list(reversed(previous_names[:old]))
-                by_name = {entry.name: index + 1 for index, entry in enumerate(self.entries)}
+                by_name = {self.entries[index].name: row for row, index in enumerate(self.visible_indices, 1)}
                 row = next((by_name[name] for name in candidates if name in by_name), None)
                 if row is not None:
                     rows = [row]
@@ -3047,6 +3134,7 @@ class App:
                     current._last_list_selection = (current.path_key(current.current_path), new)
                     # Clear the stale row so listing restore uses the renamed path.
                     current.list.selection_clear(0, 'end')
+                current._listing_rename = (old, new)
                 self.refresh_pane(current)
         self.status.set(f'已重命名为 {new.name}')
 
