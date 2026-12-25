@@ -368,10 +368,11 @@ class ContextMenu:
             self._status_slots.release()
 
     def create(self, path=None, is_dir=False, *, multi=False, open_dir=None, names=None,
-               custom_tools=()):
+               custom_tools=(), background=False):
         # Path instance and type are bound now, not looked up from current focus.
         frozen = Path(path) if path is not None else None
         directory = bool(is_dir)
+        background = bool(background)
         palette = getattr(self.parent, '_workspace_palette', None)
         colors = {} if palette is None else {
             'background': palette['surface'], 'foreground': palette['text'],
@@ -392,18 +393,24 @@ class ContextMenu:
             menu.add_command(label=display_shortcuts(label, current), command=callback,
                              state='normal' if enabled else 'disabled', **menu_art(menu, icon, enabled))
         if frozen is not None and not multi:
-            action = 'enter' if directory else 'open'
-            add('打开 / 进入  Enter', lambda: self._callback(action, frozen), action in self.callbacks, icon='open')
-            add('重命名  F2', lambda: self._callback('rename', frozen), 'rename' in self.callbacks, icon='open')
-            add('复制名称', lambda: self._callback('copy_names', names or (frozen,)),
-                'copy_names' in self.callbacks, icon='copy')
-            add('复制到另一侧  F5', lambda: self._callback('copy', frozen), 'copy' in self.callbacks, icon='copy')
-            add('剪切迁移到另一侧  F6', lambda: self._callback('move', frozen), 'move' in self.callbacks, icon='move')
-            if not directory:
-                add('用默认程序打开', lambda: self._notice(lambda: open_external(frozen)), icon='external')
-                add('选择外部程序打开…', lambda: self._notice(lambda: open_external(frozen, choose_application=True)), icon='plugins')
+            if not background:
+                action = 'enter' if directory else 'open'
+                add('打开 / 进入  Enter', lambda: self._callback(action, frozen), action in self.callbacks, icon='open')
+                add('重命名  F2', lambda: self._callback('rename', frozen), 'rename' in self.callbacks, icon='open')
+                add('复制名称', lambda: self._callback('copy_names', names or (frozen,)),
+                    'copy_names' in self.callbacks, icon='copy')
+                add('复制到另一侧  F5', lambda: self._callback('copy', frozen), 'copy' in self.callbacks, icon='copy')
+                add('剪切迁移到另一侧  F6', lambda: self._callback('move', frozen), 'move' in self.callbacks, icon='move')
+                if not directory:
+                    add('用默认程序打开', lambda: self._notice(lambda: open_external(frozen)), icon='external')
+                    add('选择外部程序打开…', lambda: self._notice(lambda: open_external(frozen, choose_application=True)), icon='plugins')
+                else:
+                    add('在此文件夹打开控制台', lambda: self._notice(lambda: open_console(frozen)), icon='console')
             else:
-                add('在此文件夹打开控制台', lambda: self._notice(lambda: open_console(frozen)), icon='console')
+                add('复制名称', lambda: self._callback('copy_names', names or (frozen,)),
+                    'copy_names' in self.callbacks, icon='copy')
+                if directory:
+                    add('在此文件夹打开控制台', lambda: self._notice(lambda: open_console(frozen)), icon='console')
             menu.add_separator()
             def choose():
                 value = self.comparison.select_first(frozen)
@@ -454,13 +461,16 @@ class ContextMenu:
             add('在资源管理器中定位', lambda: self._notice(lambda: reveal_in_explorer(frozen)), icon='search')
             add('属性', lambda: self._notice(lambda: show_properties(frozen)), icon='info')
             menu.add_separator()
-        if multi and 'copy_names' in self.callbacks:
+        if multi and 'copy_names' in self.callbacks and not background:
             add('复制名称', lambda: self._callback('copy_names', names or ()), bool(names), icon='copy')
-        for label, name, icon in (('剪切  Ctrl+X', 'cut_files', 'cut'),
-                                  ('复制  Ctrl+C', 'copy_files', 'copy'),
-                                  ('粘贴  Ctrl+V', 'paste_files', 'paste'),
-                                  ('删除到回收站  Delete', 'recycle_files', 'trash'),
-                                  ('永久删除  Shift+Delete', 'delete_files', 'delete')):
+        clipboard_actions = (('粘贴  Ctrl+V', 'paste_files', 'paste'),)
+        if not background and (frozen is not None or multi):
+            clipboard_actions = (('剪切  Ctrl+X', 'cut_files', 'cut'),
+                                 ('复制  Ctrl+C', 'copy_files', 'copy'),
+                                 ('粘贴  Ctrl+V', 'paste_files', 'paste'),
+                                 ('删除到回收站  Delete', 'recycle_files', 'trash'),
+                                 ('永久删除  Shift+Delete', 'delete_files', 'delete'))
+        for label, name, icon in clipboard_actions:
             if name in self.callbacks:
                 add(label, lambda n=name: self._callback(n), icon=icon)
         if 'paste_files' in self.callbacks:
@@ -473,27 +483,45 @@ class ContextMenu:
         add('刷新  Ctrl+R', lambda: self._callback('refresh'), 'refresh' in self.callbacks, icon='refresh')
         return menu
 
+    def _terminal_tool(self, tool):
+        if getattr(tool, 'new_console', False):
+            return True
+        ident = str(getattr(tool, 'id', '')).casefold()
+        return ident in ('wt', 'powershell', 'gitbash', 'cmd', 'terminal')
+
+    def _add_open_here_tool(self, submenu, menu, photos, tool, directory):
+        photo = None
+        data = executable_icon_png(tool.executable)
+        if data:
+            try:
+                photo = tk.PhotoImage(master=menu, data=base64.b64encode(data))
+                photos[tool.id] = photo
+            except tk.TclError:
+                photo = None
+        options = {'label': tool.label, 'command': lambda t=tool: self._notice_open(t, directory)}
+        if photo is not None:
+            options.update(image=photo, compound='left')
+        submenu.add_command(**options)
+
     def _add_open_here(self, menu, colors, directory, custom_tools):
         refresh_tools_async(custom_tools)
         tools = cached_tools() or tuple(custom_tools)
         submenu = tk.Menu(menu, tearoff=False, **colors)
         photos = {}
         menu._open_here_photos = photos
+        header = Path(directory).name or str(directory)
+        submenu.add_command(label=header, state='disabled')
         if not tools:
             submenu.add_command(label='正在检测可用工具…', state='disabled')
-        for tool in tools:
-            photo = None
-            data = executable_icon_png(tool.executable)
-            if data:
-                try:
-                    photo = tk.PhotoImage(master=menu, data=base64.b64encode(data))
-                    photos[tool.id] = photo
-                except tk.TclError:
-                    photo = None
-            options = {'label': tool.label, 'command': lambda t=tool: self._notice_open(t, directory)}
-            if photo is not None:
-                options.update(image=photo, compound='left')
-            submenu.add_command(**options)
+        else:
+            editors = [tool for tool in tools if not self._terminal_tool(tool)]
+            terminals = [tool for tool in tools if self._terminal_tool(tool)]
+            for tool in editors:
+                self._add_open_here_tool(submenu, menu, photos, tool, directory)
+            if editors and terminals:
+                submenu.add_separator()
+            for tool in terminals:
+                self._add_open_here_tool(submenu, menu, photos, tool, directory)
         if tools:
             submenu.add_separator()
         if 'manage_open_here' in self.callbacks:
@@ -509,9 +537,9 @@ class ContextMenu:
         self._notice(action)
 
     def show(self, x, y, path=None, is_dir=False, *, multi=False, open_dir=None, names=None,
-             custom_tools=()):
+             custom_tools=(), background=False):
         menu = self.create(path, is_dir, multi=multi, open_dir=open_dir, names=names,
-                           custom_tools=custom_tools)
+                           custom_tools=custom_tools, background=background)
         # Indices belong to this particular invocation, not to the live selection.
         if path is not None:
             self._status_async(Path(path))

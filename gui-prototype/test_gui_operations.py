@@ -285,14 +285,17 @@ class GuiOperationsTests(unittest.TestCase):
             def __init__(inner, parent, callbacks, comparison): inner.callbacks = callbacks
             def show(inner, x, y, path, is_dir, *, multi=False, **kwargs):
                 captures.append({'path': path, 'is_dir': is_dir, 'multi': multi, 'callbacks': inner.callbacks,
-                                 'open_dir': kwargs.get('open_dir'), 'names': kwargs.get('names')})
+                                 'open_dir': kwargs.get('open_dir'), 'names': kwargs.get('names'),
+                                 'background': kwargs.get('background', False)})
         with patch('app.ContextMenu', FakeMenu):
             self.app.show_context_menu(pane, folder_item, SimpleNamespace(x_root=2, y_root=3))
             self.app.show_context_menu(pane, None, SimpleNamespace(x_root=2, y_root=3))
         folder_capture, blank_capture = captures
         def describe(capture):
             menu = ContextMenu(self.root, capture['callbacks'], self.app.comparison).create(
-                capture['path'], capture['is_dir'], multi=capture['multi'])
+                capture['path'], capture['is_dir'], multi=capture['multi'],
+                open_dir=capture['open_dir'], names=capture['names'],
+                background=capture['background'])
             try:
                 rows = []
                 for i in range(menu.index('end') + 1):
@@ -305,7 +308,9 @@ class GuiOperationsTests(unittest.TestCase):
                             values.append(menu.entrycget(i, 'state'))
                         if kind == 'cascade':
                             submenu = self.root.nametowidget(menu.entrycget(i, 'menu'))
-                            values.append(tuple(submenu.entrycget(j, 'label') for j in range(submenu.index('end') + 1)))
+                            values.append(tuple(submenu.entrycget(j, 'label')
+                                                for j in range(submenu.index('end') + 1)
+                                                if submenu.type(j) != 'separator'))
                         rows.append(tuple(values))
                 return rows
             finally:
@@ -315,14 +320,29 @@ class GuiOperationsTests(unittest.TestCase):
         self.assertEqual(blank_capture['path'], self.left)
         self.assertTrue(blank_capture['is_dir'])
         self.assertFalse(blank_capture['multi'])
-        self.assertEqual(blank_rows, folder_rows)
+        self.assertTrue(blank_capture['background'])
+        self.assertFalse(folder_capture['background'])
+        self.assertEqual(folder_capture['path'], folder)
+        folder_labels = [row[1] for row in folder_rows if len(row) > 1]
         labels = [row[1] for row in blank_rows if len(row) > 1]
-        for hint in ('Enter', 'F5', 'F6', 'Ctrl+Shift+1', 'Ctrl+Shift+2', 'Ctrl+X', 'Ctrl+C', 'Delete', 'Shift+Delete', 'Ctrl+R'):
+        for hint in ('Ctrl+Shift+1', 'Ctrl+Shift+2', 'Ctrl+V', 'Ctrl+R'):
             with self.subTest(hint=hint):
                 self.assertTrue(any(hint in label for label in labels), hint)
+        for kept in ('复制名称', 'SVN 操作', 'GIT 操作', '在此打开', '在当前目录打开控制台', '刷新'):
+            with self.subTest(kept=kept):
+                self.assertTrue(any(kept in label for label in labels), kept)
+        for forbidden in ('重命名', 'F5', 'F6', 'Ctrl+X', 'Ctrl+C', 'Delete', 'Shift+Delete'):
+            with self.subTest(forbidden=forbidden):
+                self.assertFalse(any(forbidden in label for label in labels), forbidden)
+        for kept in ('重命名', 'F5', 'F6', 'Ctrl+X', 'Delete'):
+            with self.subTest(item=kept):
+                self.assertTrue(any(kept in label for label in folder_labels), kept)
         svn = next(row for row in blank_rows if len(row) > 1 and row[1] == 'SVN 操作')
         self.assertIn('更新…', svn[2])
         self.assertIn('提交…', svn[2])
+        git = next(row for row in blank_rows if len(row) > 1 and row[1] == 'GIT 操作')
+        self.assertIn('拉取…', git[2])
+        self.assertIn('提交…', git[2])
 
     def test_blank_click_and_keyboard_context_menu_without_selection_target_current_directory(self):
         pane = self.app.left

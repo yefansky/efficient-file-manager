@@ -37,6 +37,7 @@ from workspace_ui import (AddressTrail, DirectoryPreview, DirectoryTabs, Heading
                           PreviewHeading, RowMargins, command as tool_button,
                           fit_toolbar, hint, refresh_art, signature, style_filter, style_role, style_tools)
 from folder_shelf import FolderShelf, WorkspaceList, ViewSwitch
+from folder_search import attach_folder_search
 from themes import THEMES, DEFAULT_THEME, BASE_ROLES, load_preference, save_preference
 from vcs_status import scan_directory, STATUS_ICONS
 from shortcut_settings import DEFAULTS, ShortcutDialog, ShortcutError, ShortcutStore, display_shortcuts, relabel_shortcuts, tk_sequences
@@ -1409,6 +1410,7 @@ class App:
         self._readonly_shortcut_widgets = [self.preview]
         self._install_shortcuts(self.shortcuts)
         self.refresh_shortcut_labels()
+        attach_folder_search(self)
         self.local_api = None
         try:
             from local_api import start_from_environment
@@ -1976,6 +1978,8 @@ class App:
                 self.dispose_html(widget)
         if hasattr(self, 'zoom_controller'):
             self.zoom_controller.close()
+        if getattr(self, 'folder_search', None) is not None:
+            self.folder_search.close()
         self._cancel_preview_jobs()
         if self._watch_job is not None:
             self.root.after_cancel(self._watch_job)
@@ -2696,6 +2700,8 @@ class App:
         for pane in (getattr(self, 'left', None), getattr(self, 'right', None)):
             if pane is not None: pane.tab_bar.refresh()
         if hasattr(self, 'active'): self.set_active(self.active, restyle=True)
+        if getattr(self, 'folder_search', None) is not None:
+            self.folder_search.restyle()
         for widget in [getattr(self, 'preview', None), *self._reading_text_widgets()]:
             if widget is None:
                 continue
@@ -2927,23 +2933,31 @@ class App:
         return 'break'
 
     def show_context_menu(self, pane, item, event, *, from_path=False):
+        current_dir = pane.current_path
         if item is not None and not from_path:
             target_path = item.path
             is_dir = item.is_dir
-            paths = self.selected_file_paths(pane)
+            selected = self.selected_file_paths(pane)
+            clicked = pane.path_key(item.path)
+            if any(pane.path_key(path) == clicked for path in selected):
+                paths = selected
+            else:
+                paths = (item.path,)
             open_dir = item.path if item.is_dir else item.path.parent
-            names = paths or (item.path,)
-        else:
-            # Blank list area and the path bar belong to the directory open in
-            # this pane. Ignore any leftover selection from this or the other side.
-            target_path = pane.current_path
-            is_dir = True
-            paths = (target_path,) if target_path is not None else ()
-            open_dir = pane.current_path
             names = paths
+        else:
+            # Blank list area and the path bar use this pane's directory as
+            # context for SVN/Git, compare, paste and open-here. Do not treat
+            # leftover selection or the current directory as a rename, cut,
+            # move or delete target.
+            target_path = current_dir
+            is_dir = True
+            paths = ()
+            open_dir = current_dir
+            names = (current_dir,) if current_dir is not None else ()
+        background = item is None or from_path
         target = self.right if pane is self.left else self.left
         frozen_target = target.current_path
-        current_dir = pane.current_path
         callbacks = {
             'open': self.open_file,
             'enter': lambda path: pane.navigate(path),
@@ -2951,17 +2965,21 @@ class App:
             'console_current': lambda: self.open_current_console(pane),
             'comparison_changed': lambda path: self.comparison_status.set(f'比较第一项：{path}' if path else ''),
             'paste_files': lambda: self.daily_file_action(pane, 'paste', (), current_dir),
-            'rename': lambda path: self.rename_entry(pane, path),
-            'copy_names': lambda selected: self.copy_entry_names(selected),
             'manage_open_here': self.manage_open_here,
         }
-        if paths:
-            for name, action in (('copy_files', 'copy'), ('cut_files', 'cut'), ('recycle_files', 'recycle'), ('delete_files', 'delete')):
-                callbacks[name] = lambda a=action: self.daily_file_action(pane, a, paths, current_dir)
-        if len(paths) == 1 and frozen_target is not None and not target.nav_pending and not target.path_error:
-            callbacks.update(copy=lambda path: self.start_operation('copy', pane, path, frozen_target), move=lambda path: self.start_operation('move', pane, path, frozen_target))
+        if current_dir is not None:
+            callbacks['copy_names'] = lambda selected: self.copy_entry_names(selected or (current_dir,))
+        if item is not None and not from_path:
+            callbacks['rename'] = lambda path: self.rename_entry(pane, path)
+            callbacks['copy_names'] = lambda selected: self.copy_entry_names(selected)
+            if paths:
+                for name, action in (('copy_files', 'copy'), ('cut_files', 'cut'), ('recycle_files', 'recycle'), ('delete_files', 'delete')):
+                    callbacks[name] = lambda a=action: self.daily_file_action(pane, a, paths, current_dir)
+            if len(paths) == 1 and frozen_target is not None and not target.nav_pending and not target.path_error:
+                callbacks.update(copy=lambda path: self.start_operation('copy', pane, path, frozen_target), move=lambda path: self.start_operation('move', pane, path, frozen_target))
         menu = ContextMenu(self.root, callbacks, self.comparison)
-        kwargs = dict(open_dir=open_dir, names=names, custom_tools=tuple(self.open_here_tools))
+        kwargs = dict(open_dir=open_dir, names=names, custom_tools=tuple(self.open_here_tools),
+                      background=background)
         args = (event.x_root, event.y_root, target_path, is_dir)
         if item is not None and not from_path and len(paths) > 1:
             menu.show(*args, multi=True, **kwargs)
@@ -2995,14 +3013,17 @@ class App:
         return 'break'
 
     def rename_entry(self, pane, path):
+        if self._rename_dialog is not None:
+            return
         path = Path(path)
         if not path.exists():
             messagebox.showerror('无法重命名', f'对象不存在或不可访问：{path}', parent=self.root)
             return
         is_dir = path.is_dir()
-        dialog = RenameDialog(self.root, path, is_dir)
-        self._rename_dialog = dialog
+        # RenameDialog waits in its constructor, so mark the dialog open first.
+        self._rename_dialog = True
         try:
+            dialog = RenameDialog(self.root, path, is_dir)
             new_name = dialog.result
         finally:
             self._rename_dialog = None
