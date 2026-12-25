@@ -13,6 +13,8 @@ from shortcut_settings import ACTIONS, DEFAULTS, ShortcutError, ShortcutStore, n
 class ShortcutSettingsTests(unittest.TestCase):
     def test_defaults_validate_and_aliases(self):
         self.assertEqual(validate(DEFAULTS), DEFAULTS)
+        self.assertEqual(DEFAULTS['rename'], 'F2')
+        self.assertEqual(DEFAULTS['switch_pane'], 'F4')
         self.assertEqual(normalize('shift + ctrl + m'), 'Ctrl+Shift+M')
         self.assertIn('<Control-equal>', tk_sequences('Ctrl+Plus'))
         self.assertIn('<Control-Shift-exclam>', tk_sequences('Ctrl+Shift+1'))

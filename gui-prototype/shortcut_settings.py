@@ -18,7 +18,8 @@ from tkinter import ttk, messagebox
 # id: (visible label, default). Context-sensitive keys (Tab/Esc/etc.) are not
 # rebindable: their meanings depend on the focused editor, list, or preview.
 ACTIONS = {
-    'switch_pane': ('切换活动栏', 'F2'),
+    'switch_pane': ('切换活动栏', 'F4'),
+    'rename': ('重命名', 'F2'),
     'toggle_mode': ('单双栏切换', 'F3'),
     'pin_tab': ('新建标签', 'Ctrl+T'),
     'close_tab': ('关闭标签或文件', 'Ctrl+W'),
@@ -44,7 +45,8 @@ FIXED = (
     ('打开设置', 'F1'),
     ('文件复制 / 剪切 / 粘贴', 'Ctrl+C / Ctrl+X / Ctrl+V'),
     ('文件删除到回收站 / 永久删除', 'Delete / Shift+Delete'),
-    ('切换活动栏（未被其他自定义快捷键占用时）', 'F2'),
+    ('切换活动栏（未被其他自定义快捷键占用时）', 'F4'),
+    ('重命名（未被其他自定义快捷键占用时）', 'F2'),
     ('复制当前标签到对面', 'Ctrl+Shift+Y'),
     ('关闭其他所有标签', 'Ctrl+Shift+W'),
     ('切换列表 / 预览或左右栏', 'Tab / Shift+Tab'),
@@ -59,6 +61,9 @@ FIXED = (
     ('交互网页刷新（与自定义冲突时仅按钮）', 'Ctrl+Shift+R'),
 )
 DEFAULTS = {key: value[1] for key, value in ACTIONS.items()}
+_LEGACY_ACTIONS = frozenset(set(ACTIONS) - {'rename'})
+_SWITCH_FALLBACKS = ('F4', 'F7', 'F8', 'F9', 'F11', 'F12')
+_RENAME_FALLBACKS = ('F2', 'Ctrl+F2', 'Ctrl+Shift+F2', 'F7', 'F8', 'F9', 'F11', 'F12')
 
 
 def display_shortcuts(label, mapping):
@@ -117,7 +122,38 @@ def normalize(value):
     return result
 
 
+def _first_free(used, candidates):
+    for key in candidates:
+        if key not in used:
+            return key
+    return None
+
+
+def migrate_legacy(mapping):
+    """Upgrade records that still use F2 to switch panes and have no rename action."""
+    if not isinstance(mapping, dict):
+        return mapping
+    keys = set(mapping)
+    if keys == set(ACTIONS) or keys != _LEGACY_ACTIONS:
+        return mapping
+    migrated = dict(mapping)
+    used = set(migrated.values())
+    if migrated.get('switch_pane') == 'F2':
+        replacement = _first_free(used - {'F2'}, _SWITCH_FALLBACKS)
+        if replacement is None:
+            raise ShortcutError('旧配置用 F2 切换活动栏，且没有空闲按键可改绑，原记录不会覆盖')
+        migrated['switch_pane'] = replacement
+        used.discard('F2')
+        used.add(replacement)
+    rename = _first_free(used, _RENAME_FALLBACKS)
+    if rename is None:
+        raise ShortcutError('无法为重命名分配快捷键，原记录不会覆盖')
+    migrated['rename'] = rename
+    return migrated
+
+
 def validate(mapping):
+    mapping = migrate_legacy(mapping)
     if not isinstance(mapping, dict) or set(mapping) != set(ACTIONS):
         raise ShortcutError('快捷键配置不完整或版本不支持')
     clean = {key: normalize(value) for key, value in mapping.items()}
@@ -177,7 +213,7 @@ class ShortcutStore:
                 data = json.loads(raw.decode('utf-8'))
                 if not isinstance(data, dict) or set(data) != {'version', 'shortcuts'} or data['version'] != 1:
                     raise ShortcutError('快捷键记录格式或版本不支持')
-                result = validate(data['shortcuts'])
+                result = validate(migrate_legacy(data['shortcuts']))
             self.expected = _digest(raw); self.loaded = True
             return result
         except (OSError, UnicodeError, ValueError, TypeError) as exc:

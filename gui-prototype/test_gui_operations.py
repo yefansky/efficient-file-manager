@@ -104,7 +104,7 @@ class GuiOperationsTests(unittest.TestCase):
         captured={}
         class FakeMenu:
             def __init__(inner,parent,callbacks,comparison): captured['callbacks']=callbacks
-            def show(inner,x,y,path,is_dir): captured.update(path=path,is_dir=is_dir)
+            def show(inner,x,y,path,is_dir,**kwargs): captured.update(path=path,is_dir=is_dir)
         item=self.app.left.entries[0]
         with patch('app.ContextMenu',FakeMenu), patch('app.messagebox.askyesnocancel',return_value=True), patch('app.messagebox.showerror') as error:
             self.app.show_context_menu(self.app.left,item,SimpleNamespace(x_root=2,y_root=3))
@@ -134,7 +134,7 @@ class GuiOperationsTests(unittest.TestCase):
         captured={}
         class FakeMenu:
             def __init__(inner,parent,callbacks,comparison): captured['callbacks']=callbacks
-            def show(inner,x,y,path,is_dir): captured.update(path=path,is_dir=is_dir)
+            def show(inner,x,y,path,is_dir,**kwargs): captured.update(path=path,is_dir=is_dir)
         with patch('app.ContextMenu',FakeMenu):
             self.assertEqual(self.app.keyboard_context_menu(),'break')
         self.assertEqual(captured['path'],self.source)
@@ -262,7 +262,7 @@ class GuiOperationsTests(unittest.TestCase):
         folder=self.select_directory(); item=self.app.left.selected(); captured={}
         class FakeMenu:
             def __init__(inner,parent,callbacks,comparison): captured['callbacks']=callbacks
-            def show(inner,x,y,path,is_dir): captured.update(path=path,is_dir=is_dir)
+            def show(inner,x,y,path,is_dir,**kwargs): captured.update(path=path,is_dir=is_dir)
         with patch('app.ContextMenu',FakeMenu), patch('app.messagebox.askyesnocancel',return_value=True), patch('app.messagebox.showerror') as error:
             self.app.show_context_menu(self.app.left,item,SimpleNamespace(x_root=2,y_root=3))
             self.assertEqual(captured['path'],folder); self.assertTrue(captured['is_dir'])
@@ -283,8 +283,9 @@ class GuiOperationsTests(unittest.TestCase):
         captures = []
         class FakeMenu:
             def __init__(inner, parent, callbacks, comparison): inner.callbacks = callbacks
-            def show(inner, x, y, path, is_dir, *, multi=False):
-                captures.append({'path': path, 'is_dir': is_dir, 'multi': multi, 'callbacks': inner.callbacks})
+            def show(inner, x, y, path, is_dir, *, multi=False, **kwargs):
+                captures.append({'path': path, 'is_dir': is_dir, 'multi': multi, 'callbacks': inner.callbacks,
+                                 'open_dir': kwargs.get('open_dir'), 'names': kwargs.get('names')})
         with patch('app.ContextMenu', FakeMenu):
             self.app.show_context_menu(pane, folder_item, SimpleNamespace(x_root=2, y_root=3))
             self.app.show_context_menu(pane, None, SimpleNamespace(x_root=2, y_root=3))
@@ -328,7 +329,7 @@ class GuiOperationsTests(unittest.TestCase):
         captured = []
         class FakeMenu:
             def __init__(inner, parent, callbacks, comparison): pass
-            def show(inner, x, y, path, is_dir, *, multi=False):
+            def show(inner, x, y, path, is_dir, *, multi=False, **kwargs):
                 captured.append((path, is_dir, multi))
         pane.list.selection_clear(0, 'end')
         with patch.object(pane.list, 'nearest', return_value=-1), \

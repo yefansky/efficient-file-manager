@@ -44,7 +44,7 @@ class ShortcutDispatchQA(unittest.TestCase):
                         with patch.object(app, '_shortcut_handlers', return_value=handlers):
                             app._install_shortcuts(DEFAULTS)
                         button = tk.Button(root, text='fixture'); button.pack()
-                        cases = [('F2', 'switch_pane'), ('F4', 'switch_pane'), ('F3', 'toggle_mode'), ('F5', 'copy'), ('F6', 'move'),
+                        cases = [('F2', 'rename'), ('F4', 'switch_pane'), ('F3', 'toggle_mode'), ('F5', 'copy'), ('F6', 'move'),
                                  ('Control-KeyPress-m', 'toggle_mode'), ('Control-KeyPress-f', 'search'),
                                  ('Control-KeyPress-s', 'filter'), ('Control-KeyPress-r', 'refresh'),
                                  ('Control-KeyPress-t', 'pin_tab'), ('Control-KeyPress-w', 'close_tab'),

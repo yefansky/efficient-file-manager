@@ -48,7 +48,7 @@ class SearchPreviewTests(unittest.TestCase):
         captured={}
         class FakeMenu:
             def __init__(self,parent,callbacks,comparison): pass
-            def show(self,x,y,path,is_dir): captured['path']=path
+            def show(self,x,y,path,is_dir,**kwargs): captured['path']=path
         with patch('app.ContextMenu',FakeMenu), patch.object(pane.list,'nearest',return_value=1), patch.object(pane.list,'bbox',return_value=(0,0,100,20)):
             pane.context_click(SimpleNamespace(y=5,x_root=0,y_root=0))
         self.assertEqual(captured['path'], self.left/'中文报告.txt')

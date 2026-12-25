@@ -262,9 +262,15 @@ class ContextMenuTests(unittest.TestCase):
                                            'refresh':lambda:seen.append('refresh')})
             filemenu=menu.create(self.left,False)
             filemenu.invoke(0); self.assertEqual(seen[-1],self.left)
-            self.assertEqual(filemenu.entrycget(1,'state'),'normal')
+            labels = [filemenu.entrycget(i, 'label') if filemenu.type(i) == 'command' else ''
+                      for i in range(filemenu.index('end') + 1)]
+            self.assertEqual(filemenu.entrycget(labels.index('复制到另一侧  F5'), 'state'), 'normal')
             directory=menu.create(self.folder,True)
-            self.assertEqual(directory.entrycget(1,'state'),'normal'); self.assertEqual(directory.entrycget(2,'state'),'normal'); directory.invoke(0); self.assertEqual(seen[-1],self.folder)
+            dir_labels = [directory.entrycget(i, 'label') if directory.type(i) == 'command' else ''
+                          for i in range(directory.index('end') + 1)]
+            self.assertEqual(directory.entrycget(dir_labels.index('复制到另一侧  F5'), 'state'), 'normal')
+            self.assertEqual(directory.entrycget(dir_labels.index('剪切迁移到另一侧  F6'), 'state'), 'normal')
+            directory.invoke(0); self.assertEqual(seen[-1],self.folder)
             blank=menu.create(); self.assertEqual(blank.index('end'),0); blank.invoke(0); self.assertEqual(seen[-1],'refresh')
         finally: root.destroy()
 

@@ -17,6 +17,8 @@ from yazi_service import YaziDirectoryService
 from file_operations import plan_operation, execute_operation, OperationError, CrossVolumeMoveResult
 from windows_file_actions import write_clipboard, read_clipboard, clear_if_unchanged, perform, ShellOperationError
 from context_menu import ContextMenu, ComparisonSelection, ExternalToolError, open_console
+from rename_entry import RenameDialog, RenameError, names_text, rename_path
+from open_here import OpenHereError, OpenHereManager, OpenHereStore, refresh_tools_async
 from plugin_context.contract import PluginContext
 from plugin_context.runner import PluginRunner, PluginError
 from session_store import SessionStore, SessionError, SessionLocked
@@ -255,7 +257,9 @@ class Pane(tk.Frame):
         self.path_entry.pack(in_=drive_row, side='left', fill='x', expand=True, padx=(0, INSET), ipady=6)
         self.path_entry.bind('<Return>', self.submit_path)
         self.path_entry.bind('<FocusIn>', self.activate)
+        self.path_entry.bind('<Button-3>', self.app.path_context_menu)
         self.trail = AddressTrail(self)
+        self.trail.bind('<Button-3>', self.app.path_context_menu)
         self.error_text = tk.StringVar(value='')
         error_label = tk.Label(self, textvariable=self.error_text, bg=PANEL, fg='#ffb4a9', anchor='w', wraplength=400)
         def show_error(*_):
@@ -1180,6 +1184,9 @@ class App:
         self.shortcuts = dict(DEFAULTS)
         self.shortcut_store = None
         self.shortcut_error = None
+        self.open_here_store = None
+        self.open_here_tools = []
+        self._rename_dialog = None
         self.palette = THEMES[self.theme_name]
         session_data = None
         session_path = os.environ.get('YAZI_GUI_SESSION')
@@ -1205,6 +1212,13 @@ class App:
             self.shortcuts = self.shortcut_store.load()
         except ShortcutError as exc:
             self.shortcut_error = str(exc)
+        open_here_path = Path(session_path).with_name('open_here.json') if session_path else None
+        self.open_here_store = OpenHereStore(open_here_path, writable=self.session_store is not None)
+        try:
+            self.open_here_tools = self.open_here_store.load()
+        except OpenHereError as exc:
+            self.shortcut_error = self.shortcut_error or str(exc)
+        refresh_tools_async(self.open_here_tools)
         self.preview_results = queue.Queue()
         self.reading_results = queue.Queue()
         self.html_results = queue.Queue()
@@ -1426,6 +1440,7 @@ class App:
     def _shortcut_handlers(self):
         return {
             'switch_pane': self.switch_pane_shortcut,
+            'rename': self.rename_shortcut,
             'toggle_mode': lambda event: self.mode_button_action(),
             'pin_tab': self.new_directory_tab, 'close_tab': self.close_current_tab,
             'next_tab': self.next_tab, 'drive': self.focus_drives,
@@ -1474,15 +1489,20 @@ class App:
                     return 'break'
                 self.root.bind(sequence, invoke)
                 self._shortcut_bindings.append(sequence)
-        # Offer F2 to existing installations unless the user assigned it elsewhere.
-        for key in ('F2', 'F4'):
-            if key not in self.shortcuts.values():
-                sequence = f'<{key}>'
-                def invoke_switch(event):
-                    handlers['switch_pane'](event)
-                    return 'break'
-                self.root.bind(sequence, invoke_switch)
-                self._html_fixed_bindings.append(sequence)
+        # Offer F4 as a pane-switch alias unless the user assigned it elsewhere.
+        # F2 is reserved for rename and must not keep the old switch-pane fallback.
+        if 'F4' not in self.shortcuts.values():
+            def invoke_switch(event):
+                handlers['switch_pane'](event)
+                return 'break'
+            self.root.bind('<F4>', invoke_switch)
+            self._html_fixed_bindings.append('<F4>')
+        if 'F2' not in self.shortcuts.values():
+            def invoke_rename(event):
+                handlers['rename'](event)
+                return 'break'
+            self.root.bind('<F2>', invoke_rename)
+            self._html_fixed_bindings.append('<F2>')
         for key, sequence in (('F3', '<F3>'), ('Ctrl+M', '<Control-m>')):
             if key not in self.shortcuts.values():
                 def invoke_mode(event):
@@ -1561,6 +1581,7 @@ class App:
         visit(self.root)
         self.refresh_html_fixed_hints()
         actions = (('单栏 / 双栏', 'toggle_mode'), ('切换栏', 'switch_pane'),
+                   ('重命名', 'rename'),
                    ('切换标签', 'next_tab'), ('右键菜单', 'context'),
                    ('复制到另一栏', 'copy'), ('移动到另一栏', 'move'), ('刷新', 'refresh'),
                    ('取消比较', 'compare_clear'))
@@ -1583,9 +1604,8 @@ class App:
         keys = [self.shortcuts['switch_pane']]
         if not self.focus_mode and not reading:
             keys.insert(0, 'Tab')
-        for other in ('F2', 'F4'):
-            if other not in self.shortcuts.values():
-                keys.append(other)
+        if 'F4' not in self.shortcuts.values():
+            keys.append('F4')
         self.switch_keys = keys
         self.switch_button.configure(text='切换栏 (' + ' / '.join(keys) + ')')
         self.toolbar._schedule_layout()
@@ -2898,17 +2918,29 @@ class App:
         threading.Thread(target=safe_work, daemon=True, name='windows-file-operation').start()
         return 'break'
 
-    def show_context_menu(self, pane, item, event):
-        if item is not None:
+    def path_context_menu(self, event):
+        pane = event.widget.pane if hasattr(event.widget, 'pane') else None
+        if pane is None:
+            pane = self.left if event.widget in (self.left.path_entry, self.left.trail) else self.right
+        pane.activate()
+        self.show_context_menu(pane, None, event, from_path=True)
+        return 'break'
+
+    def show_context_menu(self, pane, item, event, *, from_path=False):
+        if item is not None and not from_path:
             target_path = item.path
             is_dir = item.is_dir
             paths = self.selected_file_paths(pane)
+            open_dir = item.path if item.is_dir else item.path.parent
+            names = paths or (item.path,)
         else:
-            # Blank list area belongs to the directory open in this pane: offer
-            # the same folder menu as right-clicking that directory row.
+            # Blank list area and the path bar belong to the directory open in
+            # this pane. Ignore any leftover selection from this or the other side.
             target_path = pane.current_path
             is_dir = True
             paths = (target_path,) if target_path is not None else ()
+            open_dir = pane.current_path
+            names = paths
         target = self.right if pane is self.left else self.left
         frozen_target = target.current_path
         current_dir = pane.current_path
@@ -2919,6 +2951,9 @@ class App:
             'console_current': lambda: self.open_current_console(pane),
             'comparison_changed': lambda path: self.comparison_status.set(f'比较第一项：{path}' if path else ''),
             'paste_files': lambda: self.daily_file_action(pane, 'paste', (), current_dir),
+            'rename': lambda path: self.rename_entry(pane, path),
+            'copy_names': lambda selected: self.copy_entry_names(selected),
+            'manage_open_here': self.manage_open_here,
         }
         if paths:
             for name, action in (('copy_files', 'copy'), ('cut_files', 'cut'), ('recycle_files', 'recycle'), ('delete_files', 'delete')):
@@ -2926,9 +2961,82 @@ class App:
         if len(paths) == 1 and frozen_target is not None and not target.nav_pending and not target.path_error:
             callbacks.update(copy=lambda path: self.start_operation('copy', pane, path, frozen_target), move=lambda path: self.start_operation('move', pane, path, frozen_target))
         menu = ContextMenu(self.root, callbacks, self.comparison)
+        kwargs = dict(open_dir=open_dir, names=names, custom_tools=tuple(self.open_here_tools))
         args = (event.x_root, event.y_root, target_path, is_dir)
-        if len(paths) > 1: menu.show(*args, multi=True)
-        else: menu.show(*args)
+        if item is not None and not from_path and len(paths) > 1:
+            menu.show(*args, multi=True, **kwargs)
+        else:
+            menu.show(*args, **kwargs)
+
+    def copy_entry_names(self, paths):
+        try:
+            text = names_text(paths)
+        except RenameError as exc:
+            messagebox.showerror('复制名称', str(exc), parent=self.root)
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.status.set('已复制名称')
+
+    def rename_shortcut(self, event=None):
+        widget = getattr(event, 'widget', None) if event is not None else self.root.focus_get()
+        if self._rename_dialog is not None:
+            return 'break'
+        if widget is not None and self.editable_widget(widget):
+            return 'break'
+        if self.reading.winfo_manager() == 'pack':
+            return 'break'
+        pane = self.active
+        paths = self.selected_file_paths(pane)
+        if len(paths) != 1:
+            self.status.set('请选择一个文件或文件夹进行重命名')
+            return 'break'
+        self.rename_entry(pane, paths[0])
+        return 'break'
+
+    def rename_entry(self, pane, path):
+        path = Path(path)
+        if not path.exists():
+            messagebox.showerror('无法重命名', f'对象不存在或不可访问：{path}', parent=self.root)
+            return
+        is_dir = path.is_dir()
+        dialog = RenameDialog(self.root, path, is_dir)
+        self._rename_dialog = dialog
+        try:
+            new_name = dialog.result
+        finally:
+            self._rename_dialog = None
+        if new_name is None:
+            return
+        try:
+            renamed = rename_path(path, new_name)
+        except RenameError as exc:
+            messagebox.showerror('无法重命名', str(exc), parent=self.root)
+            return
+        self._after_rename(pane, path, renamed)
+
+    def _after_rename(self, pane, old, new):
+        for current in (self.left, self.right):
+            if current.current_path is not None and current.path_key(current.current_path) == current.path_key(old):
+                current.navigate(new)
+                continue
+            if current.current_path is not None and current.path_key(current.current_path) == current.path_key(old.parent):
+                if current is pane:
+                    current.tab_states[current.tab_index]['selected'] = str(new)
+                    current._last_list_selection = (current.path_key(current.current_path), new)
+                    # Clear the stale row so listing restore uses the renamed path.
+                    current.list.selection_clear(0, 'end')
+                self.refresh_pane(current)
+        self.status.set(f'已重命名为 {new.name}')
+
+    def manage_open_here(self):
+        def save(tools):
+            if self.open_here_store is not None and self.open_here_store.writable:
+                self.open_here_tools = self.open_here_store.save(tools)
+            else:
+                self.open_here_tools = list(tools)
+            refresh_tools_async(self.open_here_tools)
+        OpenHereManager(self.root, self.open_here_tools, save)
 
     def keyboard_context_menu(self, event=None):
         pane = self.active
