@@ -3,6 +3,11 @@ try:
     from PIL import Image, ImageDraw, ImageTk
 except ImportError:
     Image = None
+from shelf_cover import (CoverInk, cover_caption, cover_measure, cover_text_height,
+                         cover_width, place_cover)
+from shelf_layout import (DENSITY_MAX, DENSITY_MIN, SPAN, clamp, on_canvas, plan,
+                          pose_at, rack_end, smoothstep, visible_span)
+from shelf_names import caption_lines
 from soft_edges import corners, rounded_image
 from workspace_icons import paint_control, scale_for, type_name
 import time
@@ -106,6 +111,8 @@ class FolderShelf(tk.Canvas):
         self.pane, self.area = pane, area
         self.faces = [font.Font(self, family='Microsoft YaHei UI', size=-size, weight=weight)
                       for size, weight in [(12, 'normal'), (14, 'bold')]]
+        self.cover_faces = {}
+        self.ink = CoverInk(self)
         self.sprites = {}
         self._fitted = {}
         self._frame_key = None
@@ -116,9 +123,12 @@ class FolderShelf(tk.Canvas):
         self.target = self.position = 0
         self.offset = 0
         self.weights = {0: 1.0}
+        self.density = 1.0
+        self.layout = None
         self.job = self.hover_row = self.last_click = None
         self.cards = []
         self.labels = []
+        self.density_hits = []
         self.title_face = font.Font(self, family='Microsoft YaHei UI', size=-21, weight='bold')
         self.bind('<FocusIn>', pane.activate)
         self.bind('<KeyPress>', self.key)
@@ -144,6 +154,7 @@ class FolderShelf(tk.Canvas):
         self._frame_key = None
         self._fitted.clear()
         self.sprites.clear()
+        self.ink.clear()
         self._caption_chip = None
         self.config(bg=self.pane.app.palette['field'])
         self.draw()
@@ -183,7 +194,7 @@ class FolderShelf(tk.Canvas):
         else:
             self.stop()
             self.weights = {self.target: 1.0}
-            self.offset = max(self.target-6, min(self.target, round(self.offset)))
+            self.offset = rack_end(self.target, self.offset, len(self.rows), self._visible())
             self.pack_forget()
             self.bar.pack(side='right', fill='y')
             box.pack(fill='both', expand=True)
@@ -222,8 +233,10 @@ class FolderShelf(tk.Canvas):
         self.stop()
         self.delete('all')
         self.sprites.clear()
+        self.ink.clear()
         self._caption_chip = None
         self.faces.clear()
+        self.cover_faces.clear()
         self.title_face = None
         super().destroy()
 
@@ -232,20 +245,29 @@ class FolderShelf(tk.Canvas):
             self.after_cancel(self.job)
             self.job = None
 
+    def _visible(self):
+        if self.layout is not None:
+            return self.layout.visible
+        w, h = self.winfo_width(), self.winfo_height()
+        if min(w, h) >= 10:
+            return plan(w, h, len(self.rows), self.density).visible
+        return SPAN
+
     def move_to(self, index):
         index = max(0, min(len(self.rows)-1, index))
         if index == self.target:
             return
         self.stop()
         self.target = index
+        visible = self._visible()
         if not self.enabled:
             self.position = index
-            self.offset = max(index-6, min(index, round(self.offset)))
+            self.offset = rack_end(index, self.offset, len(self.rows), visible)
             self.weights = {index: 1.0}
             return
         # The rack stays put until the cursor crosses a visible end.
         origin = self.offset
-        end = max(index-6, min(index, round(origin)))
+        end = rack_end(index, origin, len(self.rows), visible)
         previous = self.weights.copy()
         previous.setdefault(index, 0.0)
         start = time.monotonic()
@@ -253,7 +275,7 @@ class FolderShelf(tk.Canvas):
         def step():
             self.job = None
             t = min(1, (time.monotonic()-start)/.22) if self.winfo_ismapped() else 1
-            progress = t*t*(3-2*t)
+            progress = smoothstep(t)
             self.offset = origin + (end-origin)*progress
             self.weights = {i: v*(1-progress) for i,v in previous.items()
                             if i != index and v*(1-progress) > .001}
@@ -267,9 +289,28 @@ class FolderShelf(tk.Canvas):
         # A repeated key may retarget the shelf before the next frame.
         self.job = self.after_idle(step)
 
+    def set_density(self, value):
+        value = clamp(round(float(value), 2), DENSITY_MIN, DENSITY_MAX)
+        app = self.pane.app
+        for pane in (app.left, app.right):
+            shelf = pane.shelf
+            if abs(shelf.density - value) < 1e-6:
+                continue
+            shelf.density = value
+            shelf._frame_key = None
+            if shelf.enabled:
+                shelf.offset = rack_end(shelf.target, shelf.offset, len(shelf.rows), shelf._visible())
+                shelf.draw()
+
+    def nudge_density(self, delta):
+        self.set_density(self.density + delta)
+
     def wheel(self, event):
         if event.state & 4:
             return
+        if event.state & 1:
+            self.nudge_density(0.05 if event.delta > 0 else -0.05)
+            return 'break'
         if not self.rows or self.pane.nav_pending or self.pane.search_pending:
             return 'break'
         self.pane.activate()
@@ -282,18 +323,33 @@ class FolderShelf(tk.Canvas):
         return 'break'
 
     def hit(self, event):
-        for i, x, y, right in reversed(self.labels):
-            if x <= event.x <= right and y <= event.y <= y+17:
+        for item in reversed(self.labels):
+            i, x, y, right = item[:4]
+            bottom = item[4] if len(item) > 4 else y+17
+            if x <= event.x <= right and y <= event.y <= bottom:
                 return i
         for i, x, y, a, h in reversed(self.cards):
             if abs(event.x-x) <= a+2 and abs(event.y-y-.50*(event.x-x)) <= h+2:
                 return i
         return None
 
+    def _density_hit(self, event):
+        for action, x0, y0, x1, y1 in self.density_hits:
+            if x0 <= event.x <= x1 and y0 <= event.y <= y1:
+                return action
+        return None
+
     def pointer(self, event):
+        if self._density_hit(event):
+            self.config(cursor='hand2')
+            return
         self.config(cursor='hand2' if self.hit(event) is not None else '')
 
     def click(self, event):
+        action = self._density_hit(event)
+        if action:
+            self.nudge_density(action)
+            return
         i = self.hit(event)
         pane = self.pane
         self.last_click = None
@@ -326,6 +382,9 @@ class FolderShelf(tk.Canvas):
         self.pane.tab_bar.flush_selection()
         if event.keysym == 'Up' and event.state & 0x20000:
             return  # Alt+Up belongs to the workspace, including in shelf view.
+        if event.keysym in ('bracketleft', 'bracketright') and not event.state & 0x4:
+            self.nudge_density(-0.1 if event.keysym == 'bracketleft' else 0.1)
+            return 'break'
         if event.keysym in ('Left', 'Right', 'Up', 'Down', 'Home', 'End', 'Prior', 'Next'):
             if self.pane.nav_pending and not event.state & 1 and event.keysym in ('Left', 'Right', 'Up', 'Down'):
                 self.pane._nav_moves.append(1 if event.keysym in ('Right', 'Down') else -1)
@@ -388,18 +447,28 @@ class FolderShelf(tk.Canvas):
         self._fitted[key] = text
         return text
 
+    def cover_face(self, size):
+        size = max(9, int(size))
+        face = self.cover_faces.get(size)
+        if face is None:
+            face = font.Font(self, family='Microsoft YaHei UI', size=-size, weight='bold')
+            self.cover_faces[size] = face
+        return face
+
     def draw(self, event=None):
         w, h = self.winfo_width(), self.winfo_height()
         if not self.enabled or min(w,h) < 10:
             return
         selected = self.pane.list.curselection()
         frame = (w, h, self.target, self.offset, tuple(self.weights.items()), selected,
-                 self.pane.nav_pending, self.pane.path_error, self.pane.filter_active)
+                 self.pane.nav_pending, self.pane.path_error, self.pane.filter_active,
+                 self.density, len(self.rows))
         if self._frame_key == frame:
             return
         self._frame_key = frame
         self.cards.clear()
         self.labels.clear()
+        self.density_hits.clear()
         self.delete('all')
         p = self.pane.app.palette
         ink, muted = p['text'], p['muted']
@@ -410,73 +479,98 @@ class FolderShelf(tk.Canvas):
                 label = '正在读取…' if self.pane.nav_pending else '无法读取目录'
             self.create_text(w/2,h/2,text=label,fill=muted,font=self.faces[1])
             return
+        layout = self.layout = plan(w, h, count, self.density)
+        if count <= layout.visible and abs(self.offset) > 1e-6 and self.job is None:
+            self.offset = 0
         item = self.entry(self.target)
         def marker(i):
             return '#f3bb63' if self.entry(i).is_dir else '#91d2d2'
         kind = type_name(item)
-        small = h < 260
+        small = layout.small
         if not small:
             detail = f'已选 {len(selected)} 项' if len(selected)>1 else kind
             if self.pane.nav_pending:
                 detail = '正在读取…'
-            self.create_text(22, 24, anchor='w', text=detail, fill=muted, font=self.faces[0])
-            self.create_text(w-22,24,anchor='e', text=f'{self.target+1:02}  /  {count:02}',
+            self.create_text(18, 16, anchor='w', text=detail, fill=muted, font=self.faces[0])
+            self.create_text(w-18, 16, anchor='e', text=f'{self.target+1}  /  {count}',
                              fill=muted, font=('Consolas', -13))
-        face = self.faces[1] if small else self.title_face
-        self.create_text(w/2,h-(18 if small else 62), text=self.fit(item.name,face,w-28),
-                         fill=ink, font=face)
-        if not small:
-            self.create_text(w/2,h-27, text='←  →  浏览   ·   Enter 或双击打开   ·   退格返回',
-                             fill=muted, font=self.faces[0])
-        available = h-(40 if small else 125)
-        pitch = max(4,min(100,(w-28)/8.8,available/5.2 if not small else available/3.95))
-        span = min(count-1, 6)
-        center = (h-38)/2
-        first = int(self.offset)
-        visible = range(first,min(count,first+7+int(self.offset>first)))
-        for i in sorted(visible,key=lambda j:(self.weights.get(j,0),-j)):
-            f = self.weights.get(i,0)
-            slot = i-self.offset-span/2
-            x = w/2 + slot*pitch + f*.07*pitch
-            y = center - slot*pitch*(.34-.15*f) + .06*pitch*f
-            a = pitch*(.58+.33*f)
-            half = a*1.03
-            self.cards.append((i,x,y,a,half))
+            self._draw_density(w, muted, p)
+        measure = cover_measure(layout.font_size)
+        self.ink.begin_frame()
+        visible = []
+        for i in visible_span(self.offset, layout, count):
+            pose = pose_at(i, self.offset, layout)
+            if on_canvas(pose, layout):
+                visible.append((i, pose))
+        occupied = []
+        for i, pose in sorted(visible, key=lambda item: (self.weights.get(item[0], 0),
+                                                         -item[1].row, item[1].group, -item[1].col)):
+            f = self.weights.get(i, 0)
+            a = layout.a * (1 + .26 * f)
+            half = a * 1.03
+            x = pose.x + f * .05 * layout.a
+            y = pose.y + f * .05 * layout.a
+            self.cards.append((i, x, y, a, half))
             entry = self.entry(i)
             color = marker(i)
-            self.sheet(x,y,a,half,color,f,entry.is_dir)
-            if a>=19:
-                label = f'{i+1:02}' if entry.is_dir else (entry.path.suffix[1:5].upper() or 'FILE')
-                self.create_text(x+.05*a,y+.06*a,text=label,fill='#ffffff',
-                                 font=('Consolas',-max(9,round(a*.32)),'bold'))
-            if len(selected)>1 and self.rows[i] in selected:
-                self.create_text(x-.53*a,y+.32*a,text='✓',fill='white',font=self.faces[1])
-            if f>.55 and (pitch<50 or small):
-                length = min(w-5-x-a, max(8, .62*a))
-                self.create_rectangle(x+a,y+half+.5*a-3,x+a+length,y+half+.5*a,
-                                      fill=color,outline='')
+            self.sheet(x, y, a, half, color, f, entry.is_dir)
+            name_w = cover_width(a, layout.name_w, f)
+            lines = cover_caption(entry.name, measure, name_w, entry.is_dir, two_line=True)
+            fill = '#ffffff' if pose.op > .55 else '#d7e4e6'
+            sprite = self.ink.sprite(lines, layout.font_size, fill) if Image else None
+            text_h = cover_text_height(lines, layout.font_size)
+            if sprite is not None:
+                cx, cy = place_cover(x, y, a, half, entry.is_dir, text_h)
+                self.create_image(cx, cy, image=sprite)
+                box = (cx - sprite.width() / 2, cy - sprite.height() / 2,
+                       cx + sprite.width() / 2, cy + sprite.height() / 2)
+                occupied.append(box)
+                self.labels.append((i, box[0], box[1], box[2], box[3]))
+            else:
+                face = self.cover_face(layout.font_size)
+                line_h = layout.font_size + 2
+                block_h = line_h * len(lines)
+                _, mid = place_cover(x, y, a, half, entry.is_dir, text_h)
+                top = mid - block_h / 2
+                drawn = []
+                for n, line in enumerate(lines):
+                    tw = face.measure(line)
+                    cy = top + n * line_h + line_h / 2
+                    box = (x - tw / 2, cy - line_h / 2, x + tw / 2, cy + line_h / 2)
+                    drawn.append(box)
+                    self.create_text(x, cy, text=line, fill=fill, font=face)
+                if drawn:
+                    box = (min(b[0] for b in drawn), min(b[1] for b in drawn),
+                           max(b[2] for b in drawn), max(b[3] for b in drawn))
+                    occupied.append(box)
+                    self.labels.append((i, box[0], box[1], box[2], box[3]))
+            if len(selected) > 1 and self.rows[i] in selected:
+                self.create_text(x - .53 * a, y + .32 * a, text='✓', fill='white', font=self.faces[1])
+            if f > .55 and (layout.a < 28 or small):
+                length = min(w - 5 - x - a, max(8, .62 * a))
+                self.create_rectangle(x + a, y + half + .5 * a - 3, x + a + length, y + half + .5 * a,
+                                      fill=color, outline='')
 
-        # Leave a clear band below the sheets for names. A common slope
-        # keeps labels parallel even when the selected sheet comes forward.
-        if pitch >= 50 and not small:
-            for i,x,y,a,half in self.cards:
-                slot = i-self.offset-span/2
-                left = w/2 + (slot-.39)*pitch
-                top = center + (1.66-.27*slot)*pitch
-                width = .90*pitch
-                name = self.entry(i).name
-                text = self.fit(name,self.faces[0],width-4)
-                if not self.entry(i).is_dir and text != name:
-                    text = name[:2]+'…'
-                current = i == self.target
-                if current and Image:
-                    chip_size = round(width)
-                    if not self._caption_chip or self._caption_chip.width() != chip_size:
-                        self._caption_chip = rounded_image(self, chip_size, 23, 10, p['primary'], p['field'])
-                    self.create_image(left+width/2, top+8, image=self._caption_chip)
-                self.create_text(left+width/2, top+8, text=text,
-                                 fill=p['accent'] if current else muted, font=self.faces[0])
-                self.labels.append((i,left,top,left+width))
+        if not small:
+            full = caption_lines(item.name, self.title_face.measure, w - 36, 2)
+            if len(full) == 2 and any(self.title_face.measure(line) > w - 36 for line in full):
+                full = caption_lines(item.name, self.faces[1].measure, w - 36, 2)
+                cap_face = self.faces[1]
+            else:
+                cap_face = self.title_face
+            base = h - 28 - 16 * (len(full) - 1)
+            for n, line in enumerate(full):
+                self.create_text(w / 2, base + n * 18, text=line, fill=ink, font=cap_face)
+            self.create_text(w / 2, h - 12,
+                             text='←↑  →↓  浏览   ·   Pg±7   ·   [ ] 密度   ·   Enter 打开',
+                             fill=muted, font=self.faces[0])
+
+    def _draw_density(self, w, muted, palette):
+        label = f'密度 {self.density:.2f}'
+        self.create_text(w / 2, 16, text=label, fill=muted, font=self.faces[0])
+        for action, text, x in ((-0.1, '−', w / 2 - 52), (0.1, '+', w / 2 + 52)):
+            self.create_text(x, 16, text=text, fill=palette['accent'], font=self.faces[1])
+            self.density_hits.append((action, x - 10, 4, x + 10, 28))
 
     def sheet(self, x, y, a, h, tint, focus, folder):
         # Rasterize at 3x for clean, translucent edges. Only scale and translate.
@@ -511,7 +605,7 @@ class FolderShelf(tk.Canvas):
             return result
 
         dark = self.pane.app.theme_name == '石墨'
-        idle = '#627f91' if dark else '#687f89'
+        idle = '#627f91' if dark else '#4f6a73'
         active = '#278c83' if dark else '#176b65'
         face = '#' + ''.join(f'{round(int(idle[k:k+2], 16)*(1-focus)+int(active[k:k+2], 16)*focus):02x}'
                              for k in (1, 3, 5))
@@ -523,15 +617,13 @@ class FolderShelf(tk.Canvas):
             contour = [(-1,-.51),(1,-.51),(1,1),(-1,1)]
         else:
             contour = [(-1,-1),(.46,-1),(1,-.52),(1,1),(-1,1)]
-        plane(soft(contour), face, alpha, '#87abae' if dark else '#617e83')
+        plane(soft(contour), face, alpha, '#87abae' if dark else '#4d686e')
         if not folder:
             plane(soft([(.45,-1),(.45,-.5),(1,-.5)]), '#deeaea', 210)
         plane(soft([(.34,.65),(.8,.65),(.8,.8),(.34,.8)], .35), tint)
-        for y0, length in [(-.29, .48), (-.14, .12)]:
-            plane([(-.68, y0), (length, y0), (length, y0+.045), (-.68, y0+.045)], '#f4f7f5', 170)
         if Image:
             sprite = ImageTk.PhotoImage(tile.resize((size,size),Image.LANCZOS), master=self)
-            if len(self.sprites)>=96:
+            if len(self.sprites) >= 192:
                 self.sprites.pop(next(iter(self.sprites)))
             self.sprites[key] = sprite
             self.create_image(x, y, image=sprite)

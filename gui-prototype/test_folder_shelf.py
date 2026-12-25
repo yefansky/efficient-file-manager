@@ -96,3 +96,46 @@ class ShelfTests(unittest.TestCase):
             open_file.assert_called_once_with(self.base / "file.txt")
         self.app.views.select(False)
         self.assertEqual(self.pane.list.curselection(), (5,))
+
+    def test_arrows_page_and_cover_names(self):
+        self.app.views.select(True)
+        shelf = self.shelf
+        self.root.geometry('1200x790')
+        self.root.deiconify()
+        self.root.update()
+        shelf.key(SimpleNamespace(keysym='Right', state=0))
+        self.assertEqual(shelf.target, 1)
+        shelf.key(SimpleNamespace(keysym='Down', state=0))
+        self.assertEqual(shelf.target, 2)
+        shelf.key(SimpleNamespace(keysym='Left', state=0))
+        self.assertEqual(shelf.target, 1)
+        shelf.key(SimpleNamespace(keysym='Up', state=0))
+        self.assertEqual(shelf.target, 0)
+        shelf.key(SimpleNamespace(keysym='Next', state=0))
+        self.assertEqual(shelf.target, min(7, len(shelf.rows)-1))
+        shelf.key(SimpleNamespace(keysym='Prior', state=0))
+        self.assertEqual(shelf.target, 0)
+        texts = [shelf.itemcget(item, 'text') for item in shelf.find_all()
+                 if shelf.type(item) == 'text']
+        joined = ' '.join(texts)
+        self.assertIn('alpha', joined)
+        self.assertNotRegex(joined, r'\b0[1-9]\b')
+        self.assertTrue(any(card[0] == shelf.target for card in shelf.cards))
+
+    def test_filter_density_and_interrupt_animation(self):
+        pane, shelf = self.pane, self.shelf
+        self.app.views.select(True)
+        pane.query.set('a')
+        pane.toggle_filter()
+        self.root.update()
+        names = [shelf.entry(i).name for i in range(len(shelf.rows))]
+        self.assertTrue(names)
+        self.assertTrue(all('a' in name for name in names))
+        before = shelf.density
+        shelf.nudge_density(0.1)
+        self.assertGreater(shelf.density, before)
+        shelf.choose(0)
+        shelf.move_to(min(3, len(shelf.rows)-1))
+        shelf.move_to(min(1, len(shelf.rows)-1))
+        self.assertEqual(shelf.target, min(1, len(shelf.rows)-1))
+        pane.toggle_filter()
