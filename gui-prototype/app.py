@@ -38,22 +38,16 @@ from folder_shelf import FolderShelf, WorkspaceList, ViewSwitch
 from themes import THEMES, DEFAULT_THEME, BASE_ROLES, load_preference, save_preference
 from vcs_status import scan_directory, STATUS_ICONS
 from shortcut_settings import DEFAULTS, ShortcutDialog, ShortcutError, ShortcutStore, display_shortcuts, relabel_shortcuts, tk_sequences
+from fs_watch import DirectoryWatcher
+from windows_identity import (APP_USER_MODEL_ID, apply_windows_window_identity, brand_icon_path,
+                              read_window_app_properties, set_windows_app_identity)
 
 BG = '#101a2a'
 PANEL = '#18273a'
 FG = '#e6edf7'
 MUTED = '#9bacbf'
 ACCENT = '#50c9bb'
-APP_USER_MODEL_ID = 'PrivateBrain.EfficientFileManager'
-
-def set_windows_app_identity():
-    """Give the source-run GUI its own Windows taskbar identity."""
-    if os.name != 'nt':
-        return False
-    try:
-        return ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID) == 0
-    except (AttributeError, OSError):
-        return False
+REFRESH_DEBOUNCE_MS = 180
 
 # Rich rendering uses bounded background parsing and cancellable Tk batches.
 # The text reader still enforces its separate 2 MiB file-size limit.
@@ -213,6 +207,13 @@ class Pane(tk.Frame):
         self.path_error = None
         self.nav_generation = 0
         self.nav_pending = False
+        self.refresh_generation = 0
+        self.refresh_inflight = False
+        self.refresh_inflight_listing = False
+        self.refresh_again = False
+        self.refresh_again_listing = False
+        self.refresh_need_listing = False
+        self.status_generation = 0
         self.vcs_status = {}
         self.row_epoch = 0
         self.tab_states = [{'id': uuid.uuid4().hex, 'path': Path(start), 'selected': None, 'name': None, 'pinned': False}]
@@ -431,6 +432,7 @@ class Pane(tk.Frame):
         self.visible_indices = list(range(len(entries)))
         self.render_entries()
         self.app.submit_vcs_status(self, generation, resolved)
+        self.app.sync_directory_watches()
         if new_query:
             # A search typed while this directory was loading belongs to the
             # new entries. Never replace it with the old tab's saved cursor.
@@ -1027,6 +1029,55 @@ class Pane(tk.Frame):
             if end < len(self.visible_indices): self.after(1, lambda: batch(end))
         batch(0)
 
+    def apply_quiet_listing(self, entries):
+        selected_paths = []
+        for row in self.list.curselection():
+            if row and row - 1 < len(self.visible_indices):
+                selected_paths.append(self.entries[self.visible_indices[row - 1]].path)
+        active_path = None
+        active = self.list.index('active')
+        if active and active - 1 < len(self.visible_indices):
+            active_path = self.entries[self.visible_indices[active - 1]].path
+        y, x = self.list.yview()[0], self.list.xview()[0]
+        query = self.query.get()
+        filter_active = self.filter_active
+        previous_names = [entry.name for entry in self.entries]
+        self.entries = entries
+        self.filter_active = filter_active
+        if query:
+            self.visible_indices = list(range(len(entries)))
+            self.render_entries()
+            self.on_query()
+        else:
+            self.visible_indices = list(range(len(entries)))
+            self.render_entries()
+        current = {entry.path: index + 1 for index, entry in enumerate(self.entries)}
+        rows = [current[path] for path in selected_paths if path in current]
+        if not rows and selected_paths:
+            gone = selected_paths[0].name
+            if gone in previous_names:
+                old = previous_names.index(gone)
+                candidates = previous_names[old + 1:] + list(reversed(previous_names[:old]))
+                by_name = {entry.name: index + 1 for index, entry in enumerate(self.entries)}
+                row = next((by_name[name] for name in candidates if name in by_name), None)
+                if row is not None:
+                    rows = [row]
+        if rows:
+            self.list.selection_clear(0, 'end')
+            for row in rows:
+                self.list.selection_set(row)
+            active_row = current.get(active_path, rows[0])
+            self.list.activate(active_row)
+            self.list.selection_anchor(rows[0])
+        self.list.yview_moveto(y)
+        self.list.xview_moveto(x)
+        self.shelf.sync()
+        self.margins.refresh()
+        if self is getattr(self.app, 'active', None):
+            self.show_location()
+        if rows:
+            self.selection_changed()
+
     def toggle_filter(self, event=None):
         self.activate()
         if self.app.root.focus_get() is not self.search:
@@ -1106,6 +1157,12 @@ class App:
         self.results = queue.Queue()
         self.search_results = queue.Queue()
         self.vcs_results = queue.Queue()
+        self.refresh_results = queue.Queue()
+        self.watch_events = queue.Queue()
+        self.watch_refresh_count = 0
+        self._watch_dirty = {}
+        self._watch_job = None
+        self._directory_watcher = None
         self._vcs_workers = set()
         self._vcs_workers_lock = threading.Lock()
         self.operation_results = queue.Queue()
@@ -1163,7 +1220,7 @@ class App:
         self._workspace_zoom_factor = 1.0
         root.bind('<Configure>', self._workspace_min_size, add='+')
         # Resolve from the source tree, independent of the launcher's cwd.
-        icon_path = Path(__file__).resolve().parent / 'assets' / 'app-v3.ico'
+        icon_path = brand_icon_path()
         if icon_path.is_file():
             try:
                 root.iconbitmap(default=str(icon_path))
@@ -1171,6 +1228,8 @@ class App:
             except tk.TclError:
                 # A missing icon must not stop access to the file manager.
                 pass
+        apply_windows_window_identity(root, icon_path)
+        root.after_idle(lambda: apply_windows_window_identity(root, icon_path))
         configure_workspace_style(root, self.palette)
         self.status = tk.StringVar(value='只读原型')
         root.protocol('WM_DELETE_WINDOW', self.close)
@@ -1552,11 +1611,15 @@ class App:
         threading.Thread(target=work, daemon=True, name=f'Yazi-{pane.side}-{generation}').start()
 
     def submit_vcs_status(self, pane, generation, path):
-        def cancelled(): return self.closed or pane.nav_generation != generation
+        pane.status_generation += 1
+        status_generation = pane.status_generation
+        def cancelled():
+            return (self.closed or pane.nav_generation != generation
+                    or pane.status_generation != status_generation)
         def work():
             try:
                 status = scan_directory(path, cancelled)
-                if not cancelled(): self.vcs_results.put((pane, generation, path, status))
+                if not cancelled(): self.vcs_results.put((pane, generation, path, status, status_generation))
             finally:
                 with self._vcs_workers_lock:
                     self._vcs_workers.discard(threading.current_thread())
@@ -1564,6 +1627,81 @@ class App:
         with self._vcs_workers_lock:
             self._vcs_workers.add(worker)
         worker.start()
+
+    def sync_directory_watches(self):
+        if self.closed:
+            return
+        paths = []
+        for pane in (getattr(self, 'left', None), getattr(self, 'right', None)):
+            if pane is not None and pane.current_path is not None and not pane.nav_pending:
+                paths.append(pane.current_path)
+        if self._directory_watcher is None:
+            self._directory_watcher = DirectoryWatcher(self._on_directory_event)
+        self._directory_watcher.set_paths(paths)
+
+    def _on_directory_event(self, path, names_changed):
+        if not self.closed:
+            self.watch_events.put((Path(path), bool(names_changed)))
+
+    def _queue_directory_refresh(self, path, names_changed):
+        key = self.left.path_key(path)
+        previous = self._watch_dirty.get(key, False)
+        self._watch_dirty[key] = previous or names_changed
+        # Keep the first timer so continuous writes still flush within 180ms
+        # and one busy pane cannot postpone the other pane forever.
+        if self._watch_job is None:
+            self._watch_job = self.root.after(REFRESH_DEBOUNCE_MS, self._flush_directory_refresh)
+
+    def _flush_directory_refresh(self):
+        self._watch_job = None
+        dirty, self._watch_dirty = self._watch_dirty, {}
+        if self.closed or not dirty:
+            return
+        for pane in (self.left, self.right):
+            if pane.current_path is None or pane.nav_pending:
+                continue
+            key = pane.path_key(pane.current_path)
+            if key not in dirty:
+                continue
+            self.submit_quiet_refresh(pane, listing=dirty[key])
+
+    def submit_quiet_refresh(self, pane, listing=True):
+        if pane.current_path is None or pane.nav_pending or self.closed:
+            return
+        if listing:
+            pane.refresh_need_listing = True
+        listing = bool(listing or getattr(pane, 'refresh_need_listing', False))
+        if getattr(pane, 'refresh_inflight', False):
+            pane.refresh_again = True
+            pane.refresh_again_listing = (getattr(pane, 'refresh_again_listing', False)
+                                          or listing or getattr(pane, 'refresh_need_listing', False))
+            # A status-only follow-up must not cancel an in-flight listing.
+            if listing and not getattr(pane, 'refresh_inflight_listing', False):
+                pane.refresh_generation += 1
+            return
+        pane.refresh_inflight = True
+        pane.refresh_inflight_listing = listing
+        pane.refresh_again = False
+        pane.refresh_generation += 1
+        generation = pane.refresh_generation
+        nav_generation = pane.nav_generation
+        path = pane.current_path
+        self._expect_result()
+        def cancelled():
+            return (self.closed or pane.nav_pending or pane.nav_generation != nav_generation
+                    or pane.refresh_generation != generation)
+        def work():
+            result = error = None
+            status = None
+            try:
+                if listing:
+                    result = self._list_directory(path, cancelled)
+                if not cancelled():
+                    status = scan_directory(path, cancelled)
+            except Exception as exc:
+                error = exc
+            self.refresh_results.put((pane, generation, nav_generation, path, listing, result, status, error))
+        threading.Thread(target=work, daemon=True, name=f'refresh-{pane.side}-{generation}').start()
 
     def _expect_result(self):
         # Short polling only during interaction. Never touch Tk from workers.
@@ -1587,10 +1725,70 @@ class App:
             pane.finish_navigation(generation, result, error)
         while True:
             try:
-                pane, generation, path, status = self.vcs_results.get_nowait()
+                item = self.vcs_results.get_nowait()
             except queue.Empty:
                 break
-            pane.apply_vcs_status(generation, path, status)
+            pane, generation, path, status = item[:4]
+            status_generation = item[4] if len(item) > 4 else pane.status_generation
+            if status_generation == pane.status_generation:
+                pane.apply_vcs_status(generation, path, status)
+        while True:
+            try:
+                path, names_changed = self.watch_events.get_nowait()
+            except queue.Empty:
+                break
+            self._queue_directory_refresh(path, names_changed)
+        while True:
+            try:
+                pane, generation, nav_generation, path, listing, result, status, error = self.refresh_results.get_nowait()
+            except queue.Empty:
+                break
+            pane.refresh_inflight = False
+            pane.refresh_inflight_listing = False
+            again = getattr(pane, 'refresh_again', False)
+            again_listing = getattr(pane, 'refresh_again_listing', False)
+            need_listing = bool(listing or again_listing or getattr(pane, 'refresh_need_listing', False))
+            pane.refresh_again = False
+            pane.refresh_again_listing = False
+            stale = (generation != pane.refresh_generation or nav_generation != pane.nav_generation
+                     or pane.nav_pending or pane.current_path != path)
+            if stale:
+                same_path = (pane.current_path is not None and not pane.nav_pending
+                             and pane.path_key(pane.current_path) == pane.path_key(path)
+                             and nav_generation == pane.nav_generation)
+                if listing and result is not None and error is None and same_path:
+                    resolved, entries = result
+                    if pane.path_key(resolved) == pane.path_key(path):
+                        pane.apply_quiet_listing(entries)
+                        pane.refresh_need_listing = False
+                        need_listing = bool(again_listing)
+                if not pane.nav_pending and pane.current_path is not None:
+                    if need_listing or (again and again_listing):
+                        self.submit_quiet_refresh(pane, listing=True)
+                    elif again:
+                        self.submit_quiet_refresh(pane, listing=False)
+                continue
+            self.watch_refresh_count += 1
+            if again:
+                self.submit_quiet_refresh(pane, listing=again_listing or pane.refresh_need_listing)
+            if error is not None:
+                if listing and pane.current_path is not None and not Path(path).exists():
+                    parent = Path(path).parent
+                    if parent != Path(path):
+                        pane.navigate(parent)
+                elif listing:
+                    pane.refresh_need_listing = True
+                continue
+            if listing and result is not None:
+                resolved, entries = result
+                if pane.path_key(resolved) == pane.path_key(path):
+                    pane.apply_quiet_listing(entries)
+                    pane.refresh_need_listing = False
+            elif listing:
+                pane.refresh_need_listing = True
+            if status is not None:
+                pane.status_generation += 1
+                pane.apply_vcs_status(pane.nav_generation, path, status)
         while True:
             try:
                 pane, generation, matches = self.search_results.get_nowait()
@@ -1759,6 +1957,12 @@ class App:
         if hasattr(self, 'zoom_controller'):
             self.zoom_controller.close()
         self._cancel_preview_jobs()
+        if self._watch_job is not None:
+            self.root.after_cancel(self._watch_job)
+            self._watch_job = None
+        if self._directory_watcher is not None:
+            self._directory_watcher.close()
+            self._directory_watcher = None
         if self.poll_job is not None:
             self.root.after_cancel(self.poll_job)
         self.service.close()
@@ -3311,4 +3515,6 @@ if __name__ == '__main__':
     left = Path(sys.argv[1]) if len(sys.argv) > 1 else start
     right = Path(sys.argv[2]) if len(sys.argv) > 2 else start
     set_windows_app_identity()
-    root = tk.Tk(); App(root, left, right, session_store=probe); root.mainloop()
+    root = tk.Tk(); App(root, left, right, session_store=probe)
+    apply_windows_window_identity(root)
+    root.mainloop()
