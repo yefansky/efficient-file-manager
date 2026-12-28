@@ -5,8 +5,11 @@ import os
 import runpy
 import traceback
 
+from windows_identity import set_windows_app_identity
+
 
 try:
+    set_windows_app_identity()
     runpy.run_path(str(Path(__file__).with_name('app.py')), run_name='__main__')
 except Exception:
     detail = traceback.format_exc()

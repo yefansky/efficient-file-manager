@@ -44,16 +44,8 @@ PANEL = '#18273a'
 FG = '#e6edf7'
 MUTED = '#9bacbf'
 ACCENT = '#50c9bb'
-APP_USER_MODEL_ID = 'PrivateBrain.EfficientFileManager'
-
-def set_windows_app_identity():
-    """Give the source-run GUI its own Windows taskbar identity."""
-    if os.name != 'nt':
-        return False
-    try:
-        return ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID) == 0
-    except (AttributeError, OSError):
-        return False
+from windows_identity import (APP_USER_MODEL_ID, apply_windows_window_identity, brand_icon_path,
+                              read_window_app_properties, set_windows_app_identity)
 
 # Rich rendering uses bounded background parsing and cancellable Tk batches.
 # The text reader still enforces its separate 2 MiB file-size limit.
@@ -1163,7 +1155,7 @@ class App:
         self._workspace_zoom_factor = 1.0
         root.bind('<Configure>', self._workspace_min_size, add='+')
         # Resolve from the source tree, independent of the launcher's cwd.
-        icon_path = Path(__file__).resolve().parent / 'assets' / 'app-v3.ico'
+        icon_path = brand_icon_path()
         if icon_path.is_file():
             try:
                 root.iconbitmap(default=str(icon_path))
@@ -1171,6 +1163,8 @@ class App:
             except tk.TclError:
                 # A missing icon must not stop access to the file manager.
                 pass
+        apply_windows_window_identity(root, icon_path)
+        root.after_idle(lambda: apply_windows_window_identity(root, icon_path))
         configure_workspace_style(root, self.palette)
         self.status = tk.StringVar(value='只读原型')
         root.protocol('WM_DELETE_WINDOW', self.close)
@@ -3311,4 +3305,6 @@ if __name__ == '__main__':
     left = Path(sys.argv[1]) if len(sys.argv) > 1 else start
     right = Path(sys.argv[2]) if len(sys.argv) > 2 else start
     set_windows_app_identity()
-    root = tk.Tk(); App(root, left, right, session_store=probe); root.mainloop()
+    root = tk.Tk(); App(root, left, right, session_store=probe)
+    apply_windows_window_identity(root)
+    root.mainloop()
