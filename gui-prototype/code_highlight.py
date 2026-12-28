@@ -10,6 +10,7 @@ LEXERS = {
     '.js': 'javascript', '.mjs': 'javascript', '.cjs': 'javascript', '.jsx': 'jsx',
     '.ts': 'typescript', '.tsx': 'tsx', '.html': 'html', '.htm': 'html',
     '.css': 'css', '.json': 'json', '.rs': 'rust', '.sh': 'bash', '.ps1': 'powershell',
+    '.bat': 'batch', '.cmd': 'batch', '.ini': 'ini', '.cs': 'csharp', '.java': 'java', '.go': 'go',
     '.toml': 'toml', '.yaml': 'yaml', '.yml': 'yaml', '.xml': 'xml', '.sql': 'sql',
 }
 
@@ -76,7 +77,7 @@ def apply_highlight(widget, spans, palette, *, origin='1.0', reset=True):
     for name in grouped:
         tag = 'syntax_' + name
         if reset: widget.tag_remove(tag, '1.0', 'end')
-        widget.tag_configure(tag, foreground=COLOURS[name][0 if dark else 1])
+        widget.tag_configure(tag, foreground=palette.get('syntax', {}).get(name, COLOURS[name][0 if dark else 1]))
     origin_line, origin_col = (int(n) for n in widget.index(origin).split('.'))
     def offset(index):
         line, col = (int(n) for n in index.split('.'))

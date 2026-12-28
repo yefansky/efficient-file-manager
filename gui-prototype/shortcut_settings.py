@@ -269,6 +269,12 @@ class ShortcutDialog(tk.Toplevel):
             def reset_zoom():
                 appearance['zoom_reset'](); self.zoom_label.config(text=appearance['zoom_value']())
             tk.Button(box, text='恢复缩放', command=reset_zoom).pack(side='left', padx=8)
+            if appearance.get('code_button'):
+                row = tk.Frame(self)
+                row.pack(fill='x', padx=12, pady=(6, 0))
+                tk.Label(row, text='代码主题').pack(side='left', padx=6)
+                appearance['code_button'](row).pack(side='left')
+                tk.Label(row, text='即时生效，可在菜单中自定义底色').pack(side='left', padx=10)
         tk.Label(self, text='选择操作，输入快捷键后点“设定”；冲突会提示。', anchor='w').pack(fill='x', padx=12, pady=8)
         self.tree = ttk.Treeview(self, columns=('action', 'key'), show='headings', height=17)
         self.tree.heading('action', text='操作'); self.tree.heading('key', text='快捷键')

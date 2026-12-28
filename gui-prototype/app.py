@@ -27,6 +27,7 @@ from markdown_preview import markdown_segments, prepare_markdown, text_while_loa
 from readonly_text import install_readonly_selection
 from preview_registry import PreviewResult, builtin_registry
 from external_drag import register_external_drag
+import code_theme
 from code_highlight import LEXERS, prepare_highlight, apply_highlight
 from html_preview import render_html_preview
 from interactive_html import InteractiveHtmlHost
@@ -1267,6 +1268,8 @@ class App:
         self.session_warning_job = None
         self.session_error = None
         self.appearance_error = None
+        self.code_path = None
+        self.code_name, self.code_backgrounds = code_theme.DEFAULT, {}
         self.appearance_path = None
         self.theme_name = DEFAULT_THEME
         self.shortcuts = dict(DEFAULTS)
@@ -1284,6 +1287,12 @@ class App:
                 store.acquire()
                 session_data = store.load()
                 self.session_store = store
+                self.code_path = Path(session_path).with_name('code-theme.json')
+                try:
+                    self.code_name, self.code_backgrounds = code_theme.load(self.code_path)
+                except (OSError, ValueError) as exc:
+                    self.code_path = None
+                    self.appearance_error = f'代码主题记录无法读取，未覆盖：{exc}'
                 self.appearance_path = Path(session_path).with_name('appearance.json')
                 try:
                     self.theme_name = load_preference(self.appearance_path)
@@ -1397,6 +1406,9 @@ class App:
         self.preview_heading = PreviewHeading(self.preview_frame, self)
         self.preview_heading.pack(fill='x', padx=INSET, pady=(12, 8))
         self.preview_header_label = self.preview_heading.help
+        self.code_label = tk.StringVar(root, self.code_name + ' ▾')
+        self.code_palette = code_theme.resolve(self.code_name, self.code_backgrounds, self.palette)
+        self.code_picker = code_theme.button(self.preview_heading.title.master, self)
         preview_header = tk.Frame(self.preview_frame, bg=PANEL, height=1)
         preview_header.pack(fill='x', padx=INSET)
         self.html_preview_button = tk.Button(preview_header, text='显示源码 (Ctrl+Shift+H)', command=self.toggle_html, bg='#263b50', fg=FG, relief='flat')
@@ -1511,6 +1523,7 @@ class App:
     def open_settings(self, event=None):
         appearance = {'themes': tuple(THEMES), 'theme': self.theme_name,
                       'set_theme': lambda value: self.apply_theme(value, persist=True),
+                      'code_button': lambda parent: code_theme.button(parent, self),
                       'zoom_value': lambda: f'{self.zoom_controller.value}%',
                       'zoom_change': self.zoom_controller.change,
                       'zoom_reset': self.zoom_controller.reset}
@@ -2000,8 +2013,9 @@ class App:
                     self.render_markdown_incrementally(widget, segments,
                         lambda key=key, frame=frame: self.tabs.get(key) is not frame)
                     self.apply_workspace_colors(widget)
-                elif spans:
-                    apply_highlight(widget, spans, self.palette)
+                elif spans is not None:
+                    self.style_code(widget)
+                    apply_highlight(widget, spans, self.code_palette)
                 widget.config(state='disabled')
         while True:
             try:
@@ -2440,6 +2454,7 @@ class App:
 
     def set_preview(self, value, segments=None, spans=None, *, directory=False):
         self.cancel_html_source_render(self.preview)
+        self.style_code(self.preview, enabled=spans is not None)
         self.invalidate_markdown_render(self.preview)
         self.preview.config(state='normal'); self.preview.delete('1.0', 'end')
         self._preview_image = None
@@ -2466,7 +2481,7 @@ class App:
                 lambda: generation != self.preview_generation or not self.focus_mode)
             self.apply_workspace_colors(self.preview)
         elif spans:
-            apply_highlight(self.preview, spans, self.palette)
+            apply_highlight(self.preview, spans, self.code_palette)
         self.preview.config(state='disabled')
 
     def _refine_markdown(self, header, segments):
@@ -2553,7 +2568,7 @@ class App:
         if self.closed or generation != self.preview_generation or not self.focus_mode:
             return
         end = start+500
-        apply_highlight(self.preview, spans[start:end], self.palette, reset=start == 0)
+        apply_highlight(self.preview, spans[start:end], self.code_palette, reset=start == 0)
         if end < len(spans):
             self.preview_detail_job = self.root.after(5, self._apply_preview_colours, generation, spans, end)
 
@@ -2703,7 +2718,7 @@ class App:
                     return f'{int(line) + offset}.{col}'
                 return PreviewUpdate(value, spans=[(tag, shifted(start), shifted(end))
                                                     for tag, start, end in spans])
-        return PreviewUpdate(value, refine=highlight if suffix in LEXERS else None)
+        return PreviewUpdate(value, spans=[], refine=highlight) if suffix in LEXERS else PreviewUpdate(value)
 
     def dispose_tabular_preview(self):
         view = self._tabular_view
@@ -2770,10 +2785,48 @@ class App:
         for child in widget.winfo_children():
             self.apply_workspace_colors(child)
 
+    def style_code(self, widget, enabled=True):
+        p = self.code_palette if enabled else self.palette
+        widget.configure(background=p['field'], foreground=p['text'], insertbackground=p['text'],
+                         selectbackground=p['selected'], selectforeground=p['on_selected'],
+                         inactiveselectbackground=p['selected'])
+        if enabled:
+            for tag, color in p['syntax'].items():
+                widget.tag_configure('syntax_' + tag, foreground=color)
+            widget.tag_raise('sel')
+        if widget is self.preview:
+            if enabled and not self.code_picker.winfo_manager():
+                self.code_picker.pack(side='right', before=self.preview_heading.title, padx=5)
+            elif not enabled:
+                self.code_picker.pack_forget()
+
+    def apply_code_theme(self, name, *, background=None):
+        if name not in code_theme.NAMES:
+            raise ValueError('未知代码主题')
+        if background:
+            self.code_backgrounds[name] = background
+        elif background == '':
+            self.code_backgrounds.pop(name, None)
+        self.code_name = name
+        self.code_label.set(name + ' ▾')
+        self.code_palette = code_theme.resolve(name, self.code_backgrounds, self.palette)
+        for widget in [self.preview, *self._reading_text_widgets()]:
+            if getattr(widget, '_code_spans', None) is not None:
+                self.style_code(widget)
+        if self.code_path is None:
+            self.status.set('代码主题已切换，当前会话无法保存设置')
+            return
+        try:
+            code_theme.save(self.code_path, name, self.code_backgrounds)
+            self.status.set(f'代码主题已保存：{name}')
+        except OSError as exc:
+            self.status.set(f'代码主题已切换，保存失败：{exc}')
+
     def apply_theme(self, name, persist=False):
         if name not in THEMES:
             raise ValueError('未知配色')
         self.theme_name, self.palette = name, THEMES[name]
+        self.code_palette = code_theme.resolve(self.code_name, self.code_backgrounds, self.palette)
         self.root._workspace_palette = self.palette
         self.theme_var.set(name)
         configure_workspace_style(self.root, self.palette)
@@ -2793,8 +2846,8 @@ class App:
             if widget is None:
                 continue
             if getattr(widget, '_markdown_blocks', None) is None:
-                if getattr(widget, '_code_spans', None):
-                    apply_highlight(widget, widget._code_spans, self.palette)
+                if getattr(widget, '_code_spans', None) is not None:
+                    self.style_code(widget)
                 continue
             position = widget.yview()[0]
             self.invalidate_markdown_render(widget)
@@ -3314,7 +3367,11 @@ class App:
             self.open_html(path, key)
             return
         frame = tk.Frame(self.notebook, bg=PANEL)
-        tk.Label(frame, text=f'{path}   ·   只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
+        heading = tk.Frame(frame, bg=PANEL)
+        heading.pack(fill='x')
+        if path.suffix.casefold() in LEXERS:
+            code_theme.button(heading, self).pack(side='right', padx=8)
+        tk.Label(heading, text=f'{path}   ·   只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
         text = tk.Text(frame, wrap='none', bg='#111e2d', fg=FG, insertbackground=FG, relief='flat', font=('Consolas', 11))
         self.bind_reading_back(text)
         bar = ttk.Scrollbar(frame, orient='vertical', command=text.yview, style='File.Vertical.TScrollbar'); text.configure(yscrollcommand=bar.set); bar.pack(side='right', fill='y'); text.pack(fill='both', expand=True)
@@ -3328,7 +3385,7 @@ class App:
                 cancelled = lambda: self.closed or self.tabs.get(key) is not frame
                 content, encoding = read_preview(path)
                 if cancelled(): return
-                spans = prepare_highlight(path, content, cancelled=cancelled)
+                spans = prepare_highlight(path, content, cancelled=cancelled) if path.suffix.casefold() in LEXERS else None
                 if not cancelled(): self.reading_results.put((key, frame, text, content, None, spans))
             except Exception as exc:
                 self.reading_results.put((key, frame, text, f'无法阅读 {path.name}：{exc}', False, None))
@@ -3460,6 +3517,7 @@ class App:
         self.cancel_html_source_render(widget)
         self.invalidate_markdown_render(widget)
         widget._markdown_blocks = None; widget._code_spans = None
+        self.style_code(widget, enabled=state['mode'] == 'source')
         button = self.html_preview_button if widget is self.preview else getattr(widget, '_html_button', None)
         if state['mode'] == 'source':
             host = getattr(widget, '_html_host', None)
@@ -3545,7 +3603,7 @@ class App:
                 try: widget.insert('end', text[offset:end])
                 finally: widget.config(state='disabled')
             if not highlighted[0] and (end >= min(65536, len(text))):
-                apply_highlight(widget, spans, self.palette)
+                apply_highlight(widget, spans, self.code_palette)
                 highlighted[0] = True
             if end < len(text):
                 # Let first paint and pending navigation run even on busy
