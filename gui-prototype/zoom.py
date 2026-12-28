@@ -7,7 +7,7 @@ import tempfile
 import tkinter as tk
 from tkinter import font as tkfont, ttk
 from pathlib import Path
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
 MIN_ZOOM, MAX_ZOOM, STEP = 70, 200, 10
 
@@ -70,6 +70,16 @@ class ZoomController:
             try: self.value = load_zoom(self.path)
             except (ValueError, OSError) as exc:
                 self.error = str(exc); self.path = None
+        self._code_views = WeakSet()
+        self._code_save_job = None
+        self.code_value = 100
+        self.code_path = self.path.with_name('code-zoom.json') if self.path else None
+        if self.code_path:
+            try:
+                self.code_value = load_zoom(self.code_path)
+            except (OSError, ValueError) as exc:
+                self.error = str(exc)
+                self.code_path = None
         self._style_original = None
 
     def _font(self, spec, percent):
@@ -96,7 +106,10 @@ class ZoomController:
                 if item['font'] is None: item['font'] = spec
                 elif item['applied'] is not None and str(spec) != item['applied']:
                     item['font'] = spec  # caller reconfigured the original style
-                scaled = self._font(item['font'], self.value)
+                percent = self.value
+                if widget in self._code_views:
+                    percent = round(percent * self.code_value / 100)
+                scaled = self._font(item['font'], percent)
                 if str(spec) != str(scaled): widget.configure(font=scaled)
                 item['applied'] = str(scaled)
             if isinstance(widget, tk.Text):
@@ -203,9 +216,58 @@ class ZoomController:
     def reset(self):
         return self.set(100)
 
+    def code_view(self, widget, enabled):
+        # The preview Text is reused for Markdown, folders, images and source.
+        if enabled == (widget in self._code_views):
+            return
+        if enabled:
+            self._code_views.add(widget)
+        else:
+            self._code_views.discard(widget)
+        self._refresh_widget(widget)
+
+    def _save_code(self):
+        self._code_save_job = None
+        try:
+            save_zoom(self.code_path, self.code_value)
+        except OSError as exc:
+            self.notify(f'代码字号未保存：{exc}')
+
+    def set_code(self, value):
+        value = max(MIN_ZOOM, min(MAX_ZOOM, int(value)))
+        if value == self.code_value:
+            return
+        self.code_value = value
+        for widget in list(self._code_views):
+            if not widget.winfo_exists():
+                self._code_views.discard(widget)
+                continue
+            top = widget.index('@0,0')
+            self._refresh_widget(widget)
+            widget.yview(top)
+        self.notify(f'代码缩放 {value}%')
+        if self.code_path:
+            if self._code_save_job:
+                self.root.after_cancel(self._code_save_job)
+            self._code_save_job = self.root.after(300, self._save_code)
+
     def wheel(self, event):
         delta = getattr(event, 'delta', 0)
-        if delta: self.change(1 if delta > 0 else -1)
+        if not delta:
+            return 'break'
+        target = getattr(event, 'widget', None)
+        # Windows can deliver the wheel to the focused list under a different pointer.
+        if self._code_views and target is not None and hasattr(event, 'x_root'):
+            try:
+                hovered = self.root.winfo_containing(event.x_root, event.y_root)
+                if hovered is not None:
+                    target = hovered
+            except (tk.TclError, KeyError):
+                pass
+        if target in self._code_views:
+            self.set_code(self.code_value + (STEP if delta > 0 else -STEP))
+        else:
+            self.change(1 if delta > 0 else -1)
         return 'break'
 
     def install_mouse(self):
@@ -218,6 +280,9 @@ class ZoomController:
             self.root.bind_class(name, '<Control-MouseWheel>', self.wheel, add='+')
 
     def close(self):
+        if self._code_save_job:
+            self.root.after_cancel(self._code_save_job)
+            self._save_code()
         self._closed = True
         for job in (self._job, self._image_job, self._embedded_job):
             if job:

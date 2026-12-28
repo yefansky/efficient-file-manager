@@ -2786,6 +2786,8 @@ class App:
             self.apply_workspace_colors(child)
 
     def style_code(self, widget, enabled=True):
+        if hasattr(self, 'zoom_controller'):
+            self.zoom_controller.code_view(widget, enabled)
         p = self.code_palette if enabled else self.palette
         widget.configure(background=p['field'], foreground=p['text'], insertbackground=p['text'],
                          selectbackground=p['selected'], selectforeground=p['on_selected'],

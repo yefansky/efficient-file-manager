@@ -110,5 +110,11 @@ def button(parent, app):
         menu.add_command(label='恢复主题底色', state='normal' if app.code_name in app.code_backgrounds else 'disabled',
                          command=lambda: app.apply_code_theme(app.code_name, background=''))
 
+        zoom = app.zoom_controller
+        menu.add_separator()
+        menu.add_command(label=f'恢复代码字号（当前 {zoom.code_value}%）',
+                         state='normal' if zoom.code_value != 100 else 'disabled',
+                         command=lambda: zoom.set_code(100))
+
     menu.configure(postcommand=populate)
     return control
