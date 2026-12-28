@@ -291,8 +291,15 @@ def show_properties(path):
     if os.name != 'nt':
         raise ExternalToolError('文件属性入口仅支持 Windows')
     try:
-        os.startfile(str(path), 'properties')
-    except OSError as exc:
+        import ctypes
+        from ctypes import wintypes
+        # SHOP_FILEPATH uses the shell property sheet even for unassociated files.
+        show = ctypes.WinDLL('shell32').SHObjectProperties
+        show.argtypes = (wintypes.HWND, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR)
+        show.restype = wintypes.BOOL
+        if not show(None, 2, str(path.absolute()), None):
+            raise ExternalToolError(f'系统无法显示属性：{path}')
+    except (OSError, AttributeError) as exc:
         raise ExternalToolError(f'无法显示属性：{exc}') from exc
 
 
@@ -392,13 +399,18 @@ class ContextMenu:
             current = getattr(self.parent, '_shortcut_values', DEFAULTS)
             menu.add_command(label=display_shortcuts(label, current), command=callback,
                              state='normal' if enabled else 'disabled', **menu_art(menu, icon, enabled))
+        def add_copy_text(paths):
+            paths = tuple(paths)
+            for label, key in (('复制名称', 'copy_names'), ('复制绝对路径', 'copy_paths')):
+                add(label, lambda k=key: self._callback(k, paths),
+                    bool(paths) and key in self.callbacks, icon='copy')
+
         if frozen is not None and not multi:
             if not background:
                 action = 'enter' if directory else 'open'
                 add('打开 / 进入  Enter', lambda: self._callback(action, frozen), action in self.callbacks, icon='open')
                 add('重命名  F2', lambda: self._callback('rename', frozen), 'rename' in self.callbacks, icon='open')
-                add('复制名称', lambda: self._callback('copy_names', names or (frozen,)),
-                    'copy_names' in self.callbacks, icon='copy')
+                add_copy_text(names or (frozen,))
                 add('复制到另一侧  F5', lambda: self._callback('copy', frozen), 'copy' in self.callbacks, icon='copy')
                 add('剪切迁移到另一侧  F6', lambda: self._callback('move', frozen), 'move' in self.callbacks, icon='move')
                 if not directory:
@@ -407,8 +419,7 @@ class ContextMenu:
                 else:
                     add('在此文件夹打开控制台', lambda: self._notice(lambda: open_console(frozen)), icon='console')
             else:
-                add('复制名称', lambda: self._callback('copy_names', names or (frozen,)),
-                    'copy_names' in self.callbacks, icon='copy')
+                add_copy_text(names or (frozen,))
                 if directory:
                     add('在此文件夹打开控制台', lambda: self._notice(lambda: open_console(frozen)), icon='console')
             menu.add_separator()
@@ -461,8 +472,8 @@ class ContextMenu:
             add('在资源管理器中定位', lambda: self._notice(lambda: reveal_in_explorer(frozen)), icon='search')
             add('属性', lambda: self._notice(lambda: show_properties(frozen)), icon='info')
             menu.add_separator()
-        if multi and 'copy_names' in self.callbacks and not background:
-            add('复制名称', lambda: self._callback('copy_names', names or ()), bool(names), icon='copy')
+        if multi and not background and ('copy_names' in self.callbacks or 'copy_paths' in self.callbacks):
+            add_copy_text(names or ())
         clipboard_actions = (('粘贴  Ctrl+V', 'paste_files', 'paste'),)
         if not background and (frozen is not None or multi):
             clipboard_actions = (('剪切  Ctrl+X', 'cut_files', 'cut'),

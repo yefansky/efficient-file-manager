@@ -3053,6 +3053,7 @@ class App:
             'comparison_changed': lambda path: self.comparison_status.set(f'比较第一项：{path}' if path else ''),
             'paste_files': lambda: self.daily_file_action(pane, 'paste', (), current_dir),
             'manage_open_here': self.manage_open_here,
+            'copy_paths': self.copy_entry_paths,
         }
         if current_dir is not None:
             callbacks['copy_names'] = lambda selected: self.copy_entry_names(selected or (current_dir,))
@@ -3072,6 +3073,18 @@ class App:
             menu.show(*args, multi=True, **kwargs)
         else:
             menu.show(*args, **kwargs)
+
+    def copy_entry_paths(self, paths):
+        if not paths:
+            return
+        try:
+            text = '\n'.join(str(Path(path).absolute()) for path in paths)
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+        except (OSError, tk.TclError) as exc:
+            messagebox.showerror('复制绝对路径', str(exc), parent=self.root)
+            return
+        self.status.set('已复制绝对路径')
 
     def copy_entry_names(self, paths):
         try:
@@ -3287,7 +3300,7 @@ class App:
             return
         if path.suffix.casefold() == '.tab':
             frame = tk.Frame(self.notebook, bg=PANEL)
-            tk.Label(frame, text=f'{path}   ·   GBK 表格 · 只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
+            tk.Label(frame, text=f'{path}   ·   表格 · 只读', bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', padx=8, pady=5)
             view = TabularPreview(frame, path)
             view.pack(fill='both', expand=True, padx=8, pady=5)
             self.bind_reading_back(view.first); self.bind_reading_back(view.rest)

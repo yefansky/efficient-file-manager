@@ -70,9 +70,14 @@ def read_preview(path):
         raise ValueError('文件超过 2 MiB，原型暂不读取')
     if b'\x00' in data and not data.startswith((b'\xff\xfe', b'\xfe\xff')):
         raise ValueError('可能是二进制文件，无法预览')
-    for encoding in ('utf-8-sig', 'utf-16' if data.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8'):
+    if data.startswith((b'\xff\xfe', b'\xfe\xff')):
+        return data.decode('utf-16'), 'utf-16'
+    # Some legacy exporters prefix GBK payloads with a UTF-8 signature.
+    payload = data.removeprefix(b'\xef\xbb\xbf')
+    for encoding in ('utf-8', 'gbk'):
         try:
-            return data.decode(encoding), encoding
+            text = payload.decode(encoding)
         except UnicodeDecodeError:
             continue
-    raise ValueError('无法按 UTF-8 或带 BOM 的 UTF-16 解码；原文件未修改')
+        return text, encoding + (' + BOM' if payload != data else '')
+    raise ValueError('无法按 UTF-8、GBK 或带 BOM 的 UTF-16 解码；原文件未修改')

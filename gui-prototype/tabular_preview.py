@@ -1,4 +1,4 @@
-"""GBK TAB tables: background offset index, bounded viewport, frozen header/ID."""
+"""UTF-8 / GBK TAB tables: background offset index, bounded viewport, frozen header/ID."""
 from __future__ import annotations
 
 from array import array
@@ -30,30 +30,49 @@ def _line(stream):
     return raw
 
 
-def _decode(raw, row):
+class _InvalidEncoding(TabularError):
+    pass
+
+
+def _decode(raw, row, encoding):
+    if row == 1:
+        raw = raw.removeprefix(b'\xef\xbb\xbf')
+    if b'\x00' in raw:
+        raise TabularError(f'第 {row} 行包含二进制数据')
     try:
-        return raw.rstrip(b'\r\n').decode('gbk', errors='strict')
+        return raw.rstrip(b'\r\n').decode(encoding, errors='strict')
     except UnicodeDecodeError as exc:
-        raise TabularError(f'第 {row} 行不是有效 GBK 编码') from exc
+        raise _InvalidEncoding(f'第 {row} 行解码失败，文件须统一使用 UTF-8 或 GBK') from exc
 
 
 def build_index(path, cancelled=lambda: False, on_first_page=None):
     """Read-only O(rows) scan; offsets live in a compact bounded array."""
     path = Path(path)
     before = path.stat()
+    # Retry the entire index, never guess independently for each line.
+    try:
+        return _scan(path, before, 'utf-8', cancelled, on_first_page)
+    except _InvalidEncoding:
+        pass
+    if not cancelled():
+        return _scan(path, before, 'gbk', cancelled, on_first_page)
+
+
+def _scan(path, before, encoding, cancelled, on_first_page):
+    signature = (before.st_size, before.st_mtime_ns, encoding)
     offsets = array('Q')
     last_yield = time.perf_counter()
     with path.open('rb') as stream:
         header = _line(stream)
         if not header: raise TabularError('文件为空，没有表头')
-        columns = _decode(header, 1).split('\t')
+        columns = _decode(header, 1, encoding).split('\t')
         max_columns = len(columns)
         if max_columns > 4096: raise TabularError('列数超过 4096，无法预览')
         while not cancelled():
             offset = stream.tell()
             raw = _line(stream)
             if not raw: break
-            content = _decode(raw, len(offsets) + 2)
+            content = _decode(raw, len(offsets) + 2, encoding)
             max_columns = max(max_columns, content.count('\t') + 1)
             if max_columns > 4096: raise TabularError('列数超过 4096，无法预览')
             offsets.append(offset)
@@ -63,11 +82,10 @@ def build_index(path, cancelled=lambda: False, on_first_page=None):
             if len(offsets) > MAX_ROWS: raise TabularError(f'数据行超过 {MAX_ROWS}，无法完整建立索引')
             if len(offsets) == VISIBLE_ROWS and on_first_page is not None:
                 first_columns = columns + [f'未命名列 {index + 1}' for index in range(len(columns), max_columns)]
-                on_first_page(first_columns, array('Q', offsets), (before.st_size, before.st_mtime_ns))
+                on_first_page(first_columns, array('Q', offsets), signature)
     if cancelled(): return None
     after = path.stat()
-    signature = (before.st_size, before.st_mtime_ns)
-    if signature != (after.st_size, after.st_mtime_ns): raise TabularError('文件在读取时发生变化，请刷新')
+    if signature[:2] != (after.st_size, after.st_mtime_ns): raise TabularError('文件在读取时发生变化，请刷新')
     columns.extend(f'未命名列 {index + 1}' for index in range(len(columns), max_columns))
     return columns, offsets, signature
 
@@ -77,21 +95,21 @@ def filter_rows(path, offsets, query, signature, cancelled=lambda: False):
     matched = array('I')
     needle = query.casefold()
     stat = Path(path).stat()
-    if (stat.st_size, stat.st_mtime_ns) != signature: raise TabularError('文件已变化，请刷新')
+    if (stat.st_size, stat.st_mtime_ns) != signature[:2]: raise TabularError('文件已变化，请刷新')
     with Path(path).open('rb') as stream:
         _line(stream)
         for index in range(len(offsets)):
             if cancelled(): return None
-            line = _decode(_line(stream), index + 2)
+            line = _decode(_line(stream), index + 2, signature[2])
             if needle in line.casefold(): matched.append(index)
     stat = Path(path).stat()
-    if (stat.st_size, stat.st_mtime_ns) != signature: raise TabularError('文件在筛选时发生变化，请刷新')
+    if (stat.st_size, stat.st_mtime_ns) != signature[:2]: raise TabularError('文件在筛选时发生变化，请刷新')
     return matched
 
 
 def read_window(path, offsets, indices, start, count, signature, cancelled=lambda: False):
     stat = Path(path).stat()
-    if (stat.st_size, stat.st_mtime_ns) != signature: raise TabularError('文件已变化，请刷新')
+    if (stat.st_size, stat.st_mtime_ns) != signature[:2]: raise TabularError('文件已变化，请刷新')
     result, total, clipped = [], 0, False
     with Path(path).open('rb') as stream:
         for visible_index in range(start, min(start + count, len(indices) if indices is not None else len(offsets))):
@@ -99,7 +117,7 @@ def read_window(path, offsets, indices, start, count, signature, cancelled=lambd
             row_index = indices[visible_index] if indices is not None else visible_index
             stream.seek(offsets[row_index])
             raw = _line(stream); total += len(raw)
-            cells = _decode(raw, row_index + 2).split('\t')
+            cells = _decode(raw, row_index + 2, signature[2]).split('\t')
             clipped |= any(len(cell) > MAX_CELL_DISPLAY for cell in cells)
             result.append([cell[:MAX_CELL_DISPLAY] + ('…' if len(cell) > MAX_CELL_DISPLAY else '') for cell in cells])
             if total >= MAX_VIEW_BYTES: break
@@ -296,7 +314,7 @@ class TabularPreview(tk.Frame):
         hint = ' · 长单元格仅显示前 4096 字符' if clipped else ''
         if len(rows) < min(VISIBLE_ROWS, max(0, count-self.row_start)): hint += ' · 本屏内容较大，向下滚动查看更多'
         prefix = f'已索引至少 {len(self.offsets)} 行，正在索引…' if self.indexing else f'共 {len(self.offsets)} 行，匹配 {count} 行'
-        self.status.set(f'{prefix} · 载入 {self.row_start + 1 if count else 0}–{min(count, self.row_start + len(rows))} · {len(self.columns)} 列 · GBK{hint}')
+        self.status.set(f'{prefix} · 载入 {self.row_start + 1 if count else 0}–{min(count, self.row_start + len(rows))} · {len(self.columns)} 列 · {self.signature[2].upper()}{hint}')
 
     def _page_step(self):
         # A Treeview may show fewer than the 80 cached rows. Page keys must

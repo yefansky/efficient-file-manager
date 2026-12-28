@@ -190,8 +190,7 @@ def looks_binary(sample):
 
 
 def decode_text(data):
-    if data.startswith(b'\xef\xbb\xbf'):
-        return data.decode('utf-8-sig'), 'utf-8'
+    data = data.removeprefix(b'\xef\xbb\xbf')
     for encoding in ('utf-8', 'gb18030'):
         try:
             text = data.decode(encoding)
