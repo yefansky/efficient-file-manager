@@ -1426,7 +1426,21 @@ class App:
         startup_errors = [pane.path_error for pane in (self.left, self.right) if pane.path_error]
         if startup_errors:
             self.status.set('；'.join(startup_errors))
-        self.left.pack(side='left', fill='both', expand=True, padx=(0, 6)); self.right.pack(side='left', fill='both', expand=True, padx=(6, 0))
+        self._split_ratios = {False: .5, True: .5}
+        self._split_offset = None
+        self.divider = tk.Canvas(self.panels, width=12, height=1, bg=BG,
+                                 highlightthickness=0, cursor='sb_h_double_arrow', takefocus=False)
+        self.divider.bind('<Configure>', self._paint_divider)
+        self.divider.bind('<Enter>', lambda e: self._paint_divider(hover=True))
+        self.divider.bind('<Leave>', self._paint_divider)
+        self.divider.bind('<ButtonPress-1>', self._begin_split)
+        self.divider.bind('<B1-Motion>', self._drag_split)
+        self.divider.bind('<ButtonRelease-1>', self._end_split)
+        self.divider.bind('<Double-Button-1>', self._reset_split)
+        self.panels.bind('<Configure>', self._size_split, add='+')
+        self.left.pack(side='left', fill='both')
+        self.divider.pack(side='left', fill='y')
+        self.right.pack(side='left', fill='both', expand=True)
         self.preview_frame = tk.Frame(self.panels, bg=PANEL, width=1, height=1)
         self.preview_frame.pack_propagate(False)
         self._tabular_view = None
@@ -2213,6 +2227,46 @@ class App:
             return 'break'
         return self.toggle_focus_mode()
 
+    def _paint_divider(self, event=None, *, hover=False):
+        bar = self.divider
+        x, mid = bar.winfo_width() // 2, bar.winfo_height() // 2
+        hot = hover or self._split_offset is not None
+        bar.delete('all')
+        bar.create_line(x, 0, x, mid * 2, fill=self.palette['accent' if hot else 'border'],
+                        width=2 if hot else 1)
+        bar.create_line(x, mid - 18, x, mid + 18, fill=self.palette['accent'], width=4, capstyle='round')
+
+    def _size_split(self, event=None):
+        # Only the first pane requests a width. The second takes all remaining space.
+        available = self.panels.winfo_width() - self.divider.winfo_reqwidth()
+        if available < 2: return
+        minimum = min(180, available // 2)
+        width = round(available * self._split_ratios[self.focus_mode])
+        first = self.active if self.focus_mode else self.left
+        first.configure(width=max(minimum, min(available - minimum, width)))
+
+    def _begin_split(self, event):
+        self._split_offset = event.x
+        self._paint_divider()
+
+    def _drag_split(self, event):
+        if self._split_offset is None: return
+        available = self.panels.winfo_width() - self.divider.winfo_reqwidth()
+        if available <= 360: return
+        x = event.x_root - self.panels.winfo_rootx() - self._split_offset
+        self._split_ratios[self.focus_mode] = max(180, min(available - 180, x)) / available
+        self._size_split()
+
+    def _end_split(self, event):
+        self._drag_split(event)
+        self._split_offset = None
+        self._paint_divider()
+
+    def _reset_split(self, event):
+        self._split_offset = None
+        self._split_ratios[self.focus_mode] = .5
+        self._size_split()
+
     def toggle_focus_mode(self):
         if self.reading.winfo_ismapped():
             self.reading.pack_forget(); self.panels.pack(fill='both', expand=True)
@@ -2220,9 +2274,9 @@ class App:
         if self.focus_mode:
             other = self.right if self.active is self.left else self.left
             other.pack_forget()
-            if self.active is self.right:
-                self.right.pack_configure(padx=(0, 6))
-            self.preview_frame.pack(side='left', fill='both', expand=True, padx=(6, 0))
+            self.active.pack_configure(before=self.divider, expand=False)
+            self.preview_frame.pack(side='left', fill='both', expand=True)
+            self._size_split()
             self.update_preview(self.active)
         else:
             self.preview_generation += 1
@@ -2231,11 +2285,10 @@ class App:
             self.dispose_tabular_preview()
             self.dispose_html(self.preview)
             self.preview_frame.pack_forget()
-            if self.active is self.right:
-                self.right.pack_configure(padx=(6, 0))
-                self.left.pack(side='left', fill='both', expand=True, padx=(0, 6), before=self.right)
-            else:
-                self.right.pack(side='left', fill='both', expand=True, padx=(6, 0))
+            self.left.pack(side='left', fill='both', expand=False, before=self.divider)
+            self.right.configure(width=1)
+            self.right.pack(side='left', fill='both', expand=True, after=self.divider)
+            self._size_split()
         self._sync_layout_labels()
         self.active.list.focus_set()
         return 'break'
@@ -2867,6 +2920,7 @@ class App:
         self.root.option_add('*TCombobox*Listbox.selectBackground', self.palette['selected'])
         self.root.option_add('*TCombobox*Listbox.selectForeground', self.palette['on_selected'])
         self.apply_workspace_colors(self.root)
+        self._paint_divider()
         style_tools(self)
         if hasattr(self, 'zoom_controller'): self.zoom_controller.refresh()
         for pane in (getattr(self, 'left', None), getattr(self, 'right', None)):
@@ -3295,8 +3349,9 @@ class App:
         other = self.right if self.active is self.left else self.left
         if self.focus_mode:
             self.active.pack_forget()
-            other.pack(side='left', fill='both', expand=True, padx=(0, 6), before=self.preview_frame)
+            other.pack(side='left', fill='both', expand=False, before=self.divider)
         self.set_active(other)
+        if self.focus_mode: self._size_split()
         other.list.focus_set()
         if self.focus_mode: self.update_preview(other)
         return 'break'
