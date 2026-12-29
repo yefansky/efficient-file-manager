@@ -193,17 +193,58 @@ class ContextMenuTests(unittest.TestCase):
     def test_reveal_uses_single_object_argument(self):
         capture = Mock(); reveal_in_explorer(self.left, popen=capture)
         capture.assert_called_once_with(['explorer.exe', '/select,' + str(self.left)], shell=False)
-    def test_external_open_uses_shell_verbs_and_exact_path(self):
-        launch = Mock()
-        open_external(self.right, startfile=launch)
-        launch.assert_called_once_with(str(self.right), 'open')
-        launch.reset_mock()
-        open_external(self.right, choose_application=True, startfile=launch)
-        launch.assert_called_once_with(str(self.right), 'openas')
-        with self.assertRaises(ExternalToolError): open_external(self.folder, startfile=launch)
-        with self.assertRaises(ExternalToolError): open_external(self.root/'不存在.txt', startfile=launch)
-        launch.side_effect = OSError('association error')
-        with self.assertRaises(ExternalToolError): open_external(self.left, startfile=launch)
+    def test_external_picker_bypasses_shell_verbs(self):
+        with patch('context_menu._open_with') as picker, patch('context_menu.subprocess.run') as run:
+            open_external(self.right, choose_application=True)
+            picker.assert_called_once_with(self.right)
+            run.assert_not_called()
+            with self.assertRaises(ExternalToolError): open_external(self.folder)
+            with self.assertRaises(ExternalToolError): open_external(self.root/'不存在.txt')
+            picker.side_effect = OSError('dialog failed')
+            with self.assertRaises(ExternalToolError): open_external(self.left, choose_application=True)
+
+    def test_native_picker_cancel_and_failure(self):
+        with patch('ctypes.windll.shell32.SHOpenWithDialog') as dialog, \
+             patch('tkinter.filedialog.askopenfilename') as browse, \
+             patch('context_menu.subprocess.Popen') as launch:
+            dialog.return_value = -2147023673  # HRESULT_FROM_WIN32(ERROR_CANCELLED)
+            open_external(self.right, choose_application=True)
+            browse.assert_not_called()
+            info = dialog.call_args.args[1]._obj
+            self.assertEqual((info.file, info.flags), (str(self.right), 4))
+            dialog.return_value = -2147467259
+            browse.return_value = ''
+            open_external(self.right, choose_application=True)
+            launch.assert_not_called()
+            browse.return_value = str(self.exe)
+            open_external(self.right, choose_application=True)
+            launch.assert_called_once_with([str(self.exe), str(self.right)], shell=False)
+
+    def test_webpage_browser_and_explicit_choice(self):
+        with patch('context_menu._has_file_choice', return_value=False) as choice, \
+             patch('context_menu._default_browser', return_value='browser.exe') as browser, \
+             patch('context_menu.subprocess.run') as run, patch('context_menu.subprocess.Popen') as launch:
+            for ext in ('.HTML', '.htm'):
+                page = self.root / ('中文 & # 100%' + ext)
+                page.touch()
+                open_external(page)
+                launch.assert_called_once_with(['browser.exe', page.as_uri()], shell=False)
+                launch.reset_mock()
+            run.assert_not_called()
+            choice.return_value = True
+            run.return_value.returncode = 0
+            open_external(page)
+            launch.assert_not_called()
+            run.return_value.returncode = 1155
+            open_external(page)
+            launch.assert_called_once_with(['browser.exe', page.as_uri()], shell=False)
+            browser.return_value = None
+            choice.return_value = False
+            run.return_value.returncode = 0
+            run.reset_mock()
+            open_external(page)
+            run.assert_called_once()
+
     def test_external_open_runs_shell_in_fresh_process(self):
         from types import SimpleNamespace
         with patch('context_menu.os.name', 'nt'), patch('context_menu.subprocess.run', return_value=SimpleNamespace(returncode=0, stderr=b'')) as run:
@@ -222,7 +263,9 @@ class ContextMenuTests(unittest.TestCase):
             resolve.assert_called_once_with(self.right)
             launch.assert_called_once_with(['C:/app.exe', str(self.right)], shell=False)
             resolve.reset_mock(); launch.reset_mock()
-            with self.assertRaises(ExternalToolError): open_external(self.right, choose_application=True)
+            with patch('context_menu._open_with') as picker:
+                open_external(self.right, choose_application=True)
+                picker.assert_called_once_with(self.right)
             resolve.assert_not_called(); launch.assert_not_called()
         with patch('context_menu.os.name', 'nt'), patch('context_menu.subprocess.run', return_value=SimpleNamespace(returncode=5, stderr=b'')), patch('context_menu._association_argv') as resolve:
             with self.assertRaisesRegex(ExternalToolError, '错误码 5'): open_external(self.right)

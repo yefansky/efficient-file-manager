@@ -236,29 +236,98 @@ def _validated_association_args(args, path):
     return [args[0], str(path)]
 
 
-def open_external(path, *, choose_application=False, startfile=None):
-    """Use the Windows shell's file association or its Open With dialog.
+def _open_with(path):
+    """Show Windows Open With, letting the Shell execute the selected app."""
+    import ctypes
+    from ctypes import wintypes
 
-    The path is passed directly to ShellExecute through os.startfile, never
-    interpolated into a command line; Unicode and shell metacharacters remain
-    part of the filename.
-    """
+    class OpenAsInfo(ctypes.Structure):
+        _fields_ = [('file', wintypes.LPCWSTR), ('class_name', wintypes.LPCWSTR),
+                    ('flags', wintypes.DWORD)]
+
+    dialog = ctypes.windll.shell32.SHOpenWithDialog
+    dialog.argtypes = [wintypes.HWND, ctypes.POINTER(OpenAsInfo)]
+    dialog.restype = ctypes.c_long
+    info = OpenAsInfo(str(path), None, 4)  # OAIF_EXEC, no forced registration
+    active = ctypes.windll.user32.GetActiveWindow
+    active.restype = wintypes.HWND
+    ole = ctypes.windll.ole32
+    initialized = ole.CoInitialize(None)
+    try:
+        hr = dialog(active(), ctypes.byref(info))
+    finally:
+        if initialized >= 0:
+            ole.CoUninitialize()
+    if hr < 0 and (hr & 0xffffffff) != 0x800704C7:  # user cancelled
+        return _choose_executable(path)
+
+
+def _choose_executable(path):
+    from tkinter import filedialog
+    selected = filedialog.askopenfilename(title='选择打开文件的应用程序',
+                                          filetypes=[('应用程序', '*.exe')])
+    if selected:
+        exe = Path(selected)
+        if not exe.is_absolute() or exe.suffix.lower() != '.exe' or not exe.is_file():
+            raise ExternalToolError('请选择有效的应用程序 (.exe)。')
+        return subprocess.Popen([str(exe), str(path.absolute())], shell=False)
+
+
+def _has_file_choice(extension):
+    import winreg
+    key = r'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts'
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key + '\\' + extension + r'\UserChoice') as choice:
+            return bool(winreg.QueryValueEx(choice, 'ProgId')[0])
+    except OSError:
+        return False
+
+
+def _default_browser():
+    """Resolve the HTTPS handler without parsing or running registry commands."""
+    import ctypes
+    from ctypes import wintypes
+    query = ctypes.windll.shlwapi.AssocQueryStringW
+    query.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
+                      wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    query.restype = ctypes.c_long
+    buf = ctypes.create_unicode_buffer(32768)
+    size = wintypes.DWORD(len(buf))
+    # ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE
+    if query(0x1000, 2, 'https', 'open', buf, ctypes.byref(size)) == 0:
+        exe = Path(buf.value)
+        if exe.is_absolute() and exe.suffix.lower() == '.exe' and exe.is_file():
+            return str(exe)
+    return None
+
+
+def open_external(path, *, choose_application=False):
+    """Keep paths as individual arguments, including Unicode and shell characters."""
     path = _existing(path)
     if not path.is_file():
         raise ExternalToolError('外部程序打开只支持文件')
-    if os.name != 'nt' and startfile is None:
+    if os.name != 'nt':
         raise ExternalToolError('外部程序打开仅支持 Windows')
-    verb = 'openas' if choose_application else 'open'
     try:
-        if startfile is not None:
-            return startfile(str(path), verb)
+        if choose_application:
+            return _open_with(path)
+        extension = path.suffix.lower()
+        webpage = extension in ('.htm', '.html')
+        if webpage and not _has_file_choice(extension):
+            browser = _default_browser()
+            if browser:
+                return subprocess.Popen([browser, path.absolute().as_uri()], shell=False)
         # A fresh process asks the Shell for the current per-user association;
         # do not parse registry commands or embed the filename in Python code.
         result = subprocess.run(
-            [sys.executable, '-c', 'import os,sys\ntry: os.startfile(sys.argv[1], sys.argv[2])\nexcept OSError as e: sys.exit(e.winerror or 1)', str(path), verb],
+            [sys.executable, '-c', 'import os,sys\ntry: os.startfile(sys.argv[1], sys.argv[2])\nexcept OSError as e: sys.exit(e.winerror or 1)', str(path), 'open'],
             shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=15, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        if result.returncode == 1155 and not choose_application:
+        if result.returncode == 1155:
+            if webpage:
+                browser = _default_browser()
+                if browser:
+                    return subprocess.Popen([browser, path.absolute().as_uri()], shell=False)
             return subprocess.Popen(_association_argv(path), shell=False)
         if result.returncode:
             raise ExternalToolError(f'系统无法打开该文件（错误码 {result.returncode}）。请检查默认应用或使用“选择外部程序打开”。')
