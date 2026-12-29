@@ -68,6 +68,24 @@ class InteractiveHtmlQA(unittest.TestCase):
         pump(self.root, lambda: bool(values))
         return values[0]
 
+    def test_offline_module_wasm_and_webgl(self):
+        (self.folder / 'render.mjs').write_text('export const value = 42;', encoding='utf8')
+        (self.folder / 'empty.wasm').write_bytes(bytes.fromhex('0061736d01000000'))
+        self.evaluate("""void (async () => {
+            try {
+                const mod = await import(new URL('./render.mjs', location.href).href);
+                await WebAssembly.instantiateStreaming(fetch('./empty.wasm'));
+                const gl = document.createElement('canvas').getContext('webgl2');
+                gl.clearColor(1, 0, 0, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                const rgba = new Uint8Array(4);
+                gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+                window.renderResult = [mod.value, crossOriginIsolated, ...rgba].join(',');
+            } catch (err) { window.renderResult = String(err); }
+        })()""")
+        pump(self.root, lambda: self.evaluate('typeof window.renderResult === "string"'))
+        self.assertEqual(self.evaluate('window.renderResult'), '42,true,255,0,0,255')
+
     def test_real_document_script_button_input_and_relative_css(self):
         self.assertTrue(self.host.child_hwnd)
         self.assertEqual(self.evaluate("getComputedStyle(document.querySelector('#result')).color"), 'rgb(12, 34, 56)')

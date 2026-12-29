@@ -13,6 +13,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from pathlib import Path
 from core import MAX_PREVIEW_BYTES, locate, read_preview
+from large_markdown import fast_tables, MARKDOWN_BYTES
 from yazi_service import YaziDirectoryService
 from file_operations import plan_operation, execute_operation, OperationError, CrossVolumeMoveResult
 from windows_file_actions import write_clipboard, read_clipboard, clear_if_unchanged, perform, ShellOperationError
@@ -2709,10 +2710,13 @@ class App:
         if suffix in ('.html', '.htm'):
             self.prepare_html(None, generation, item.path, html_initial_source(item.path), cancelled)
             return
-        text, encoding = read_preview(item.path)
+        markdown = suffix in ('.md', '.markdown')
+        text, encoding = read_preview(item.path, limit=MARKDOWN_BYTES) if markdown else read_preview(item.path)
         if cancelled(): return
         header = f'{item.path}  ·  {encoding}  ·  只读\n\n'
-        if suffix in ('.md', '.markdown'):
+        if markdown:
+            quick = fast_tables(text, cancelled)
+            if quick is not None: return PreviewUpdate(header, quick)
             if len(text) > MAX_MARKDOWN_CHARS:
                 notice = f'[文档超过富渲染长度上限 {MAX_MARKDOWN_CHARS} 字符，显示完整原文]\n\n'
                 return PreviewUpdate(header, markdown_plain_fallback(text, notice))
@@ -3424,6 +3428,8 @@ class App:
         if source is None:
             # Avoid tokenizing large inline scripts before starting the browser.
             source, spans = large_html_prefix(path), []
+        elif len(source) > 65536:
+            spans = []
         else:
             spans = prepare_highlight(path, source, cancelled=cancelled)
         if cancelled(): return
@@ -3748,9 +3754,13 @@ class App:
         self.show_reading()
         def work():
             try:
-                source, encoding = read_preview(path)
+                source, encoding = read_preview(path, limit=MARKDOWN_BYTES)
                 cancelled = lambda: self.closed or self.tabs.get(key) is not frame
                 if cancelled(): return
+                quick = fast_tables(source, cancelled)
+                if quick is not None:
+                    if not cancelled(): self.reading_results.put((key, frame, widget, '', quick, None))
+                    return
                 notice = '[文档较长或格式复杂，为保持流畅显示完整原文；富内容未渲染]\n\n'
                 if len(source) > MAX_MARKDOWN_CHARS:
                     self.reading_results.put((key, frame, widget, '', markdown_plain_fallback(source, notice), None)); return

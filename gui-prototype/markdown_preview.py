@@ -394,6 +394,9 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
             tag = link_tag(block.get('link_tags', ()))
             if tag: widget.tag_add(tag, start, 'end-1c')
             if block.get('block'): widget.insert('end', '\n')
+        elif isinstance(block, dict) and block['kind'] == 'fast_table':
+            from large_markdown import insert_fast_table
+            widget._rich_windows.append(insert_fast_table(widget, block, content_width))
         elif isinstance(block, dict) and block['kind'] == 'table':
             try: widget._rich_windows.append(insert_table(widget, block['rows'], max_width=content_width, palette=p,
                                                           formatting=block.get('cells'), alignments=block.get('alignments'),

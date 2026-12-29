@@ -307,7 +307,7 @@ def _worker(parent_hwnd, document, allow_network, testing):
     import mimetypes
     import secrets
     from urllib.parse import unquote, urlsplit
-    from PySide6.QtCore import QObject, QTimer, QUrl, Signal
+    from PySide6.QtCore import QObject, QTimer, QUrl, Signal, Qt
     from PySide6.QtGui import QWindow
     from PySide6.QtWidgets import QApplication
     from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineUrlRequestInterceptor, QWebEngineScript
@@ -354,7 +354,10 @@ def _worker(parent_hwnd, document, allow_network, testing):
                 with _open_verified_resource(path) as stream:
                     size = os.fstat(stream.fileno()).st_size
                     if size > MAX_LOCAL_RESOURCE_BYTES: raise ValueError()
-                    mime = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+                    mime = {'.js': 'text/javascript', '.mjs': 'text/javascript',
+                            '.wasm': 'application/wasm', '.css': 'text/css',
+                            '.json': 'application/json'}.get(path.suffix.lower())
+                    if not mime: mime = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
                     if mime == 'text/html':
                         # Infer UTF only from a small sample, then rewind.
                         sample = stream.read(min(size, 4096)); stream.seek(0)
@@ -363,6 +366,9 @@ def _worker(parent_hwnd, document, allow_network, testing):
                             try: sample.decode('utf-8-sig', errors='strict'); mime += '; charset=utf-8'
                             except UnicodeDecodeError: pass
                     self.send_response(200)
+                    if not allow_network:
+                        self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
+                        self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
                     self.send_header('Content-Type', mime)
                     self.send_header('X-Content-Type-Options', 'nosniff')
                     self.send_header('Cache-Control', 'no-store')
@@ -404,9 +410,35 @@ def _worker(parent_hwnd, document, allow_network, testing):
     profile = QWebEngineProfile(app)  # off-the-record; no persistent Chromium profile
     interceptor = Interceptor(profile); profile.setUrlRequestInterceptor(interceptor)
     profile.downloadRequested.connect(lambda item: item.cancel())
-    view = QWebEngineView(); view.setAttribute(__import__('PySide6').QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+    view = QWebEngineView(); view.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
     page = Page(profile, view); view.setPage(page)
     page.featurePermissionRequested.connect(lambda origin, feature: page.setFeaturePermission(origin, feature, QWebEnginePage.PermissionPolicy.PermissionDeniedByUser))
+    from PySide6.QtWebEngineCore import QWebEngineFileSystemAccessRequest as Access
+    from PySide6.QtWidgets import QMessageBox
+
+    def request_access(request):
+        origin = request.origin()
+        if (origin.scheme() != 'http' or origin.host() != '127.0.0.1' or origin.port() != port
+                or request.accessFlags() != Access.AccessFlag.Read):
+            request.reject()
+            return
+        target = request.filePath().toLocalFile()
+        if not target:
+            request.reject()
+            return
+        prompt = QMessageBox(view)
+        prompt.setWindowTitle('本地网页读取权限')
+        prompt.setTextFormat(Qt.TextFormat.PlainText)
+        network = '联网已开启，页面可能上传数据。' if allow_network else '当前为离线预览。'
+        prompt.setText(f'允许 {source.name} 只读访问以下位置及其内容？\n{target}\n{network}仅允许可信页面。')
+        prompt.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        prompt.setDefaultButton(QMessageBox.StandardButton.No)
+        if prompt.exec() == QMessageBox.StandardButton.Yes:
+            request.accept()
+        else:
+            request.reject()
+
+    page.fileSystemAccessRequested.connect(request_access)
     hwnd = int(view.winId())
     foreign_parent = QWindow.fromWinId(parent_hwnd)
     if foreign_parent is None: raise RuntimeError('无法创建预览窗口容器')
@@ -418,7 +450,8 @@ def _worker(parent_hwnd, document, allow_network, testing):
     set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]; set_long.restype = ctypes.c_ssize_t
     user32.GetParent.argtypes = [ctypes.c_void_p]; user32.GetParent.restype = ctypes.c_void_p
     def show_embedded():
-        nonlocal hwnd
+        nonlocal hwnd, last_size
+        last_size = None
         if not user32.IsWindow(parent_hwnd): raise RuntimeError('预览容器已关闭')
         # Qt may transiently recreate a top-level window during show(). Keep it
         # both off-screen and transparent, and use WA_ShowWithoutActivating,
@@ -441,11 +474,15 @@ def _worker(parent_hwnd, document, allow_network, testing):
         resize()
         emit({'event':'embedded', 'hwnd': hwnd})
     class RECT(ctypes.Structure): _fields_ = [('left',ctypes.c_long),('top',ctypes.c_long),('right',ctypes.c_long),('bottom',ctypes.c_long)]
+    last_size = None
     def resize():
+        nonlocal last_size
         if not user32.IsWindow(parent_hwnd): app.quit(); return
         rect = RECT()
         if user32.GetClientRect(parent_hwnd, ctypes.byref(rect)):
-            user32.SetWindowPos(hwnd, None, 0, 0, max(1, rect.right), max(1, rect.bottom), 0x0014)
+            size = (hwnd, max(1, rect.right), max(1, rect.bottom))
+            if size != last_size and user32.SetWindowPos(hwnd, None, 0, 0, size[1], size[2], 0x0014):
+                last_size = size
     timer = QTimer(); timer.timeout.connect(resize); timer.start(100); resize()
     def emit(data):
         print(json.dumps(data, ensure_ascii=False), flush=True)

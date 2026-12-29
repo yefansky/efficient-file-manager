@@ -60,14 +60,14 @@ def locate(entries, query, *, cancelled=None):
     return matches
 
 
-def read_preview(path):
+def read_preview(path, *, limit=MAX_PREVIEW_BYTES):
     file = Path(path).resolve(strict=True)
     if not file.is_file():
         raise ValueError('不是普通文件')
     with file.open('rb') as stream:
-        data = stream.read(MAX_PREVIEW_BYTES + 1)
-    if len(data) > MAX_PREVIEW_BYTES:
-        raise ValueError('文件超过 2 MiB，原型暂不读取')
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f'文件超过 {limit // (1024 * 1024)} MiB，原型暂不读取')
     if b'\x00' in data and not data.startswith((b'\xff\xfe', b'\xfe\xff')):
         raise ValueError('可能是二进制文件，无法预览')
     if data.startswith((b'\xff\xfe', b'\xfe\xff')):
