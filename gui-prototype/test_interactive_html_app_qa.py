@@ -66,6 +66,44 @@ class InteractiveHtmlAppQA(unittest.TestCase):
         pane.list.selection_clear(0, 'end'); pane.list.selection_set(i + 1)
         self.app.update_preview(pane)
 
+    def test_large_html_streams_to_end_in_preview_and_reading(self):
+        from interactive_html import InteractiveHtmlHost
+        from core import read_preview
+        self.page.write_bytes(b'<!doctype html><!--' + b'x' * (5 * 1024 * 1024)
+                              + b'--><script>document.title="END_OK"</script>')
+        with self.assertRaises(ValueError):
+            read_preview(self.page)
+        ready = []
+        def browser(parent, path, **kwargs):
+            callback = kwargs.pop('on_ready')
+            host = InteractiveHtmlHost(parent, path, testing=True, **kwargs,
+                                       on_ready=lambda: (callback(), ready.append(host)))
+            return host
+        def check_page(index):
+            pump(self.root, lambda: len(ready) > index, timeout=25)
+            values = []
+            ready[index].evaluate_for_test('document.title', values.append)
+            pump(self.root, lambda: bool(values))
+            self.assertEqual(values, ['END_OK'])
+        with patch('app.InteractiveHtmlHost', browser):
+            self.app.set_active(self.app.left); self.app.toggle_focus_mode()
+            self.select(self.page)
+            check_page(0)
+            self.assertLess(len(self.app.preview._html_state['source']), 65536)
+            self.select(self.text)
+            pump(self.root, lambda: 'LATEST_MARKER' in self.app.preview.get('1.0', 'end'))
+            self.app.open_file(self.page)
+            check_page(1)
+
+    def test_large_htm_source_is_bounded_at_multibyte_boundary(self):
+        from app import large_html_prefix, html_initial_source
+        path = self.left / '大文件.HTM'
+        path.write_bytes(b'a' * (48 * 1024 - 1) + '测试'.encode() + b'x' * (3 * 1024 * 1024))
+        self.assertIsNone(html_initial_source(path))
+        source = large_html_prefix(path)
+        self.assertTrue(source.startswith('a' * (48 * 1024 - 1) + '\n[大文件'))
+        self.assertLess(len(source), 65536)
+
     def test_source_roundtrip_and_navigation_disposes_old_host(self):
         self.app.set_active(self.app.left); self.app.toggle_focus_mode()
         self.select(self.page)
@@ -82,6 +120,7 @@ class InteractiveHtmlAppQA(unittest.TestCase):
         self.assertIsNone(getattr(self.app.preview, '_html_host', None))
 
     def test_late_source_result_never_opens_old_page(self):
+        self.page.write_bytes(b'<!--' + b'x' * (3 * 1024 * 1024) + b'-->')
         self.app.set_active(self.app.left); self.app.toggle_focus_mode()
         started, release = threading.Event(), threading.Event()
         original = self.app.prepare_html

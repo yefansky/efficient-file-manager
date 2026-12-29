@@ -12,7 +12,7 @@ from typing import Callable
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from pathlib import Path
-from core import locate, read_preview
+from core import MAX_PREVIEW_BYTES, locate, read_preview
 from yazi_service import YaziDirectoryService
 from file_operations import plan_operation, execute_operation, OperationError, CrossVolumeMoveResult
 from windows_file_actions import write_clipboard, read_clipboard, clear_if_unchanged, perform, ShellOperationError
@@ -30,7 +30,7 @@ from external_drag import register_external_drag
 import code_theme
 from code_highlight import LEXERS, prepare_highlight, apply_highlight
 from html_preview import render_html_preview
-from interactive_html import InteractiveHtmlHost
+from interactive_html import InteractiveHtmlHost, MAX_LOCAL_RESOURCE_BYTES
 from tabular_preview import TabularPreview
 from tk_lifetime import keep_on_ui_thread
 from zoom import ZoomController
@@ -1241,6 +1241,32 @@ class Pane(tk.Frame):
         self.list.focus_set()
         self.app.status.set('已退出定位，Backspace 返回上一级')
         return 'break'
+
+def html_initial_source(path):
+    """Worker only. The browser streams the document itself, not this source hint."""
+    size = path.stat().st_size
+    if size > MAX_LOCAL_RESOURCE_BYTES:
+        raise ValueError(f'网页超过本地资源上限 {MAX_LOCAL_RESOURCE_BYTES // (1024 * 1024)} MiB')
+    return read_preview(path)[0] if size <= MAX_PREVIEW_BYTES else None
+
+
+def large_html_prefix(path):
+    # Bound the source fallback even when the browser cannot start. An
+    # incremental decoder ignores an incomplete final multibyte character.
+    import codecs
+    with path.open('rb') as stream:
+        data = stream.read(48 * 1024)
+    if data.startswith((b'\xff\xfe', b'\xfe\xff')):
+        encoding = 'utf-16'
+    else:
+        data = data.removeprefix(b'\xef\xbb\xbf')
+        encoding = 'utf-8'
+    try:
+        prefix = codecs.getincrementaldecoder(encoding)().decode(data)
+    except UnicodeDecodeError:
+        prefix = data.decode('gbk', errors='replace')
+    return prefix + '\n[大文件原始源码仅显示开头，页面按完整文件加载]'
+
 
 class App:
     def __init__(self, root, left, right, service=None, session_store=None):
@@ -2679,12 +2705,12 @@ class App:
             registry = self._format_preview_registry = builtin_registry()
         if registry.supports(item.path):
             return PreviewUpdate(registry.prepare(item.path, cancelled))
-        text, encoding = read_preview(item.path)
-        if cancelled(): return
         suffix = item.path.suffix.casefold()
         if suffix in ('.html', '.htm'):
-            self.prepare_html(None, generation, item.path, text, cancelled)
+            self.prepare_html(None, generation, item.path, html_initial_source(item.path), cancelled)
             return
+        text, encoding = read_preview(item.path)
+        if cancelled(): return
         header = f'{item.path}  ·  {encoding}  ·  只读\n\n'
         if suffix in ('.md', '.markdown'):
             if len(text) > MAX_MARKDOWN_CHARS:
@@ -3394,7 +3420,12 @@ class App:
         threading.Thread(target=work, daemon=True, name='code-reading').start()
 
     def prepare_html(self, target, token, path, source, cancelled):
-        spans = prepare_highlight(path, source, cancelled=cancelled)
+        if cancelled(): return
+        if source is None:
+            # Avoid tokenizing large inline scripts before starting the browser.
+            source, spans = large_html_prefix(path), []
+        else:
+            spans = prepare_highlight(path, source, cancelled=cancelled)
         if cancelled(): return
         self.html_results.put((target, token, 'source', (source, spans, path)))
 
@@ -3536,7 +3567,7 @@ class App:
             text = ('正在读取当前页面源码…' if state.get('source_pending')
                     else state.get('current_source', state['source']))
             if widget is self.preview and len(text) > 65536:
-                text = text[:65536] + '\n[源码预览仅显示前 65536 字符；打开文件可阅读完整源码]'
+                text = text[:65536] + '\n[源码预览仅显示前 65536 字符；打开文件可查看更多]'
             spans = [] if state.get('source_pending') else state.get('current_spans', state['spans'])
             widget._code_spans = spans
             if button is not None: button.config(text=self.shortcut_text('显示页面 (Ctrl+Shift+H)'))
@@ -3552,7 +3583,7 @@ class App:
             if holder is None or not holder.winfo_exists():
                 holder = tk.Frame(widget.master, bg=self.palette['field'], takefocus=True)
                 widget._html_holder = holder
-                holder._html_loading = tk.Label(holder, text='正在启动交互页面…（默认离线）', bg=self.palette['field'], fg=self.palette['text'])
+                holder._html_loading = tk.Label(holder, text='正在后台加载网页…', bg=self.palette['field'], fg=self.palette['text'])
                 holder._html_loading.pack(anchor='nw', padx=10, pady=10)
                 holder.bind('<Configure>', lambda event: getattr(widget, '_html_host', None) and widget._html_host.resize(), add='+')
                 holder.bind('<Destroy>', lambda event: self.dispose_html(widget) if event.widget is holder and not self.closed and widget.winfo_exists() else None, add='+')
@@ -3697,7 +3728,7 @@ class App:
         def work():
             cancelled = lambda: self.closed or self.tabs.get(key) is not frame
             try:
-                source, _ = read_preview(path)
+                source = html_initial_source(path)
                 if not cancelled(): self.prepare_html((key, frame, widget), None, path, source, cancelled)
             except Exception as exc:
                 if not cancelled(): self.reading_results.put((key, frame, widget, f'无法阅读 {path.name}：{exc}', False, None))
