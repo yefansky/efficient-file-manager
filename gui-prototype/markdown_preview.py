@@ -396,7 +396,7 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
             if block.get('block'): widget.insert('end', '\n')
         elif isinstance(block, dict) and block['kind'] == 'fast_table':
             from large_markdown import insert_fast_table
-            widget._rich_windows.append(insert_fast_table(widget, block, content_width))
+            widget._rich_windows.append(insert_fast_table(widget, block, content_width, incremental=incremental))
         elif isinstance(block, dict) and block['kind'] == 'table':
             try: widget._rich_windows.append(insert_table(widget, block['rows'], max_width=content_width, palette=p,
                                                           formatting=block.get('cells'), alignments=block.get('alignments'),
@@ -454,7 +454,12 @@ def render_markdown(widget, segments, palette=None, *, incremental=False, cancel
         try:
             end = min(start + (40 if incremental else len(segments)), len(segments))
             body_start = widget.index('end-1c')
-            for block in segments[start:end]: insert_block(block)
+            deadline = time.perf_counter() + .006
+            for i in range(start, end):
+                insert_block(segments[i])
+                if incremental and time.perf_counter() >= deadline:
+                    end = i + 1
+                    break
             widget.tag_add('markdown_body', body_start, 'end-1c')
         finally:
             if old_state == 'disabled' and widget.winfo_exists(): widget.configure(state='disabled')
